@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { api, DEFAULT_SETTINGS, isTauriRuntime } from '../services/api';
 import { applyBlendTheme, getPresetById } from '../themes/ideThemes';
 import {
@@ -8,6 +9,12 @@ import {
   ChapterContent,
   ChapterMeta,
 } from '../types/reader';
+
+declare global {
+  interface Window {
+    __READER_PANEL_TAB__?: string;
+  }
+}
 
 export type ModalKind =
   | null
@@ -19,9 +26,23 @@ export type ModalKind =
   | 'settings'
   | 'legado';
 
+export function getInitialPanelTab(): string | null {
+  if (typeof window === 'undefined') return null;
+  if (window.__READER_PANEL_TAB__) return window.__READER_PANEL_TAB__;
+  const q = new URLSearchParams(window.location.search).get('panel');
+  if (q) return q;
+  if (isTauriRuntime()) {
+    try {
+      if (getCurrentWindow().label === 'panel') return 'settings';
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
 export function isPanelWindow(): boolean {
-  if (typeof window === 'undefined') return false;
-  return new URLSearchParams(window.location.search).has('panel');
+  return getInitialPanelTab() !== null;
 }
 
 interface ToastMessage {

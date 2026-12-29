@@ -75,11 +75,14 @@ pub fn open_panel_window(app: AppHandle, tab: String) -> Result<(), String> {
         return Ok(());
     }
 
-    let url_str = format!("index.html?panel={tab}");
     let width = if tab == "sources" { 860.0 } else { 740.0 };
     let height = if tab == "sources" { 580.0 } else { 540.0 };
+    let tab_json = serde_json::to_string(&tab).unwrap_or_else(|_| "\"settings\"".to_string());
+    let init_js = format!("window.__READER_PANEL_TAB__ = {tab_json};");
 
-    WebviewWindowBuilder::new(&app, "panel", WebviewUrl::App(url_str.into()))
+    // IMPORTANT: Always use plain "index.html" with WebviewUrl::App so production embedded
+    // asset resolution never looks up a literal filename containing "?panel=...".
+    WebviewWindowBuilder::new(&app, "panel", WebviewUrl::App("index.html".into()))
         .title("Reader — 管理与外观设置")
         .inner_size(width, height)
         .min_inner_size(560.0, 420.0)
@@ -87,6 +90,8 @@ pub fn open_panel_window(app: AppHandle, tab: String) -> Result<(), String> {
         .always_on_top(true)
         .decorations(true)
         .resizable(true)
+        .theme(Some(tauri::Theme::Dark))
+        .initialization_script(init_js)
         .build()
         .map_err(|e| format!("打开独立管理窗口失败: {e}"))?;
     Ok(())
