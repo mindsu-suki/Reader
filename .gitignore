@@ -1,7 +1,19 @@
-.vs
-Debug
-Release
-x64/Debug
-x64/Release
+# Dependencies & Build outputs
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# Legacy & local release downloads
 publish/
-temp
+.vs/
+Debug/
+Release/
+x64/
+temp/
+
+# Local runtime & OS files
+.settings.json
+*.log
+.DS_Store
+Thumbs.db
