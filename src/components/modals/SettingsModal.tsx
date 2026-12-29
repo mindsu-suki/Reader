@@ -577,9 +577,9 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                   color: 'var(--fg-secondary)',
                 }}
               >
-                <div>• 翻页说明：按下「上一页 / 下一页」（默认 W / S，兼容中文输入法状态与大小写）或 PageUp / PageDown，会严格按真实渲染行对齐，自动裁切底部半行，下一页精准落在当前完整显示的最后一行的下一行。</div>
-                <div>• 菜单栏说明：鼠标移到窗口顶部不再误弹出菜单栏；聚焦阅读窗口后按「{formatHotkeyLabel(settings.toggleToolbarHotkey)}」即可常驻展示菜单栏，再按一次隐藏。</div>
-                <div>• 辅助快捷：Ctrl+滚轮 调背景透明度 · Alt+滚轮 调文字透明度 · Alt+左键拖拽 移动窗口 · Ctrl+=/- 调字号。</div>
+                <div>• 翻页说明：鼠标滚轮、按下「上一页 / 下一页」（默认 W / S，兼容中文输入法状态与大小写）或 PageUp / PageDown，都会严格按真实渲染行精准翻页，自动裁切底部半行，下一页正好落在当前完整显示的最后一行的下一行。</div>
+                <div>• 拖动与菜单栏：阅读区已禁止选中文字，按住正文任意位置拖拽即可直接移动悬浮窗；鼠标移到窗口顶部不再误弹出菜单栏，聚焦阅读窗口后按「{formatHotkeyLabel(settings.toggleToolbarHotkey)}」可常驻展示/隐藏菜单栏。</div>
+                <div>• 辅助快捷：Ctrl+滚轮 调背景透明度 · Alt+滚轮 调文字透明度 · Ctrl+=/- 调字号。</div>
               </div>
             </div>
           )}

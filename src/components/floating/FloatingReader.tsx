@@ -13,12 +13,20 @@ export interface FloatingReaderHandle {
   pageUp: () => void;
 }
 
+const DRAG_THRESHOLD_PX = 3;
+const WHEEL_DISCRETE_THRESHOLD = 50;
+const WHEEL_TRACKPAD_ACCUM_THRESHOLD = 48;
+const WHEEL_DISCRETE_COOLDOWN_MS = 45;
+const WHEEL_TRACKPAD_COOLDOWN_MS = 160;
+const WHEEL_ACCUM_IDLE_RESET_MS = 180;
+
 /**
- * Pure, distraction-free continuous-scroll floating text canvas.
- * - Line-exact pagination (`pageUp` / `pageDown`): measures real rendered DOM visual lines so
- *   turning a page ALWAYS lands cleanly on the line immediately after the last fully visible line.
- * - Clean bottom-line clipping: hides partially sliced bottom lines in short windows (disabled
- *   during smooth auto-scroll or when the window is shorter than 1 single line).
+ * Pure, distraction-free floating text canvas.
+ * - Line-exact pagination (`pageUp` / `pageDown`): used by keyboard hotkeys (W/S, PageUp/PageDown),
+ *   mouse wheel scrolling, and optional left/right click-to-page. Always lands cleanly on the line
+ *   immediately after the last fully visible line.
+ * - Clean bottom-line clipping: hides partially sliced bottom lines in short windows.
+ * - Non-selectable text + direct drag-to-move anywhere inside the reading area.
  * - Seamless cross-chapter streaming in both directions.
  */
 export const FloatingReader: React.FC<{
@@ -51,6 +59,11 @@ export const FloatingReader: React.FC<{
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const buttonsHeld = useRef<number>(0);
+  const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const didDragRef = useRef<boolean>(false);
+  const wheelAccumRef = useRef<number>(0);
+  const wheelLastTimeRef = useRef<number>(0);
+  const wheelCooldownUntilRef = useRef<number>(0);
   const prependAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
   const pendingPageAfterLoadRef = useRef<'up' | 'down' | null>(null);
   const clipRafRef = useRef<number>(0);
@@ -159,6 +172,75 @@ export const FloatingReader: React.FC<{
     };
   }, [actionsRef, pageDown, pageUp]);
 
+  // Non-passive native wheel listener: converts mouse wheel / touchpad scroll into line-exact page turns
+  // (Ctrl+Wheel / Alt+Wheel are left for App.tsx opacity controls).
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      if (e.deltaY === 0) return;
+
+      e.preventDefault();
+
+      const now = performance.now();
+      if (now < wheelCooldownUntilRef.current) return;
+
+      const isDiscreteWheel =
+        e.deltaMode !== 0 || Math.abs(e.deltaY) >= WHEEL_DISCRETE_THRESHOLD;
+
+      if (isDiscreteWheel) {
+        wheelAccumRef.current = 0;
+        wheelCooldownUntilRef.current = now + WHEEL_DISCRETE_COOLDOWN_MS;
+        if (e.deltaY > 0) {
+          pageDown();
+        } else {
+          pageUp();
+        }
+        return;
+      }
+
+      // Smooth trackpad micro-deltas: accumulate until threshold, reset on idle or direction flip
+      if (
+        now - wheelLastTimeRef.current > WHEEL_ACCUM_IDLE_RESET_MS ||
+        (wheelAccumRef.current !== 0 &&
+          Math.sign(wheelAccumRef.current) !== Math.sign(e.deltaY))
+      ) {
+        wheelAccumRef.current = 0;
+      }
+      wheelLastTimeRef.current = now;
+      wheelAccumRef.current += e.deltaY;
+
+      if (Math.abs(wheelAccumRef.current) >= WHEEL_TRACKPAD_ACCUM_THRESHOLD) {
+        const dir = wheelAccumRef.current > 0 ? 1 : -1;
+        wheelAccumRef.current = 0;
+        wheelCooldownUntilRef.current = now + WHEEL_TRACKPAD_COOLDOWN_MS;
+        if (dir > 0) {
+          pageDown();
+        } else {
+          pageUp();
+        }
+      }
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [pageDown, pageUp]);
+
+  // Clear pending drag state on global mouseup / window blur
+  useEffect(() => {
+    const clearDrag = () => {
+      dragOriginRef.current = null;
+    };
+    window.addEventListener('mouseup', clearDrag);
+    window.addEventListener('blur', clearDrag);
+    return () => {
+      window.removeEventListener('mouseup', clearDrag);
+      window.removeEventListener('blur', clearDrag);
+    };
+  }, []);
+
   // Apply scroll position when user explicitly opens a book or jumps to a chapter
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -199,7 +281,16 @@ export const FloatingReader: React.FC<{
       return;
     }
     updateBottomClipNow();
-  }, [firstLoadedIdx, lastLoadedIdx, loadedChapters.length, loadingPrev, loadingNext, pageUp, pageDown, updateBottomClipNow]);
+  }, [
+    firstLoadedIdx,
+    lastLoadedIdx,
+    loadedChapters.length,
+    loadingPrev,
+    loadingNext,
+    pageUp,
+    pageDown,
+    updateBottomClipNow,
+  ]);
 
   // Recompute clean bottom clip whenever layout / typography / viewport size changes
   useEffect(() => {
@@ -310,43 +401,69 @@ export const FloatingReader: React.FC<{
     }
   };
 
-  // Detect deliberate upward wheel at the very top to seamlessly prepend previous chapter
-  const handleWheel = (e: React.WheelEvent) => {
-    if (e.ctrlKey || e.altKey) return;
-    const el = scrollRef.current;
-    if (!el) return;
-    if (e.deltaY < 0 && el.scrollTop <= 20 && hasMorePrev && !loadingPrev) {
-      triggerLoadPrev();
-    } else if (
-      e.deltaY > 0 &&
-      el.scrollHeight - el.scrollTop - el.clientHeight < 420 &&
-      hasMoreNext &&
-      !loadingNext &&
-      !streamNextError
-    ) {
-      void loadNextInStream();
-    }
-  };
-
   const handleMouseDown = (e: React.MouseEvent) => {
     buttonsHeld.current = e.buttons;
     if (settings.enableMouseLrHide && (e.buttons & 3) === 3) {
+      dragOriginRef.current = null;
       e.preventDefault();
       void api.windowHide();
       return;
     }
-    // Alt + Left-click drag moves the frameless window even when the menu bar is hidden
-    if (e.button === 0 && e.altKey) {
-      e.preventDefault();
+
+    if (e.button === 0) {
+      if ((e.target as HTMLElement).closest('button, a, input')) {
+        dragOriginRef.current = null;
+        return;
+      }
+      // Keep the right-edge scrollbar interactive if hovered and grabbed
+      const el = scrollRef.current;
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        if (el.offsetWidth > el.clientWidth && e.clientX >= rect.left + el.clientWidth) {
+          dragOriginRef.current = null;
+          return;
+        }
+      }
+      didDragRef.current = false;
+      dragOriginRef.current = { x: e.clientX, y: e.clientY };
+    }
+  };
+
+  const handleMouseMove = (e: React.MouseEvent) => {
+    const origin = dragOriginRef.current;
+    if (!origin) return;
+    if ((e.buttons & 1) !== 1 || (e.buttons & 2) !== 0) {
+      dragOriginRef.current = null;
+      return;
+    }
+    const dx = e.clientX - origin.x;
+    const dy = e.clientY - origin.y;
+    if (Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) {
+      dragOriginRef.current = null;
+      didDragRef.current = true;
+      void api.windowStartDrag();
+    }
+  };
+
+  const handleMouseUp = () => {
+    dragOriginRef.current = null;
+  };
+
+  const handleMouseLeave = (e: React.MouseEvent) => {
+    if (dragOriginRef.current && (e.buttons & 1) === 1 && (e.buttons & 2) === 0) {
+      dragOriginRef.current = null;
+      didDragRef.current = true;
       void api.windowStartDrag();
     }
   };
 
   const handleClick = (e: React.MouseEvent) => {
+    if (didDragRef.current) {
+      didDragRef.current = false;
+      return;
+    }
     if (!settings.clickToPage || !scrollRef.current) return;
     if ((e.target as HTMLElement).closest('button')) return;
-    const selection = window.getSelection();
-    if (selection && selection.toString().length > 0) return;
 
     const rect = scrollRef.current.getBoundingClientRect();
     const relX = (e.clientX - rect.left) / rect.width;
@@ -359,6 +476,7 @@ export const FloatingReader: React.FC<{
 
   const handleContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
+    dragOriginRef.current = null;
     if (settings.enableMouseLrHide && (buttonsHeld.current & 3) === 3) {
       return;
     }
@@ -376,17 +494,20 @@ export const FloatingReader: React.FC<{
 
   return (
     <div
-      className="w-full h-full relative overflow-hidden"
-      style={{ backgroundColor: 'var(--canvas-bg)' }}
+      className="w-full h-full relative overflow-hidden select-none"
+      style={{ backgroundColor: 'var(--canvas-bg)', userSelect: 'none' }}
     >
       <main
         ref={scrollRef}
         onScroll={handleScroll}
-        onWheel={handleWheel}
         onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onMouseLeave={handleMouseLeave}
         onClick={handleClick}
         onContextMenu={handleContextMenu}
-        className="w-full h-full overflow-y-auto stealth-scroll select-text relative"
+        onDragStart={(e) => e.preventDefault()}
+        className="w-full h-full overflow-y-auto stealth-scroll select-none relative cursor-default"
         style={{
           backgroundColor: 'transparent',
           color: 'var(--canvas-text)',
@@ -396,6 +517,8 @@ export const FloatingReader: React.FC<{
           letterSpacing: `${settings.letterSpacing}px`,
           padding: `${settings.paddingY}px ${settings.paddingX}px`,
           boxSizing: 'border-box',
+          userSelect: 'none',
+          WebkitUserSelect: 'none',
           clipPath: bottomClip > 0 ? `inset(0px 0px ${bottomClip}px 0px)` : undefined,
         }}
       >
@@ -426,7 +549,7 @@ export const FloatingReader: React.FC<{
           >
             <div>右键此处打开本地 TXT/EPUB 或搜索笔趣阁小说</div>
             <div className="text-[0.88em] opacity-75">
-              聚焦本窗口按 F11 可显示/隐藏常驻菜单栏 · W/S 上下翻页
+              拖动窗口内文字即可移动位置 · 滚轮 / W / S 按行翻页 · F11 常驻菜单栏
             </div>
           </div>
         ) : chapterError && loadedChapters.length === 0 && !loadingChapter ? (
@@ -463,7 +586,7 @@ export const FloatingReader: React.FC<{
                 {settings.showChapterTitle && (
                   <div
                     data-line-block="true"
-                    className="font-medium select-text"
+                    className="font-medium select-none"
                     style={{
                       color: 'var(--canvas-title)',
                       marginBottom: `${Math.max(6, settings.paragraphGap)}px`,
@@ -478,7 +601,7 @@ export const FloatingReader: React.FC<{
                   <p
                     key={i}
                     data-line-block="true"
-                    className="m-0 break-words"
+                    className="m-0 break-words select-none"
                     style={{
                       marginBottom: `${settings.paragraphGap}px`,
                       textIndent: settings.textIndent && !prefix ? '2em' : undefined,

@@ -239,7 +239,8 @@ export const App: React.FC = () => {
     toggleAutoScroll,
   ]);
 
-  const handleMouseLeave = () => {
+  const handleMouseLeave = (e: React.MouseEvent) => {
+    if ((e.buttons & 1) !== 0) return;
     if (settings.hideOnMouseLeave && !activeModal && !ctxPos) {
       void api.windowHide();
     }
