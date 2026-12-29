@@ -1,32 +1,15 @@
 import React, { useState } from 'react';
-import {
-  Filter,
-  Palette,
-  Plus,
-  Settings,
-  Shield,
-  Trash2,
-  Type,
-  X,
-} from 'lucide-react';
+import { Filter, Palette, Plus, Settings, Shield, Trash2, Type, X } from 'lucide-react';
 import { useReaderStore } from '../../store/useReaderStore';
-import { IDE_THEMES } from '../../themes/ideThemes';
-import { CleanRule, DisguiseMode } from '../../types/reader';
+import { IDE_BLEND_PRESETS, hexToRgba } from '../../themes/ideThemes';
+import { CleanRule, PrefixStyle } from '../../types/reader';
 
 const FONT_PRESETS = [
-  { label: 'JetBrains Mono + 微软雅黑 (IDEA 默认)', value: "'JetBrains Mono', 'Consolas', 'Microsoft YaHei UI', monospace" },
-  { label: 'Cascadia Code + 微软雅黑 (VS Code 默认)', value: "'Cascadia Code', 'Consolas', 'Microsoft YaHei UI', monospace" },
-  { label: 'Consolas 等宽经典', value: "'Consolas', 'Microsoft YaHei UI', monospace" },
-  { label: '微软雅黑纯净阅读', value: "'Microsoft YaHei UI', 'PingFang SC', sans-serif" },
-  { label: '霞鹜文楷 / 宋体护眼', value: "'LXGW WenKai', 'FangSong', 'SimSun', serif" },
-];
-
-const DISGUISE_OPTIONS: { id: DisguiseMode; title: string; desc: string }[] = [
-  { id: 'block-doc', title: '/** JSDoc / Javadoc 注释块 */', desc: '最自然！把正文包装成标准多行文档注释' },
-  { id: 'line-comment', title: '// 单行代码注释', desc: '每段前加 // 注释符，配合注释色极难察觉' },
-  { id: 'code-wrap', title: 'function() { yield "..." }', desc: '将章节包裹为函数体并附带语法高亮配色' },
-  { id: 'log-stream', title: '[INFO] 控制台日志流', desc: '伪装成后端微服务实时输出日志' },
-  { id: 'clean', title: '纯净 IDE 配色模式', desc: '无额外符号，仅使用 IDE 配色与字体排版' },
+  { label: 'JetBrains Mono (IDEA 默认)', value: "'JetBrains Mono', 'Consolas', 'Microsoft YaHei UI', monospace" },
+  { label: 'Consolas (VS Code 默认)', value: "'Consolas', 'Cascadia Code', 'Microsoft YaHei UI', monospace" },
+  { label: 'Cascadia Code / Mono', value: "'Cascadia Code', 'Cascadia Mono', 'Microsoft YaHei UI', monospace" },
+  { label: 'Fira Code 等宽编程字体', value: "'Fira Code', 'Consolas', 'Microsoft YaHei UI', monospace" },
+  { label: '微软雅黑 UI', value: "'Microsoft YaHei UI', 'PingFang SC', sans-serif" },
 ];
 
 export const SettingsModal: React.FC = () => {
@@ -36,10 +19,10 @@ export const SettingsModal: React.FC = () => {
     dataDir,
     setActiveModal,
     updateSettings,
-    setTheme,
+    applyPreset,
   } = useReaderStore();
 
-  const [tab, setTab] = useState<'theme' | 'typography' | 'cleaner' | 'system'>('theme');
+  const [tab, setTab] = useState<'blend' | 'font' | 'cleaner' | 'window'>('blend');
   const [newRuleName, setNewRuleName] = useState('');
   const [newRulePattern, setNewRulePattern] = useState('');
   const [newRuleRegex, setNewRuleRegex] = useState(false);
@@ -55,27 +38,19 @@ export const SettingsModal: React.FC = () => {
       isRegex: newRuleRegex,
       enabled: true,
     };
-    await updateSettings({
-      customCleanRules: [...settings.customCleanRules, rule],
-    });
+    await updateSettings({ customCleanRules: [...settings.customCleanRules, rule] });
     setNewRuleName('');
     setNewRulePattern('');
   };
 
-  const handleRemoveCleanRule = async (id: string) => {
-    await updateSettings({
-      customCleanRules: settings.customCleanRules.filter((r) => r.id !== id),
-    });
-  };
-
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-3"
       onClick={() => setActiveModal(null)}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-3xl h-[82vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden text-xs"
+        className="w-full max-w-2xl h-[88vh] max-h-[560px] flex flex-col rounded-lg border shadow-2xl overflow-hidden text-xs"
         style={{
           backgroundColor: 'var(--bg-elevated)',
           borderColor: 'var(--border-strong)',
@@ -84,12 +59,12 @@ export const SettingsModal: React.FC = () => {
       >
         {/* Header */}
         <div
-          className="px-4 py-3 border-b flex items-center justify-between shrink-0"
+          className="px-4 py-2.5 border-b flex items-center justify-between shrink-0"
           style={{ borderColor: 'var(--border)' }}
         >
           <div className="flex items-center gap-2">
             <Settings className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-            <span className="font-semibold text-sm">工作区设置与主题伪装</span>
+            <span className="font-semibold text-sm">悬浮窗外观与 IDE 融入设置</span>
           </div>
           <button
             onClick={() => setActiveModal(null)}
@@ -100,21 +75,21 @@ export const SettingsModal: React.FC = () => {
         </div>
 
         <div className="flex-1 flex overflow-hidden">
-          {/* Left Settings Nav */}
+          {/* Left nav */}
           <div
-            className="w-44 shrink-0 border-r p-2 space-y-1"
+            className="w-36 shrink-0 border-r p-2 space-y-1"
             style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-sidebar)' }}
           >
             {[
-              { id: 'theme' as const, label: 'IDE 主题与伪装', icon: <Palette className="w-3.5 h-3.5" /> },
-              { id: 'typography' as const, label: '排版与字体', icon: <Type className="w-3.5 h-3.5" /> },
-              { id: 'cleaner' as const, label: '去广告净化规则', icon: <Filter className="w-3.5 h-3.5" /> },
-              { id: 'system' as const, label: '老板键与网络', icon: <Shield className="w-3.5 h-3.5" /> },
+              { id: 'blend' as const, label: 'IDE 融入预设', icon: <Palette className="w-3.5 h-3.5" /> },
+              { id: 'font' as const, label: '字体与排版', icon: <Type className="w-3.5 h-3.5" /> },
+              { id: 'cleaner' as const, label: '去广告净化', icon: <Filter className="w-3.5 h-3.5" /> },
+              { id: 'window' as const, label: '老板键与网络', icon: <Shield className="w-3.5 h-3.5" /> },
             ].map((item) => (
               <button
                 key={item.id}
                 onClick={() => setTab(item.id)}
-                className="w-full px-3 py-2 rounded text-left flex items-center gap-2 transition-colors hover:bg-[var(--bg-hover)]"
+                className="w-full px-2.5 py-2 rounded text-left flex items-center gap-2 hover:bg-[var(--bg-hover)]"
                 style={{
                   backgroundColor: tab === item.id ? 'var(--accent-soft)' : undefined,
                   color: tab === item.id ? 'var(--fg-primary)' : 'var(--fg-secondary)',
@@ -126,167 +101,171 @@ export const SettingsModal: React.FC = () => {
             ))}
           </div>
 
-          {/* Right Settings Content */}
-          <div className="flex-1 overflow-y-auto p-5 space-y-5">
-            {tab === 'theme' && (
+          {/* Content */}
+          <div className="flex-1 overflow-y-auto modal-scroll p-4 space-y-4">
+            {tab === 'blend' && (
               <>
-                <section className="space-y-2.5">
-                  <h3 className="font-semibold text-sm">IDE 预设主题（点击即实时切换）</h3>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    {IDE_THEMES.map((t) => {
-                      const active = t.id === settings.themeId;
+                {/* Live swatch preview */}
+                <div
+                  className="rounded-md p-3 border"
+                  style={{
+                    backgroundColor: hexToRgba(settings.bgColor, settings.bgOpacity),
+                    borderColor: 'var(--border-strong)',
+                    fontFamily: settings.fontFamily,
+                    fontSize: `${settings.fontSize}px`,
+                    lineHeight: settings.lineHeight,
+                  }}
+                >
+                  <div style={{ color: hexToRgba(settings.titleColor, settings.textOpacity) }}>
+                    {settings.prefixStyle === 'slash' ? '// ' : settings.prefixStyle === 'star' ? '* ' : settings.prefixStyle === 'hash' ? '# ' : ''}
+                    第 42 章 实时悬浮窗融入效果预览
+                  </div>
+                  <div style={{ color: hexToRgba(settings.textColor, settings.textOpacity) }}>
+                    {settings.prefixStyle === 'slash' ? '// ' : settings.prefixStyle === 'star' ? '* ' : settings.prefixStyle === 'hash' ? '# ' : ''}
+                    背景 {settings.bgColor} ({Math.round(settings.bgOpacity * 100)}%) · 字色 {settings.textColor} ({Math.round(settings.textOpacity * 100)}%) · {settings.fontSize}px
+                  </div>
+                </div>
+
+                {/* 10 Exact IDE Presets */}
+                <div className="space-y-2">
+                  <div className="font-semibold">一键对齐目标 IDE（同时同步背景色、字色、字体与字号）</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {IDE_BLEND_PRESETS.map((p) => {
+                      const active = p.id === settings.themeId;
                       return (
                         <button
-                          key={t.id}
-                          onClick={() => void setTheme(t.id)}
-                          className="p-3 rounded-md border text-left transition-all hover:opacity-95"
+                          key={p.id}
+                          onClick={() => void applyPreset(p.id)}
+                          className="p-2.5 rounded border text-left transition-all hover:opacity-95"
                           style={{
-                            backgroundColor: t.colors.bgEditor,
-                            borderColor: active ? t.colors.accent : t.colors.borderStrong,
-                            boxShadow: active ? `0 0 0 1px ${t.colors.accent}` : undefined,
+                            backgroundColor: p.bgOpacity === 0 ? 'var(--bg-input)' : p.bgColor,
+                            borderColor: active ? p.accent : 'var(--border-strong)',
+                            boxShadow: active ? `0 0 0 1px ${p.accent}` : undefined,
                           }}
                         >
-                          <div className="flex items-center justify-between mb-1.5">
-                            <span className="font-semibold text-xs" style={{ color: t.colors.fgPrimary }}>
-                              {t.shortName}
+                          <div className="flex items-center justify-between gap-1">
+                            <span
+                              className="font-medium truncate text-[12px]"
+                              style={{ color: p.bgOpacity === 0 ? 'var(--fg-primary)' : p.textColor }}
+                            >
+                              {p.shortName}
                             </span>
                             <span
-                              className="text-[10px] px-1.5 py-0.5 rounded font-mono"
+                              className="text-[10px] font-mono px-1 rounded shrink-0"
                               style={{
-                                backgroundColor: t.colors.bgTitlebar,
-                                color: t.colors.accent,
+                                backgroundColor: 'rgba(128,128,128,0.18)',
+                                color: p.bgOpacity === 0 ? 'var(--fg-secondary)' : p.titleColor,
                               }}
                             >
-                              {t.badge}
+                              {p.fontSize}px
                             </span>
                           </div>
-                          <div className="font-mono text-[10px] space-y-0.5">
-                            <div style={{ color: t.colors.fgComment }}>{'/** IDE 风格预览 */'}</div>
-                            <div>
-                              <span style={{ color: t.colors.fgKeyword }}>const</span>{' '}
-                              <span style={{ color: t.colors.fgFunction }}>theme</span>{' '}
-                              <span style={{ color: t.colors.fgPrimary }}>=</span>{' '}
-                              <span style={{ color: t.colors.fgString }}>&quot;{t.languageLabel}&quot;</span>
-                            </div>
+                          <div
+                            className="text-[10px] mt-1 font-mono truncate opacity-80"
+                            style={{ color: p.bgOpacity === 0 ? 'var(--fg-muted)' : p.titleColor }}
+                          >
+                            {p.bgOpacity === 0 ? '透明 0%' : p.bgColor} · {p.textColor}
                           </div>
                         </button>
                       );
                     })}
                   </div>
-                </section>
+                </div>
 
-                <section className="space-y-2.5">
-                  <h3 className="font-semibold text-sm">正文伪装渲染风格</h3>
-                  <div className="space-y-1.5">
-                    {DISGUISE_OPTIONS.map((opt) => (
-                      <label
-                        key={opt.id}
-                        className="flex items-start gap-2.5 p-2.5 rounded border cursor-pointer hover:bg-[var(--bg-hover)]"
-                        style={{
-                          borderColor:
-                            settings.disguiseMode === opt.id ? 'var(--accent)' : 'var(--border)',
-                          backgroundColor:
-                            settings.disguiseMode === opt.id ? 'var(--accent-soft)' : undefined,
-                        }}
-                      >
-                        <input
-                          type="radio"
-                          name="disguiseMode"
-                          checked={settings.disguiseMode === opt.id}
-                          onChange={() => void updateSettings({ disguiseMode: opt.id })}
-                          className="mt-0.5"
-                        />
-                        <div>
-                          <div className="font-mono font-medium">{opt.title}</div>
-                          <div className="text-[11px]" style={{ color: 'var(--fg-muted)' }}>
-                            {opt.desc}
-                          </div>
-                        </div>
-                      </label>
-                    ))}
+                {/* Fine-grained color & dual opacity tuning */}
+                <div className="space-y-3 pt-2 border-t" style={{ borderColor: 'var(--border)' }}>
+                  <div className="font-semibold">精细色值 & 独立透明度微调（严丝合缝无色差）</div>
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <ColorField
+                      label="背景颜色"
+                      value={settings.bgColor}
+                      onChange={(v) => void updateSettings({ bgColor: v })}
+                    />
+                    <ColorField
+                      label="正文颜色"
+                      value={settings.textColor}
+                      onChange={(v) => void updateSettings({ textColor: v })}
+                    />
+                    <ColorField
+                      label="标题颜色"
+                      value={settings.titleColor}
+                      onChange={(v) => void updateSettings({ titleColor: v })}
+                    />
                   </div>
-                </section>
 
-                <section className="space-y-2">
-                  <h3 className="font-semibold text-sm">界面元素与伪装开关</h3>
+                  <RangeRow
+                    label="背景透明度（Ctrl+滚轮，0% 即纯透明文字浮层）"
+                    value={Math.round(settings.bgOpacity * 100)}
+                    suffix="%"
+                    min={0}
+                    max={100}
+                    step={2}
+                    onChange={(v) => void updateSettings({ bgOpacity: v / 100 })}
+                  />
+                  <RangeRow
+                    label="文字透明度（Alt+滚轮）"
+                    value={Math.round(settings.textOpacity * 100)}
+                    suffix="%"
+                    min={15}
+                    max={100}
+                    step={5}
+                    onChange={(v) => void updateSettings({ textOpacity: v / 100 })}
+                  />
+
                   <div className="grid grid-cols-2 gap-2">
-                    <ToggleRow
-                      label="书名代码化（显示为 .java / .ts 等源码名）"
-                      checked={settings.disguiseFilenames}
-                      onChange={(v) => void updateSettings({ disguiseFilenames: v })}
-                    />
-                    <ToggleRow
-                      label="显示左侧代码行号槽 (Gutter)"
-                      checked={settings.showLineNumbers}
-                      onChange={(v) => void updateSettings({ showLineNumbers: v })}
-                    />
-                    <ToggleRow
-                      label="显示顶部面包屑路径"
-                      checked={settings.showBreadcrumbs}
-                      onChange={(v) => void updateSettings({ showBreadcrumbs: v })}
-                    />
-                    <ToggleRow
-                      label="显示底部 IDE 状态栏"
-                      checked={settings.showStatusBar}
-                      onChange={(v) => void updateSettings({ showStatusBar: v })}
-                    />
-                  </div>
-                  <div className="pt-2 flex items-center gap-4">
-                    <label className="flex items-center gap-2">
-                      <span style={{ color: 'var(--fg-secondary)' }}>行号起始偏移：</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={9999}
-                        value={settings.lineNumberOffset}
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--fg-secondary)' }}>轻量注释行前缀（可选）</span>
+                      <select
+                        value={settings.prefixStyle}
                         onChange={(e) =>
-                          void updateSettings({
-                            lineNumberOffset: Math.max(1, Number(e.target.value) || 1),
-                          })
+                          void updateSettings({ prefixStyle: e.target.value as PrefixStyle })
                         }
-                        className="w-20 px-2 py-1 rounded border font-mono"
+                        className="w-full px-2.5 py-1.5 rounded border outline-none font-mono"
                         style={{
                           backgroundColor: 'var(--bg-input)',
                           borderColor: 'var(--border-strong)',
                           color: 'var(--fg-primary)',
                         }}
-                      />
+                      >
+                        <option value="none">无前缀（纯净文字）</option>
+                        <option value="slash">// 单行注释前缀</option>
+                        <option value="star">* Javadoc 块注释前缀</option>
+                        <option value="hash"># Python / Shell 注释前缀</option>
+                      </select>
                     </label>
-                    <label className="flex items-center gap-2 flex-1">
-                      <span style={{ color: 'var(--fg-secondary)' }}>
-                        窗口透明度 ({Math.round(settings.opacity * 100)}%)：
-                      </span>
-                      <input
-                        type="range"
-                        min={0.2}
-                        max={1}
-                        step={0.05}
-                        value={settings.opacity}
-                        onChange={(e) =>
-                          void updateSettings({ opacity: parseFloat(e.target.value) })
-                        }
-                        className="flex-1 accent-[var(--accent)]"
+                    <div className="flex items-end">
+                      <ToggleRow
+                        label="显示 1px 辅助边框线"
+                        checked={settings.showBorder}
+                        onChange={(v) => void updateSettings({ showBorder: v })}
                       />
-                    </label>
+                    </div>
                   </div>
-                </section>
+                </div>
               </>
             )}
 
-            {tab === 'typography' && (
-              <div className="space-y-4">
-                <label className="block space-y-1.5">
-                  <span className="font-medium">字体方案</span>
+            {tab === 'font' && (
+              <div className="space-y-3.5">
+                <label className="block space-y-1">
+                  <span className="font-medium">预设编程字体</span>
                   <select
-                    value={settings.fontFamily}
-                    onChange={(e) => void updateSettings({ fontFamily: e.target.value })}
-                    className="w-full px-3 py-2 rounded border outline-none"
+                    value={
+                      FONT_PRESETS.some((f) => f.value === settings.fontFamily)
+                        ? settings.fontFamily
+                        : ''
+                    }
+                    onChange={(e) => {
+                      if (e.target.value) void updateSettings({ fontFamily: e.target.value });
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded border outline-none"
                     style={{
                       backgroundColor: 'var(--bg-input)',
                       borderColor: 'var(--border-strong)',
                       color: 'var(--fg-primary)',
                     }}
                   >
+                    <option value="">-- 选择常用 IDE 字体或下方自定义 --</option>
                     {FONT_PRESETS.map((f) => (
                       <option key={f.value} value={f.value}>
                         {f.label}
@@ -295,70 +274,103 @@ export const SettingsModal: React.FC = () => {
                   </select>
                 </label>
 
+                <label className="block space-y-1">
+                  <span className="font-medium">自定义字体族 CSS（可填任意系统已装字体名）</span>
+                  <input
+                    value={settings.fontFamily}
+                    onChange={(e) => void updateSettings({ fontFamily: e.target.value })}
+                    className="w-full px-2.5 py-1.5 rounded border font-mono outline-none"
+                    style={{
+                      backgroundColor: 'var(--bg-input)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--fg-primary)',
+                    }}
+                  />
+                </label>
+
                 <RangeRow
-                  label="字号 (px)"
+                  label="字体大小（0.5px 精细步进，对齐 IDE 字号）"
                   value={settings.fontSize}
-                  min={11}
-                  max={26}
-                  step={1}
+                  suffix="px"
+                  min={10}
+                  max={24}
+                  step={0.5}
                   onChange={(v) => void updateSettings({ fontSize: v })}
                 />
                 <RangeRow
                   label="行高倍率"
                   value={settings.lineHeight}
-                  min={1.2}
-                  max={2.6}
+                  min={1.15}
+                  max={2.4}
                   step={0.05}
                   onChange={(v) => void updateSettings({ lineHeight: v })}
                 />
                 <RangeRow
-                  label="字间距 (px)"
+                  label="字间距"
                   value={settings.letterSpacing}
+                  suffix="px"
                   min={0}
-                  max={4}
+                  max={3}
                   step={0.2}
                   onChange={(v) => void updateSettings({ letterSpacing: v })}
                 />
                 <RangeRow
-                  label="段落间距 (px)"
+                  label="段落间距"
                   value={settings.paragraphGap}
-                  min={2}
-                  max={28}
+                  suffix="px"
+                  min={0}
+                  max={20}
                   step={1}
                   onChange={(v) => void updateSettings({ paragraphGap: v })}
                 />
-                <RangeRow
-                  label="正文区最大宽度 (px)"
-                  value={settings.contentMaxWidth}
-                  min={480}
-                  max={1400}
-                  step={20}
-                  onChange={(v) => void updateSettings({ contentMaxWidth: v })}
-                />
-                <RangeRow
-                  label="自动滚屏速度 (px/s)"
-                  value={settings.autoScrollSpeed}
-                  min={10}
-                  max={150}
-                  step={5}
-                  onChange={(v) => void updateSettings({ autoScrollSpeed: v })}
-                />
-                <ToggleRow
-                  label="纯净模式下启用首行两字缩进"
-                  checked={settings.textIndent}
-                  onChange={(v) => void updateSettings({ textIndent: v })}
-                />
+                <div className="grid grid-cols-2 gap-3">
+                  <RangeRow
+                    label="左右边距"
+                    value={settings.paddingX}
+                    suffix="px"
+                    min={4}
+                    max={36}
+                    step={2}
+                    onChange={(v) => void updateSettings({ paddingX: v })}
+                  />
+                  <RangeRow
+                    label="上下边距"
+                    value={settings.paddingY}
+                    suffix="px"
+                    min={2}
+                    max={28}
+                    step={2}
+                    onChange={(v) => void updateSettings({ paddingY: v })}
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <ToggleRow
+                    label="显示章节标题"
+                    checked={settings.showChapterTitle}
+                    onChange={(v) => void updateSettings({ showChapterTitle: v })}
+                  />
+                  <ToggleRow
+                    label="首行缩进两字符"
+                    checked={settings.textIndent}
+                    onChange={(v) => void updateSettings({ textIndent: v })}
+                  />
+                  <ToggleRow
+                    label="右下角微弱进度提示"
+                    checked={settings.showProgressHint}
+                    onChange={(v) => void updateSettings({ showProgressHint: v })}
+                  />
+                </div>
               </div>
             )}
 
             {tab === 'cleaner' && (
-              <div className="space-y-4">
+              <div className="space-y-3">
                 <ToggleRow
-                  label="启用内置笔趣阁 / 小说站强力去广告引擎（自动清除推广词、网址水印、求票提示与零宽干扰符）"
+                  label="启用内置笔趣阁 / 小说站强力去广告引擎"
                   checked={settings.enableBuiltinAdClean}
                   onChange={(v) => void updateSettings({ enableBuiltinAdClean: v })}
                 />
-
                 <div
                   className="p-3 rounded border space-y-2"
                   style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-editor)' }}
@@ -368,8 +380,8 @@ export const SettingsModal: React.FC = () => {
                     <input
                       value={newRuleName}
                       onChange={(e) => setNewRuleName(e.target.value)}
-                      placeholder="规则名称"
-                      className="px-2.5 py-1.5 rounded border outline-none"
+                      placeholder="名称"
+                      className="px-2 py-1.5 rounded border outline-none"
                       style={{
                         backgroundColor: 'var(--bg-input)',
                         borderColor: 'var(--border-strong)',
@@ -379,8 +391,8 @@ export const SettingsModal: React.FC = () => {
                     <input
                       value={newRulePattern}
                       onChange={(e) => setNewRulePattern(e.target.value)}
-                      placeholder="关键字或正则表达式..."
-                      className="col-span-2 px-2.5 py-1.5 rounded border font-mono outline-none"
+                      placeholder="要过滤的关键字或正则表达式..."
+                      className="col-span-2 px-2 py-1.5 rounded border font-mono outline-none"
                       style={{
                         backgroundColor: 'var(--bg-input)',
                         borderColor: 'var(--border-strong)',
@@ -395,7 +407,7 @@ export const SettingsModal: React.FC = () => {
                         checked={newRuleRegex}
                         onChange={(e) => setNewRuleRegex(e.target.checked)}
                       />
-                      <span>使用正则表达式</span>
+                      <span>正则表达式</span>
                     </label>
                     <button
                       onClick={() => void handleAddCleanRule()}
@@ -403,50 +415,47 @@ export const SettingsModal: React.FC = () => {
                       style={{ backgroundColor: 'var(--accent)', color: '#fff' }}
                     >
                       <Plus className="w-3.5 h-3.5" />
-                      <span>添加规则</span>
+                      <span>添加</span>
                     </button>
                   </div>
                 </div>
 
-                <div className="space-y-1.5">
-                  {settings.customCleanRules.map((r) => (
-                    <div
-                      key={r.id}
-                      className="px-3 py-2 rounded border flex items-center justify-between"
-                      style={{ borderColor: 'var(--border)' }}
+                {settings.customCleanRules.map((r) => (
+                  <div
+                    key={r.id}
+                    className="px-3 py-2 rounded border flex items-center justify-between"
+                    style={{ borderColor: 'var(--border)' }}
+                  >
+                    <div>
+                      <span className="font-medium mr-2">{r.name}</span>
+                      <code className="font-mono text-[11px]" style={{ color: 'var(--fg-muted)' }}>
+                        {r.isRegex ? `/${r.pattern}/` : r.pattern}
+                      </code>
+                    </div>
+                    <button
+                      onClick={() =>
+                        void updateSettings({
+                          customCleanRules: settings.customCleanRules.filter((x) => x.id !== r.id),
+                        })
+                      }
+                      className="p-1 hover:text-red-400"
                     >
-                      <div>
-                        <span className="font-medium mr-2">{r.name}</span>
-                        <code className="font-mono text-[11px]" style={{ color: 'var(--fg-muted)' }}>
-                          {r.isRegex ? `/${r.pattern}/` : r.pattern}
-                        </code>
-                      </div>
-                      <button
-                        onClick={() => void handleRemoveCleanRule(r.id)}
-                        className="p-1 hover:text-red-400"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                  {settings.customCleanRules.length === 0 && (
-                    <div className="text-center py-4" style={{ color: 'var(--fg-muted)' }}>
-                      暂无自定义净化规则（内置引擎已覆盖常见笔趣阁广告词）
-                    </div>
-                  )}
-                </div>
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
 
-            {tab === 'system' && (
-              <div className="space-y-4">
+            {tab === 'window' && (
+              <div className="space-y-3">
                 <label className="block space-y-1">
-                  <span className="font-medium">系统全局老板键（任何窗口下秒隐/秒显）</span>
+                  <span className="font-medium">系统全局老板键（任意软件焦点下秒隐/秒显）</span>
                   <input
                     value={settings.bossHotkey}
                     onChange={(e) => void updateSettings({ bossHotkey: e.target.value })}
-                    placeholder="例如 Alt+H 或 Ctrl+Alt+H"
-                    className="w-full px-3 py-2 rounded border font-mono outline-none"
+                    placeholder="Alt+H"
+                    className="w-full px-2.5 py-1.5 rounded border font-mono outline-none"
                     style={{
                       backgroundColor: 'var(--bg-input)',
                       borderColor: 'var(--border-strong)',
@@ -454,30 +463,51 @@ export const SettingsModal: React.FC = () => {
                     }}
                   />
                 </label>
+                <div className="grid grid-cols-1 gap-2">
+                  <ToggleRow
+                    label="悬浮窗始终置顶 (Ctrl+T)"
+                    checked={settings.alwaysOnTop}
+                    onChange={(v) => void updateSettings({ alwaysOnTop: v })}
+                  />
+                  <ToggleRow
+                    label="隐藏任务栏图标（仅留在托盘，彻底隐身）"
+                    checked={settings.skipTaskbar}
+                    onChange={(v) => void updateSettings({ skipTaskbar: v })}
+                  />
+                  <ToggleRow
+                    label="鼠标左右键同时按下快速隐藏窗口（经典老板手势）"
+                    checked={settings.enableMouseLrHide}
+                    onChange={(v) => void updateSettings({ enableMouseLrHide: v })}
+                  />
+                  <ToggleRow
+                    label="鼠标移出悬浮窗自动隐藏到托盘"
+                    checked={settings.hideOnMouseLeave}
+                    onChange={(v) => void updateSettings({ hideOnMouseLeave: v })}
+                  />
+                  <ToggleRow
+                    label="点击悬浮窗左侧/右侧区域上下翻页"
+                    checked={settings.clickToPage}
+                    onChange={(v) => void updateSettings({ clickToPage: v })}
+                  />
+                </div>
 
-                <ToggleRow
-                  label="窗口始终置顶 (Ctrl+T)"
-                  checked={settings.alwaysOnTop}
-                  onChange={(v) => void updateSettings({ alwaysOnTop: v })}
-                />
-                <ToggleRow
-                  label="鼠标移出窗口时自动切到「紧急伪代码屏」"
-                  checked={settings.panicOnMouseLeave}
-                  onChange={(v) => void updateSettings({ panicOnMouseLeave: v })}
-                />
-                <ToggleRow
-                  label="鼠标移出窗口时直接隐藏至托盘"
-                  checked={settings.hideOnMouseLeave}
-                  onChange={(v) => void updateSettings({ hideOnMouseLeave: v })}
+                <RangeRow
+                  label="自动滚屏速度"
+                  value={settings.autoScrollSpeed}
+                  suffix="px/s"
+                  min={10}
+                  max={140}
+                  step={4}
+                  onChange={(v) => void updateSettings({ autoScrollSpeed: v })}
                 />
 
                 <label className="block space-y-1">
-                  <span className="font-medium">HTTP / SOCKS 代理地址（可选，用于抓取受限站点）</span>
+                  <span className="font-medium">HTTP 代理地址（可选）</span>
                   <input
                     value={settings.proxyUrl}
                     onChange={(e) => void updateSettings({ proxyUrl: e.target.value })}
-                    placeholder="例如 http://127.0.0.1:7890（留空则直连）"
-                    className="w-full px-3 py-2 rounded border font-mono outline-none"
+                    placeholder="例如 http://127.0.0.1:7890"
+                    className="w-full px-2.5 py-1.5 rounded border font-mono outline-none"
                     style={{
                       backgroundColor: 'var(--bg-input)',
                       borderColor: 'var(--border-strong)',
@@ -487,12 +517,12 @@ export const SettingsModal: React.FC = () => {
                 </label>
 
                 <label className="block space-y-1">
-                  <span className="font-medium">本地 TXT 自定义章节识别正则（留空使用智能默认规则）</span>
+                  <span className="font-medium">本地 TXT 自定义章节正则（留空用智能默认）</span>
                   <input
                     value={settings.chapterRegex}
                     onChange={(e) => void updateSettings({ chapterRegex: e.target.value })}
-                    placeholder="例如 ^第[0-9一二三四五六七八九十百千万]+[章回节].*"
-                    className="w-full px-3 py-2 rounded border font-mono outline-none"
+                    placeholder="^第[0-9一二三四五六七八九十百千万]+[章回节].*"
+                    className="w-full px-2.5 py-1.5 rounded border font-mono outline-none"
                     style={{
                       backgroundColor: 'var(--bg-input)',
                       borderColor: 'var(--border-strong)',
@@ -501,11 +531,8 @@ export const SettingsModal: React.FC = () => {
                   />
                 </label>
 
-                <div
-                  className="p-3 rounded border text-[11px] font-mono break-all"
-                  style={{ borderColor: 'var(--border)', color: 'var(--fg-muted)' }}
-                >
-                  数据与缓存目录：{dataDir}
+                <div className="text-[11px] font-mono break-all" style={{ color: 'var(--fg-muted)' }}>
+                  数据目录：{dataDir}
                 </div>
               </div>
             )}
@@ -516,13 +543,40 @@ export const SettingsModal: React.FC = () => {
   );
 };
 
+const ColorField: React.FC<{
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+}> = ({ label, value, onChange }) => (
+  <label className="block space-y-1">
+    <span style={{ color: 'var(--fg-secondary)' }}>{label}</span>
+    <div
+      className="flex items-center gap-1.5 px-1.5 py-1 rounded border"
+      style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-strong)' }}
+    >
+      <input
+        type="color"
+        value={/^#[0-9a-fA-F]{6}$/.test(value) ? value : '#1E1F22'}
+        onChange={(e) => onChange(e.target.value.toUpperCase())}
+        className="w-5 h-5 border-0 bg-transparent cursor-pointer shrink-0 p-0"
+      />
+      <input
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="w-full bg-transparent font-mono text-[11px] outline-none"
+        style={{ color: 'var(--fg-primary)' }}
+      />
+    </div>
+  </label>
+);
+
 const ToggleRow: React.FC<{
   label: string;
   checked: boolean;
   onChange: (v: boolean) => void;
 }> = ({ label, checked, onChange }) => (
   <label
-    className="flex items-center justify-between gap-3 p-2.5 rounded border cursor-pointer hover:bg-[var(--bg-hover)]"
+    className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border cursor-pointer hover:bg-[var(--bg-hover)]"
     style={{ borderColor: 'var(--border)' }}
   >
     <span>{label}</span>
@@ -538,16 +592,18 @@ const ToggleRow: React.FC<{
 const RangeRow: React.FC<{
   label: string;
   value: number;
+  suffix?: string;
   min: number;
   max: number;
   step: number;
   onChange: (v: number) => void;
-}> = ({ label, value, min, max, step, onChange }) => (
+}> = ({ label, value, suffix = '', min, max, step, onChange }) => (
   <label className="block space-y-1">
     <div className="flex items-center justify-between">
       <span>{label}</span>
       <span className="font-mono" style={{ color: 'var(--accent)' }}>
         {value}
+        {suffix}
       </span>
     </div>
     <input

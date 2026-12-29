@@ -1,50 +1,42 @@
-# Reader v4 — IDE 沉浸式极客小说阅读器
+# Reader v4.1 — 无边界 IDE 融入悬浮小说阅读器
 
-基于 **Rust + Tauri v2 + React + TypeScript** 彻底重构的新一代 Windows 桌面电子书与在线书源阅读器（原 C++ Win32 v3.x 代码完整保留在 `archive/cpp-v3` 分支）。
+基于 **Rust + Tauri v2 + React + TypeScript** 重构的极简 Windows 悬浮小说阅读器（原 C++ Win32 v3.x 代码保留在 `archive/cpp-v3` 分支）。
 
-## 核心特性
+## 核心设计理念：零边界融入你的真实 IDE
 
-### 1. 像素级 IDE 深度伪装（完美融入编辑器）
-- **8 套内置高还原度 IDE 预设主题**：
-  - `VS Code Dark+ (Modern)` / `VS Code Light+ (Modern)` / `One Dark Pro`
-  - `IntelliJ IDEA Dark (New UI)` / `IntelliJ IDEA Darcula (Classic)` / `IntelliJ IDEA Light`
-  - `Tokyo Night (Fleet / Neovim)` / `Windows Terminal / Ghost`
-- **自适应 IDE 窗口外壳**：切换 VS Code 主题自动呈现左侧 Activity Bar、标签栏（顶部亮条）与居中命令搜索框；切换 IntelliJ IDEA 主题自动切换为 IDEA New UI 顶栏（项目徽标 + `main` 分支 + Run/Debug 图标 + 底部亮条标签）。
-- **5 种正文伪装渲染模式**：`/** JSDoc / Javadoc 注释块 */`、`// 单行代码注释`、`function() { 语法高亮包裹 }`、`[INFO] 实时服务日志流`、纯净 IDE 配色模式。
-- **书名代码化 + 真实行号槽**：书架中的小说自动伪装为 `SessionManager.java`、`StreamTokenizer.rs` 等代码文件名，左侧显示可配置偏移量的连续行号。
-- **摸鱼防御体系**：
-  - `Alt + H`：系统级全局老板键，任意软件焦点下秒隐/秒显至系统托盘；
-  - `Ctrl + Shift + X`：紧急伪代码屏（瞬间将正文替换为逼真的分布式限流器/分区租约源码）；
-  - `F12`：无边框极简隐身浮层，支持 `Ctrl + 滚轮` 调透明度、`Ctrl + T` 置顶，直接叠放于真实 IDE 角落；
-  - `Ctrl + Shift + P`：仿 IDE 命令面板，极速搜索并执行一切操作。
+不伪造多余的假窗口外壳——默认就是一块**无边框、无外阴影、置顶、可 8 向自由拉伸**的纯文字悬浮窗，直接叠放在真正打开的 **IntelliJ IDEA** 或 **VS Code** 的编辑器空白区、控制台或代码旁边。平时界面里只有与目标 IDE 完全一致的配色与字体文字，鼠标移至顶部极细热区或右键点击才呼出操作。
 
-### 2. 笔趣阁 / 在线书源抓取 & 无广告净化引擎（纯 Rust）
-- **多书源并发搜书**：内置多套笔趣阁与中文小说站模板，支持 GET/POST 与 UTF-8/GBK 编码自动识别。
-- **URL 智能嗅探直连（免规则）**：站点换域名时无需改规则，直接粘贴任意小说目录页 URL，自动聚类提取章节目录并抽取正文。
-- **CSS + XPath 双选择器引擎**：支持简洁 CSS 选择器（如 `.listmain a::attr(href)`），并直接兼容导入原版 `misc/bs.json` XPath 书源，内置一键批量测速与在线规则调试器。
-- **强力广告净化 + 后台静默预加载**：自动剥离推广水印、求票提示、零宽干扰符并支持自定义正则过滤；自动缓存章节并在后台静默预取下一章。
-- **全格式支持**：本地 `TXT`（自动防乱码 + 自定义章节正则）、`EPUB` 解析，以及局域网 **Legado (开源阅读)** 书架与阅读进度同步。
+### 核心功能
+- **10 套精准 IDE 配色 + 字体 + 字号预设**：
+  - `IntelliJ IDEA Dark (New UI)` (`#1E1F22` / `#BCBEC4` / `JetBrains Mono 13px`)
+  - `IntelliJ IDEA Dark (注释灰)` (`#1E1F22` / `#7A7E85` + `// ` 前缀)
+  - `IntelliJ IDEA Darcula` (`#2B2B2B` / `#A9B7C6` / `JetBrains Mono 13px`)
+  - `IntelliJ IDEA Light` (`#FFFFFF` / `#1D1F23`)
+  - `VS Code Dark Modern` (`#1F1F1F` / `#CCCCCC` / `Consolas 14px`)
+  - `VS Code Dark+` (`#1E1E1E` / `#D4D4D4` / `Consolas 14px`)
+  - `VS Code Dark (注释绿)` (`#1F1F1F` / `#6A9955` + `// ` 前缀)
+  - `VS Code One Dark Pro` (`#282C34` / `#ABB2BF`)
+  - `VS Code Light+` (`#FFFFFF` / `#24292F`)
+  - `背景全透明隐形浮层 (0% 背景)`：完全透明背景，仅保留清晰文字
+- **背景与文字独立透明度**：`Ctrl + 滚轮` 调背景透明度（可 0% 全透明），`Alt + 滚轮` 独立调文字透明度；并支持 HEX 色值、字体、0.5px 步进字号、行高与边距自由微调。
+- **笔趣阁 / 在线书源抓取 & 纯净无广告引擎（纯 Rust）**：
+  - 支持多书源并发搜书（兼容 CSS 选择器与原版 `misc/bs.json` XPath，自动识别 UTF-8/GBK 编码）；
+  - 支持 **URL 智能嗅探直连**：站点换域名时无需写规则，直接粘贴小说目录页链接自动提取目录与正文；
+  - 内置强力去广告净化引擎（自动清除笔趣阁水印/推广语/防爬零宽字符）+ 自定义正则过滤 + 后台静默预加载下一章；
+  - 保留本地 `TXT`（自动防乱码 + 拖拽导入）、`EPUB` 解析与局域网 **Legado 开源阅读**同步。
+- **无感窗口自适配**：缩成极窄摸鱼条时，打开搜书/书源/设置弹窗会自动临时展开窗口，关闭弹窗后自动还原原悬浮条尺寸。
 
 ## 常用快捷键
 
-| 快捷键 | 功能 |
+| 快捷键 / 手势 | 功能 |
 | :--- | :--- |
-| `Alt + H` | 全局老板键（隐藏 / 显示窗口至托盘） |
-| `Ctrl + Shift + X` | 切换紧急伪代码屏 |
-| `F12` | 无边框极简隐身浮层 |
-| `Ctrl + Shift + P` | 打开仿 IDE 命令面板 |
-| `Ctrl + 滚轮` | 调节窗口透明度 |
-| `Ctrl + T` | 窗口置顶 / 取消置顶 |
-| `Ctrl + O` | 导入本地 TXT / EPUB（也支持直接拖入窗口） |
-| `←` / `→` | 上一章 / 下一章 |
-| `Space` | 开始 / 暂停平滑自动滚屏 |
-| `Ctrl + M` / `Ctrl + F` | 添加书签 / 全书检索 |
+| `右键点击任意处` | 打开完整功能菜单（搜书、切 IDE 预设、目录、书架、设置） |
+| `鼠标移到窗口顶部` | 淡入极细悬浮条（拖拽移动、切章、快切主题） |
+| `Ctrl + 滚轮` | 调节背景透明度（支持 0% 全透明背景、文字不透明） |
+| `Alt + 滚轮` | 独立调节文字透明度 |
+| `Ctrl + =` / `Ctrl + -` | 字号放大 / 缩小（0.5px 步进） |
+| `Alt + H` | 全局老板键（秒隐 / 秒显至系统托盘） |
+| `鼠标左右键同时按` / `Esc` | 快速隐藏窗口 |
+| `Ctrl + T` | 切换窗口置顶 |
+| `←` / `→` / `Space` | 上一章 / 下一章 / 自动滚屏 |
 | `F5` / `Ctrl + F5` | 刷新在线目录 / 强制重抓当前章 |
-
-## 构建与运行
-
-- **云端编译**：推送代码至 `master` 分支，GitHub Actions（[.github/workflows/build.yml](.github/workflows/build.yml)）会自动运行 Rust 单测、前端打包并输出便携版 `Reader.exe` 与 NSIS 安装包。
-- **本地开发**：需安装 Node/Bun 与 Rust (MSVC)，运行 `bun install && bun run tauri dev`。
-
-## 免责声明
-本软件为开源免费技术学习项目，软件本身不提供也不存储任何版权内容。所有在线规则与第三方网址均由用户自行配置与维护。

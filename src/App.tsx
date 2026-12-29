@@ -1,53 +1,48 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { IdeActivityBar } from './components/ide/IdeActivityBar';
-import { IdeSidebar } from './components/ide/IdeSidebar';
-import { IdeStatusBar } from './components/ide/IdeStatusBar';
-import { IdeTabBar } from './components/ide/IdeTabBar';
-import { IdeTitleBar } from './components/ide/IdeTitleBar';
+import { ContextMenu } from './components/floating/ContextMenu';
+import { FloatingReader } from './components/floating/FloatingReader';
+import { HoverToolbar } from './components/floating/HoverToolbar';
+import { ResizeHandles } from './components/floating/ResizeHandles';
 import { BookSourceModal } from './components/modals/BookSourceModal';
-import { CommandPalette } from './components/modals/CommandPalette';
 import { LegadoModal } from './components/modals/LegadoModal';
 import { OnlineSearchModal } from './components/modals/OnlineSearchModal';
 import { SettingsModal } from './components/modals/SettingsModal';
-import { MiniStealthBar } from './components/reader/MiniStealthBar';
-import { ReaderCanvas } from './components/reader/ReaderCanvas';
+import { ShelfAndTocModal } from './components/modals/ShelfAndTocModal';
 import { api, isTauriRuntime } from './services/api';
 import { useReaderStore } from './store/useReaderStore';
 
 export const App: React.FC = () => {
   const {
     settings,
-    stealthMode,
-    panicMode,
+    activeModal,
     toast,
     init,
-    toggleStealthMode,
-    togglePanicMode,
-    toggleAutoScroll,
     setActiveModal,
-    setSidebarTab,
     updateSettings,
     importLocalFile,
     loadChapter,
     refreshChapters,
     createBookmark,
+    toggleAutoScroll,
   } = useReaderStore();
+
+  const [ctxPos, setCtxPos] = useState<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     void init();
   }, [init]);
 
-  // Listen for Rust tray events & Tauri native file drop
+  // Listen to tray reset-opacity event and native file drop
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    let unlistenPanic: (() => void) | undefined;
+    let unlistenReset: (() => void) | undefined;
     let unlistenDrop: (() => void) | undefined;
 
-    void listen('reader:toggle-panic', () => {
-      useReaderStore.getState().togglePanicMode();
+    void listen('reader:reset-opacity', () => {
+      void useReaderStore.getState().updateSettings({ bgOpacity: 1.0, textOpacity: 0.95 });
     }).then((fn) => {
-      unlistenPanic = fn;
+      unlistenReset = fn;
     });
 
     void listen<{ paths?: string[] }>('tauri://drag-drop', (event) => {
@@ -60,12 +55,12 @@ export const App: React.FC = () => {
     });
 
     return () => {
-      unlistenPanic?.();
+      unlistenReset?.();
       unlistenDrop?.();
     };
   }, []);
 
-  // Global keyboard shortcuts & Ctrl+Wheel opacity adjustment
+  // Keyboard shortcuts & dual-opacity wheel controls (Ctrl+Wheel = bgOpacity, Alt+Wheel = textOpacity)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -75,32 +70,17 @@ export const App: React.FC = () => {
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT');
 
-      // Always allow emergency panic code toggle & Escape
-      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'x') {
-        e.preventDefault();
-        togglePanicMode();
-        return;
-      }
-      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'p') {
-        e.preventDefault();
-        setActiveModal('command');
-        return;
-      }
-      if (e.key === 'F12') {
-        e.preventDefault();
-        toggleStealthMode();
-        return;
-      }
       if (e.key === 'Escape') {
-        const state = useReaderStore.getState();
-        if (state.activeModal) {
+        if (ctxPos) {
+          setCtxPos(null);
+          return;
+        }
+        if (useReaderStore.getState().activeModal) {
           setActiveModal(null);
           return;
         }
-        if (state.panicMode) {
-          togglePanicMode(false);
-          return;
-        }
+        void api.windowHide();
+        return;
       }
 
       if (inInput) return;
@@ -120,16 +100,16 @@ export const App: React.FC = () => {
         void updateSettings({ alwaysOnTop: !state.settings.alwaysOnTop });
       } else if (e.ctrlKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
-        setSidebarTab('search');
+        setActiveModal('search');
       } else if (e.ctrlKey && e.key.toLowerCase() === 'm') {
         e.preventDefault();
         if (activeBook) void createBookmark(activeBook.scrollRatio);
       } else if (e.ctrlKey && (e.key === '=' || e.key === '+')) {
         e.preventDefault();
-        void updateSettings({ fontSize: Math.min(26, state.settings.fontSize + 1) });
+        void updateSettings({ fontSize: Math.min(24, state.settings.fontSize + 0.5) });
       } else if (e.ctrlKey && e.key === '-') {
         e.preventDefault();
-        void updateSettings({ fontSize: Math.max(11, state.settings.fontSize - 1) });
+        void updateSettings({ fontSize: Math.max(10, state.settings.fontSize - 0.5) });
       } else if (e.key === 'F5') {
         e.preventDefault();
         if (e.ctrlKey) {
@@ -152,10 +132,16 @@ export const App: React.FC = () => {
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey) {
         e.preventDefault();
-        const cur = useReaderStore.getState().settings.opacity;
+        const cur = useReaderStore.getState().settings.bgOpacity;
         const delta = e.deltaY < 0 ? 0.05 : -0.05;
-        const next = Math.max(0.18, Math.min(1, Number((cur + delta).toFixed(2))));
-        void updateSettings({ opacity: next });
+        const next = Math.max(0, Math.min(1, Number((cur + delta).toFixed(2))));
+        void updateSettings({ bgOpacity: next });
+      } else if (e.altKey) {
+        e.preventDefault();
+        const cur = useReaderStore.getState().settings.textOpacity;
+        const delta = e.deltaY < 0 ? 0.05 : -0.05;
+        const next = Math.max(0.15, Math.min(1, Number((cur + delta).toFixed(2))));
+        void updateSettings({ textOpacity: next });
       }
     };
 
@@ -166,68 +152,46 @@ export const App: React.FC = () => {
       window.removeEventListener('wheel', onWheel);
     };
   }, [
-    toggleStealthMode,
-    togglePanicMode,
-    toggleAutoScroll,
+    ctxPos,
     setActiveModal,
-    setSidebarTab,
     updateSettings,
     importLocalFile,
     loadChapter,
     refreshChapters,
     createBookmark,
+    toggleAutoScroll,
   ]);
 
   const handleMouseLeave = () => {
-    if (settings.hideOnMouseLeave) {
+    if (settings.hideOnMouseLeave && !activeModal && !ctxPos) {
       void api.windowHide();
-    } else if (settings.panicOnMouseLeave && !panicMode) {
-      togglePanicMode(true);
     }
   };
 
   return (
     <div
       onMouseLeave={handleMouseLeave}
-      className="w-screen h-screen flex flex-col overflow-hidden border"
+      className="w-screen h-screen relative overflow-hidden"
       style={{
-        opacity: settings.opacity,
-        backgroundColor: stealthMode ? 'var(--bg-editor)' : 'var(--bg-editor)',
-        borderColor: stealthMode ? 'transparent' : 'var(--border-strong)',
-        color: 'var(--fg-primary)',
+        border: settings.showBorder ? '1px solid var(--border-strong)' : 'none',
+        boxSizing: 'border-box',
       }}
     >
-      {stealthMode ? (
-        <>
-          <MiniStealthBar />
-          <ReaderCanvas />
-        </>
-      ) : (
-        <>
-          <IdeTitleBar />
-          <div className="flex-1 flex min-h-0 overflow-hidden">
-            <IdeActivityBar />
-            <IdeSidebar />
-            <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-              <IdeTabBar />
-              <ReaderCanvas />
-            </div>
-          </div>
-          <IdeStatusBar />
-        </>
-      )}
+      <ResizeHandles />
+      {!activeModal && <HoverToolbar />}
+      <FloatingReader onOpenContextMenu={setCtxPos} />
+      <ContextMenu pos={ctxPos} onClose={() => setCtxPos(null)} />
 
-      {/* Modals */}
+      {/* On-demand modals (zero footprint during normal reading) */}
+      <ShelfAndTocModal />
       <OnlineSearchModal />
       <BookSourceModal />
       <SettingsModal />
       <LegadoModal />
-      <CommandPalette />
 
-      {/* Subtle IDE-style notification toast */}
       {toast && (
         <div
-          className="fixed bottom-8 right-4 z-50 px-3 py-2 rounded border shadow-xl text-xs max-w-sm animate-fade-in"
+          className="fixed bottom-2 right-2 z-50 px-2.5 py-1 rounded border shadow-lg text-[11px] max-w-xs pointer-events-none"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor:

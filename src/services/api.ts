@@ -1,6 +1,16 @@
 import { invoke } from '@tauri-apps/api/core';
-import { getCurrentWindow } from '@tauri-apps/api/window';
+import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
+
+export type ResizeDir =
+  | 'East'
+  | 'North'
+  | 'NorthEast'
+  | 'NorthWest'
+  | 'South'
+  | 'SouthEast'
+  | 'SouthWest'
+  | 'West';
 import {
   AppBootstrap,
   AppSettings,
@@ -20,46 +30,49 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-const DEFAULT_SETTINGS: AppSettings = {
-  themeId: 'vscode-dark',
-  disguiseMode: 'block-doc',
-  disguiseFilenames: true,
-  showLineNumbers: true,
-  lineNumberOffset: 108,
-  showSidebar: true,
-  showStatusBar: true,
-  showBreadcrumbs: true,
-  fontFamily: "'JetBrains Mono', 'Cascadia Code', 'Consolas', 'Microsoft YaHei UI', monospace",
-  fontSize: 14,
-  lineHeight: 1.78,
-  letterSpacing: 0.2,
-  paragraphGap: 10,
-  contentMaxWidth: 820,
+export const DEFAULT_SETTINGS: AppSettings = {
+  themeId: 'idea-new-dark',
+  bgColor: '#1E1F22',
+  textColor: '#BCBEC4',
+  titleColor: '#7A7E85',
+  bgOpacity: 1.0,
+  textOpacity: 0.95,
+  fontFamily: "'JetBrains Mono', 'Consolas', 'Microsoft YaHei UI', monospace",
+  fontSize: 13,
+  lineHeight: 1.65,
+  letterSpacing: 0,
+  paragraphGap: 6,
+  paddingX: 14,
+  paddingY: 10,
   textIndent: false,
-  opacity: 1,
-  alwaysOnTop: false,
-  bossHotkey: 'Alt+H',
+  showBorder: false,
+  showChapterTitle: true,
+  showProgressHint: false,
+  prefixStyle: 'none',
+  alwaysOnTop: true,
+  skipTaskbar: false,
+  clickToPage: false,
+  enableMouseLrHide: true,
   hideOnMouseLeave: false,
-  panicOnMouseLeave: false,
-  autoScrollSpeed: 35,
+  bossHotkey: 'Alt+H',
+  autoScrollSpeed: 32,
   enableBuiltinAdClean: true,
   customCleanRules: [],
   chapterRegex: '',
   proxyUrl: '',
   legadoServerUrl: 'http://192.168.1.100:1122',
-  openBookIds: ['demo-guide'],
   activeBookId: 'demo-guide',
 };
 
 const MOCK_DEMO_BOOK: BookMeta = {
   id: 'demo-guide',
-  title: 'Reader v4 极客阅读指南',
-  author: 'Reader IDE',
+  title: 'Reader 悬浮窗使用指南',
+  author: 'Reader',
   kind: 'demo',
   pathOrUrl: '',
   sourceId: null,
-  sourceName: '内置文档',
-  disguiseFilename: 'WorkspaceEngine.ts',
+  sourceName: '内置说明',
+  disguiseFilename: 'Main.java',
   totalChapters: 3,
   currentChapter: 0,
   scrollRatio: 0,
@@ -69,24 +82,23 @@ const MOCK_DEMO_BOOK: BookMeta = {
 };
 
 const MOCK_CHAPTERS: ChapterMeta[] = [
-  { index: 0, title: '第1章 完美融入你的 IDE', url: '', cached: true },
+  { index: 0, title: '第1章 悬浮窗融入 IDE 指南', url: '', cached: true },
   { index: 1, title: '第2章 笔趣阁与无广告书源抓取', url: '', cached: true },
-  { index: 2, title: '第3章 快捷键与摸鱼防御体系', url: '', cached: true },
+  { index: 2, title: '第3章 快捷键与隐身操控', url: '', cached: true },
 ];
 
 const MOCK_CONTENTS: Record<number, ChapterContent> = {
   0: {
     bookId: 'demo-guide',
     chapterIndex: 0,
-    title: '第1章 完美融入你的 IDE',
+    title: '第1章 悬浮窗融入 IDE 指南',
     paragraphs: [
-      '欢迎来到 Reader v4（Rust + Tauri v2 全新重构版）。你现在看到的每一处配色、字体、行号槽、顶部标签栏和底部状态栏，都按照主流 IDE 的视觉规范逐像素还原。',
-      '点击顶部主题切换器或按下 Ctrl+Shift+P 打开命令面板，即可在 8 套高还原度主题之间瞬切：VS Code Dark+、VS Code Light+、One Dark Pro、IntelliJ IDEA New UI Dark、IDEA Darcula、IDEA Light、Tokyo Night 以及 Terminal Ghost。',
-      '切换 VS Code 主题时，窗口会自动呈现经典的左侧 Activity Bar、标签栏和面包屑导航；切换 IntelliJ IDEA 主题时，顶部会切换为 IDEA New UI 风格工具栏（包含分支名与 Run/Debug 伪装图标）以及左右 Tool Window 窄条。',
-      '更进一步，你可以在底部状态栏或设置中切换 5 种内容伪装渲染风格：纯净阅读、// 单行注释、/** JSDoc 注释块 */、Code Wrap 语法包裹，以及 [INFO] 实时运行日志流。',
-      '开启“书名代码化”后，你导入的小说在标签栏和文件树里会自动显示为 SessionManager.java、StreamTokenizer.rs 等逼真源码文件名，鼠标悬停才会浮现真实书名。',
+      '欢迎使用 Reader 极简悬浮窗版！整个窗口无边框、无外阴影、无任何多余工具栏，默认即可自由拖拽贴合到 IntelliJ IDEA / VS Code 的编辑器空白区、底部控制台或代码旁边。',
+      '右键点击窗口任意位置（或将鼠标移到窗口最顶部边缘），即可一键切换 10 套精准对齐真实 IDE 的配色、字体与字号预设：IntelliJ IDEA New UI Dark（正文/注释灰）、IDEA Darcula、IDEA Light、VS Code Dark Modern / Dark+ / 注释绿 / One Dark Pro / Light+，以及背景 0% 的纯透明文字浮层。',
+      '如果背景色与你正在用的 IDE 有一丁点色差，按右键 →「外观与配色设置」可以直接微调背景色 HEX、文字色 HEX、字体、字号、行高与内边距，实现肉眼零边界无缝融入。',
+      '按住窗口四条边或四个角可以任意拉伸大小（最小支持缩成单行/双行极窄条），按住顶部热区即可随意拖动位置。',
     ],
-    rawCharCount: 412,
+    rawCharCount: 342,
     cleanedAdsCount: 0,
     fromCache: true,
   },
@@ -95,26 +107,24 @@ const MOCK_CONTENTS: Record<number, ChapterContent> = {
     chapterIndex: 1,
     title: '第2章 笔趣阁与无广告书源抓取',
     paragraphs: [
-      'Reader v4 内置纯 Rust 高性能网络抓取与净化引擎，专门把笔趣阁等在线小说站点的章节正文抽离出来，剥离所有弹窗、推广水印、防盗乱码与分页碎片，全部统一按照你配置的 IDE 主题样式无广告渲染。',
-      '引擎支持两种阅读在线小说的方式：第一，在“在线搜书”面板中直接通过书源搜索书名并一键加入书架，支持批量测试各书源连通性与耗时；第二，如果某个站点更换了域名，你无需手写规则，直接把任意小说的目录页链接粘贴进“直连 URL 智能嗅探”，Rust 后端会自动识别 GBK/UTF-8 编码、聚类提取完整目录并智能抽取正文。',
-      '书源引擎同时支持简洁的 CSS 选择器以及原版 binbyu/Reader 的 XPath 语法，你可以在“书源管理”中一键导入原版 misc/bs.json 书源，也可以随时新增、编辑或在线测试规则提取效果。',
-      '阅读时，引擎会自动将读过的章节缓存到本地，并在后台静默预加载下一章，翻页几乎零等待。同时保留了本地 TXT（自动防乱码）、EPUB 电子书导入与局域网 Legado 开源阅读同步。',
+      '右键 →「笔趣阁搜书 / URL 直连」：支持多书源并发搜书，或者直接粘贴任意小说网站的目录页链接，Rust 后端会自动识别 GBK/UTF-8 编码、提取目录、剥离所有弹窗/水印/推广广告，统一按你当前的悬浮窗样式纯净显示。',
+      '右键 →「书源管理」：内置多套笔趣阁与中文小说站模板，支持一键批量测速、一键改域名、兼容导入原版 Reader 的 bs.json，还带实时规则调试器。',
+      '翻页时自动缓存已读章节并在后台静默预加载下一章；同时支持本地 TXT（自动防乱码）、EPUB 电子书直接拖入窗口打开，以及局域网 Legado 开源阅读同步。',
     ],
-    rawCharCount: 428,
+    rawCharCount: 256,
     cleanedAdsCount: 0,
     fromCache: true,
   },
   2: {
     bookId: 'demo-guide',
     chapterIndex: 2,
-    title: '第3章 快捷键与摸鱼防御体系',
+    title: '第3章 快捷键与隐身操控',
     paragraphs: [
-      '【全局老板键】默认 Alt + H：无论当前焦点在哪个软件，一键瞬间隐藏整个窗口至系统托盘，再按一次原位恢复（可在设置中自定义热键）。',
-      '【紧急伪代码屏】按下 Ctrl + Shift + X（或点击状态栏盾牌图标）：瞬间把阅读区替换为一段逼真的分布式缓存引擎源码，连正在翻页的手势都看不出破绽，适合有人直接走到工位背后时使用。',
-      '【无边框极简隐身】按下 F12：隐藏全部侧边栏、标题栏和状态栏，仅保留半透明极简文本浮层，按住顶部隐形条可拖拽叠放到真实 IDE 的终端面板或空白区域，搭配 Ctrl + 滚轮调节窗口透明度与 Ctrl + T 置顶。',
-      '【阅读操作】← / → 切换上一章 / 下一章，PageUp / PageDown 或 Space 翻页，Ctrl + F 全书关键词检索，Ctrl + M 添加书签，Ctrl + Shift + P 打开仿 IDE 命令面板快速执行任何指令。',
+      '【Ctrl + 滚轮】实时调节背景透明度（支持 0% 背景全透明、文字保持不透明！）；【Alt + 滚轮】独立调节文字透明度；【Ctrl + = / -】缩放字号。',
+      '【Alt + H】系统级全局老板键，随时一键秒隐/秒显至托盘；也可以【鼠标左右键同时按下】或按【Esc】快速隐藏窗口。',
+      '【Ctrl + T】切换窗口置顶；【← / →】切换上一章 / 下一章；【空格键】开始或暂停平滑自动滚屏；【右键菜单】随时切换主题、打开目录、搜书或设置。',
     ],
-    rawCharCount: 365,
+    rawCharCount: 210,
     cleanedAdsCount: 0,
     fromCache: true,
   },
@@ -165,34 +175,12 @@ const MOCK_SOURCES: BookSource[] = [
     contentNextKeyword: '',
     contentFilterRegex: '',
   },
-  {
-    id: 'preset-biquge-classic',
-    name: '经典笔趣阁结构 (listmain / #content)',
-    host: 'https://www.biquge.co',
-    group: '笔趣阁系列',
-    enabled: true,
-    searchUrl: 'https://www.biquge.co/search.php?q=%s',
-    searchMethod: 'GET',
-    searchParams: '',
-    charset: 'utf-8',
-    bookNameRule: '.result-game-item-title-link, .bookname a',
-    bookUrlRule: '.result-game-item-title-link::attr(href) | .bookname a::attr(href)',
-    bookAuthorRule: '.author',
-    chapterPageRule: '',
-    chapterTitleRule: '#list dl dd a, .listmain dl dd a',
-    chapterUrlRule: '#list dl dd a::attr(href) | .listmain dl dd a::attr(href)',
-    chapterNextUrlRule: '',
-    contentRule: '#content, #chaptercontent, #booktxt',
-    contentNextUrlRule: '',
-    contentNextKeyword: '下一页',
-    contentFilterRegex: '',
-  },
 ];
 
 export const api = {
   async bootstrap(): Promise<AppBootstrap> {
     if (!isTauriRuntime()) {
-      const saved = localStorage.getItem('reader-v4-preview-settings');
+      const saved = localStorage.getItem('reader-v41-preview-settings');
       const settings = saved ? { ...DEFAULT_SETTINGS, ...JSON.parse(saved) } : DEFAULT_SETTINGS;
       return {
         settings,
@@ -206,15 +194,10 @@ export const api = {
 
   async saveSettings(settings: AppSettings): Promise<void> {
     if (!isTauriRuntime()) {
-      localStorage.setItem('reader-v4-preview-settings', JSON.stringify(settings));
+      localStorage.setItem('reader-v41-preview-settings', JSON.stringify(settings));
       return;
     }
     return invoke('save_settings', { settings });
-  },
-
-  async toggleWindowVisibility(): Promise<void> {
-    if (!isTauriRuntime()) return;
-    return invoke('toggle_window_visibility');
   },
 
   async pickLocalBookFile(): Promise<string | null> {
@@ -291,11 +274,6 @@ export const api = {
     });
   },
 
-  async updateBookDisguiseName(bookId: string, disguiseFilename: string): Promise<void> {
-    if (!isTauriRuntime()) return;
-    return invoke('update_book_disguise_name', { bookId, disguiseFilename });
-  },
-
   async addBookmark(payload: {
     bookId: string;
     chapterIndex: number;
@@ -304,11 +282,7 @@ export const api = {
     snippet: string;
   }): Promise<Bookmark> {
     if (!isTauriRuntime()) {
-      return {
-        id: String(Date.now()),
-        ...payload,
-        createdAt: new Date().toISOString(),
-      };
+      return { id: String(Date.now()), ...payload, createdAt: new Date().toISOString() };
     }
     return invoke<Bookmark>('add_bookmark', payload);
   },
@@ -329,19 +303,10 @@ export const api = {
 
   async searchInBook(bookId: string, keyword: string): Promise<TextSearchHit[]> {
     if (!isTauriRuntime()) {
-      const hits: TextSearchHit[] = [];
-      for (const ch of MOCK_CHAPTERS) {
-        const c = MOCK_CONTENTS[ch.index];
-        const found = c.paragraphs.find((p) => p.includes(keyword));
-        if (found) {
-          hits.push({
-            chapterIndex: ch.index,
-            chapterTitle: ch.title,
-            snippet: found.slice(0, 70),
-          });
-        }
-      }
-      return hits;
+      return MOCK_CHAPTERS.flatMap((ch) => {
+        const found = MOCK_CONTENTS[ch.index]?.paragraphs.find((p) => p.includes(keyword));
+        return found ? [{ chapterIndex: ch.index, chapterTitle: ch.title, snippet: found.slice(0, 70) }] : [];
+      });
     }
     return invoke<TextSearchHit[]>('search_in_book', { bookId, keyword });
   },
@@ -384,8 +349,8 @@ export const api = {
         host: s.host,
         ok: true,
         statusCode: 200,
-        latencyMs: 142,
-        message: '浏览器预览模式模拟',
+        latencyMs: 120,
+        message: '预览模拟',
       }));
     }
     return invoke<SourceHealthResult[]>('check_all_sources_health');
@@ -408,27 +373,36 @@ export const api = {
     return invoke<BookMeta>('legado_add_book', { serverUrl, item });
   },
 
-  // Window control wrappers
-  async windowMinimize() {
-    if (isTauriRuntime()) await getCurrentWindow().minimize();
+  // Window helpers
+  async windowStartDrag() {
+    if (isTauriRuntime()) await getCurrentWindow().startDragging();
   },
-  async windowToggleMaximize() {
-    if (isTauriRuntime()) await getCurrentWindow().toggleMaximize();
-  },
-  async windowClose() {
-    if (isTauriRuntime()) await getCurrentWindow().close();
+  async windowStartResize(direction: ResizeDir) {
+    if (isTauriRuntime()) await getCurrentWindow().startResizeDragging(direction);
   },
   async windowHide() {
     if (isTauriRuntime()) await getCurrentWindow().hide();
   },
-  async windowStartDrag() {
-    if (isTauriRuntime()) await getCurrentWindow().startDragging();
+  async windowClose() {
+    if (isTauriRuntime()) await getCurrentWindow().close();
   },
   async windowSetAlwaysOnTop(val: boolean) {
     if (isTauriRuntime()) await getCurrentWindow().setAlwaysOnTop(val);
   },
-  async windowSetTitle(title: string) {
-    if (isTauriRuntime()) await getCurrentWindow().setTitle(title);
-    document.title = title;
+  async windowSetSkipTaskbar(val: boolean) {
+    if (isTauriRuntime()) await getCurrentWindow().setSkipTaskbar(val);
+  },
+  async windowGetLogicalSize(): Promise<{ width: number; height: number } | null> {
+    if (!isTauriRuntime()) return null;
+    const win = getCurrentWindow();
+    const [size, scale] = await Promise.all([win.innerSize(), win.scaleFactor()]);
+    return {
+      width: Math.round(size.width / scale),
+      height: Math.round(size.height / scale),
+    };
+  },
+  async windowSetLogicalSize(width: number, height: number) {
+    if (!isTauriRuntime()) return;
+    await getCurrentWindow().setSize(new LogicalSize(width, height));
   },
 };

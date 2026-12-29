@@ -1,13 +1,6 @@
 export type BookKind = 'demo' | 'txt' | 'epub' | 'online' | 'smarturl' | 'legado';
 
-export type DisguiseMode =
-  | 'clean'
-  | 'line-comment'
-  | 'block-doc'
-  | 'code-wrap'
-  | 'log-stream';
-
-export type IdeFamily = 'vscode' | 'idea' | 'terminal';
+export type PrefixStyle = 'none' | 'slash' | 'star' | 'hash';
 
 export interface Bookmark {
   id: string;
@@ -129,32 +122,35 @@ export interface LegadoShelfItem {
 
 export interface AppSettings {
   themeId: string;
-  disguiseMode: DisguiseMode;
-  disguiseFilenames: boolean;
-  showLineNumbers: boolean;
-  lineNumberOffset: number;
-  showSidebar: boolean;
-  showStatusBar: boolean;
-  showBreadcrumbs: boolean;
+  bgColor: string;
+  textColor: string;
+  titleColor: string;
+  bgOpacity: number;
+  textOpacity: number;
   fontFamily: string;
   fontSize: number;
   lineHeight: number;
   letterSpacing: number;
   paragraphGap: number;
-  contentMaxWidth: number;
+  paddingX: number;
+  paddingY: number;
   textIndent: boolean;
-  opacity: number;
+  showBorder: boolean;
+  showChapterTitle: boolean;
+  showProgressHint: boolean;
+  prefixStyle: PrefixStyle;
   alwaysOnTop: boolean;
-  bossHotkey: string;
+  skipTaskbar: boolean;
+  clickToPage: boolean;
+  enableMouseLrHide: boolean;
   hideOnMouseLeave: boolean;
-  panicOnMouseLeave: boolean;
+  bossHotkey: string;
   autoScrollSpeed: number;
   enableBuiltinAdClean: boolean;
   customCleanRules: CleanRule[];
   chapterRegex: string;
   proxyUrl: string;
   legadoServerUrl: string;
-  openBookIds: string[];
   activeBookId?: string | null;
 }
 

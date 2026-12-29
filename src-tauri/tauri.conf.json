@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Reader",
-  "version": "4.0.0",
-  "identifier": "com.reader.ide",
+  "version": "4.1.0",
+  "identifier": "com.reader.floating",
   "build": {
     "beforeDevCommand": "bun run dev",
     "devUrl": "http://localhost:1420",
@@ -14,14 +14,15 @@
     "windows": [
       {
         "label": "main",
-        "title": "reader-workspace — Visual Studio Code",
-        "width": 1060,
-        "height": 720,
-        "minWidth": 300,
-        "minHeight": 120,
+        "title": "Reader",
+        "width": 560,
+        "height": 300,
+        "minWidth": 200,
+        "minHeight": 40,
         "decorations": false,
         "transparent": true,
-        "shadow": true,
+        "shadow": false,
+        "alwaysOnTop": true,
         "resizable": true,
         "center": true
       }

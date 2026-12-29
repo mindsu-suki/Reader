@@ -20,31 +20,40 @@ pub fn run() {
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir().ok();
             let state = AppState::init(app_data_dir);
-            let boss_hotkey = state.settings.lock().unwrap().boss_hotkey.clone();
-            let always_on_top = state.settings.lock().unwrap().always_on_top;
+            let (boss_hotkey, always_on_top, skip_taskbar) = {
+                let s = state.settings.lock().unwrap();
+                (s.boss_hotkey.clone(), s.always_on_top, s.skip_taskbar)
+            };
 
             app.manage(state);
 
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_always_on_top(always_on_top);
+                let _ = win.set_skip_taskbar(skip_taskbar);
             }
 
             // Register global boss key (default Alt+H)
             let _ = register_boss_shortcut(app.handle(), &boss_hotkey);
 
             // Build discreet system tray menu
-            let show_item = MenuItem::with_id(app, "toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
-            let panic_item = MenuItem::with_id(app, "panic", "切换紧急伪代码屏", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "退出 Workspace", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &panic_item, &quit_item])?;
+            let show_item = MenuItem::with_id(app, "toggle", "显示 / 隐藏悬浮窗 (Alt+H)", true, None::<&str>)?;
+            let center_item = MenuItem::with_id(app, "center", "重置窗口居中并恢复不透明", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出 Reader", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &center_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("Code Workspace")
+                .tooltip("Reader")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "toggle" => toggle_main_window(app),
-                    "panic" => {
-                        let _ = app.emit("reader:toggle-panic", ());
+                    "center" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.center();
+                            let _ = win.set_focus();
+                        }
+                        let _ = app.emit("reader:reset-opacity", ());
                     }
                     "quit" => app.exit(0),
                     _ => {}
