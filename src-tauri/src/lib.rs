@@ -76,10 +76,21 @@ pub fn run() {
 
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    if let Some(panel) = window.app_handle().get_webview_window("panel") {
+                        let _ = panel.close();
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap_app,
             commands::save_settings,
             commands::toggle_window_visibility,
+            commands::open_panel_window,
+            commands::navigate_main_window,
             commands::import_local_book,
             commands::add_online_book,
             commands::add_smart_url_book,

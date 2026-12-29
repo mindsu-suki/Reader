@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
 
 export type ResizeDir =
@@ -373,6 +373,20 @@ export const api = {
     return invoke<BookMeta>('legado_add_book', { serverUrl, item });
   },
 
+  async openPanelWindow(tab: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke('open_panel_window', { tab });
+  },
+
+  async navigateMainWindow(
+    bookId: string,
+    chapterIndex?: number,
+    scrollRatio?: number,
+  ): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke('navigate_main_window', { bookId, chapterIndex, scrollRatio });
+  },
+
   // Window helpers
   async windowStartDrag() {
     if (isTauriRuntime()) await getCurrentWindow().startDragging();
@@ -391,18 +405,5 @@ export const api = {
   },
   async windowSetSkipTaskbar(val: boolean) {
     if (isTauriRuntime()) await getCurrentWindow().setSkipTaskbar(val);
-  },
-  async windowGetLogicalSize(): Promise<{ width: number; height: number } | null> {
-    if (!isTauriRuntime()) return null;
-    const win = getCurrentWindow();
-    const [size, scale] = await Promise.all([win.innerSize(), win.scaleFactor()]);
-    return {
-      width: Math.round(size.width / scale),
-      height: Math.round(size.height / scale),
-    };
-  },
-  async windowSetLogicalSize(width: number, height: number) {
-    if (!isTauriRuntime()) return;
-    await getCurrentWindow().setSize(new LogicalSize(width, height));
   },
 };

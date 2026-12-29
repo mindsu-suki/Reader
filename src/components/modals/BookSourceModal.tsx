@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -44,7 +44,7 @@ function createEmptySource(): BookSource {
   };
 }
 
-export const BookSourceModal: React.FC = () => {
+export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const {
     activeModal,
     sources,
@@ -69,7 +69,14 @@ export const BookSourceModal: React.FC = () => {
   const [testing, setTesting] = useState(false);
   const [testPreview, setTestPreview] = useState<RuleTestPreview | null>(null);
 
-  if (activeModal !== 'sources') return null;
+  useEffect(() => {
+    if (!draft && sources.length > 0) {
+      setSelectedId(sources[0].id);
+      setDraft({ ...sources[0] });
+    }
+  }, [draft, sources]);
+
+  if (!embedded && activeModal !== 'sources') return null;
 
   const selectSource = (s: BookSource) => {
     setSelectedId(s.id);
@@ -179,80 +186,82 @@ export const BookSourceModal: React.FC = () => {
     setDraft({ ...draft, [key]: val });
   };
 
-  return (
+  const body = (
     <div
-      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
-      onClick={() => setActiveModal(null)}
+      onClick={(e) => e.stopPropagation()}
+      className={
+        embedded
+          ? 'w-full h-full flex flex-col overflow-hidden text-xs'
+          : 'w-full max-w-5xl h-[84vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden text-xs'
+      }
+      style={{
+        backgroundColor: 'var(--bg-elevated)',
+        borderColor: 'var(--border-strong)',
+        color: 'var(--fg-primary)',
+      }}
     >
+      {/* Header toolbar */}
       <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-5xl h-[84vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden text-xs"
-        style={{
-          backgroundColor: 'var(--bg-elevated)',
-          borderColor: 'var(--border-strong)',
-          color: 'var(--fg-primary)',
-        }}
+        className="px-4 py-2.5 border-b flex items-center justify-between gap-2 shrink-0"
+        style={{ borderColor: 'var(--border)' }}
       >
-        {/* Header */}
-        <div
-          className="px-4 py-3 border-b flex items-center justify-between gap-2 shrink-0"
-          style={{ borderColor: 'var(--border)' }}
-        >
-          <div className="flex items-center gap-2">
-            <Database className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-            <span className="font-semibold text-sm">书源管理 & 规则调试器</span>
-            <span className="text-[11px]" style={{ color: 'var(--fg-muted)' }}>
-              同时支持 CSS 选择器与原版 Reader XPath (bs.json)
-            </span>
-          </div>
+        <div className="flex items-center gap-2">
+          <Database className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+          <span className="font-semibold text-sm">书源管理 & 规则调试器</span>
+          <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--fg-muted)' }}>
+            兼容 CSS 与原版 bs.json XPath
+          </span>
+        </div>
 
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={() => void handleHealthCheck()}
-              disabled={checkingHealth}
-              className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)] flex items-center gap-1"
-              style={{ borderColor: 'var(--border-strong)' }}
-            >
-              {checkingHealth ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Activity className="w-3.5 h-3.5" style={{ color: '#57965C' }} />
-              )}
-              <span>批量测速</span>
-            </button>
-            <button
-              onClick={() => setShowImport((v) => !v)}
-              className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)] flex items-center gap-1"
-              style={{ borderColor: 'var(--border-strong)' }}
-            >
-              <Upload className="w-3.5 h-3.5" />
-              <span>导入 JSON</span>
-            </button>
-            <button
-              onClick={() => void handleExportCopy()}
-              className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)] flex items-center gap-1"
-              style={{ borderColor: 'var(--border-strong)' }}
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>复制导出</span>
-            </button>
-            <button
-              onClick={() => void resetSources()}
-              className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)] flex items-center gap-1"
-              style={{ borderColor: 'var(--border-strong)' }}
-              title="恢复默认笔趣阁等预设书源"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>重置预设</span>
-            </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            onClick={() => void handleHealthCheck()}
+            disabled={checkingHealth}
+            className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)] flex items-center gap-1"
+            style={{ borderColor: 'var(--border-strong)' }}
+          >
+            {checkingHealth ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Activity className="w-3.5 h-3.5" style={{ color: '#57965C' }} />
+            )}
+            <span>批量测速</span>
+          </button>
+          <button
+            onClick={() => setShowImport((v) => !v)}
+            className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)] flex items-center gap-1"
+            style={{ borderColor: 'var(--border-strong)' }}
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>导入 JSON</span>
+          </button>
+          <button
+            onClick={() => void handleExportCopy()}
+            className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)] flex items-center gap-1"
+            style={{ borderColor: 'var(--border-strong)' }}
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>复制导出</span>
+          </button>
+          <button
+            onClick={() => void resetSources()}
+            className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)] flex items-center gap-1"
+            style={{ borderColor: 'var(--border-strong)' }}
+            title="恢复默认笔趣阁等预设书源"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>重置预设</span>
+          </button>
+          {!embedded && (
             <button
               onClick={() => setActiveModal(null)}
               className="p-1 rounded hover:bg-[var(--bg-hover)] ml-1"
             >
               <X className="w-4 h-4" />
             </button>
-          </div>
+          )}
         </div>
+      </div>
 
         {/* Optional Import Panel */}
         {showImport && (
@@ -602,6 +611,16 @@ export const BookSourceModal: React.FC = () => {
           </div>
         </div>
       </div>
+  );
+
+  if (embedded) return body;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
+      onClick={() => setActiveModal(null)}
+    >
+      {body}
     </div>
   );
 };

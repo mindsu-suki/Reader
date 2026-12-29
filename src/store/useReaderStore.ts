@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { api, DEFAULT_SETTINGS } from '../services/api';
+import { api, DEFAULT_SETTINGS, isTauriRuntime } from '../services/api';
 import { applyBlendTheme, getPresetById } from '../themes/ideThemes';
 import {
   AppSettings,
@@ -19,6 +19,11 @@ export type ModalKind =
   | 'settings'
   | 'legado';
 
+export function isPanelWindow(): boolean {
+  if (typeof window === 'undefined') return false;
+  return new URLSearchParams(window.location.search).has('panel');
+}
+
 interface ToastMessage {
   id: number;
   text: string;
@@ -34,13 +39,9 @@ interface ReaderStore {
 
   activeBookId: string | null;
   chapters: ChapterMeta[];
-  /** Ordered continuous chapter stream rendered in the scrollable viewport */
   loadedChapters: ChapterContent[];
-  /** Chapter index currently visible in the viewport */
   activeChapterIndex: number;
-  /** Target scroll ratio (0..1) applied once after opening/jumping to a chapter */
   pendingScrollRatio: number | null;
-  /** Incremented only on explicit book open / chapter jump so stream appends never reset scroll */
   jumpNonce: number;
 
   loadingChapter: boolean;
@@ -53,24 +54,27 @@ interface ReaderStore {
   autoScroll: boolean;
   toast: ToastMessage | null;
 
-  init: () => Promise<void>;
+  init: (loadContent?: boolean) => Promise<void>;
   notify: (text: string, kind?: 'info' | 'success' | 'error') => void;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   applyPreset: (presetId: string) => Promise<void>;
+
+  // Dual-window silent sync handlers (from Rust events)
+  syncExternalSettings: (settings: AppSettings) => void;
+  syncExternalBooks: (books: BookMeta[]) => void;
+  syncExternalSources: (sources: BookSource[]) => void;
+  syncExternalProgress: (bookId: string, chapterIndex: number, scrollRatio: number) => void;
 
   setActiveModal: (modal: ModalKind) => void;
   toggleAutoScroll: () => void;
 
   openBook: (bookId: string, chapterIndex?: number, scrollRatio?: number) => Promise<void>;
-  /** Explicit jump (TOC, bookmark, search, ←/→ shortcut, or force refresh) */
+  loadBookChaptersOnly: (bookId: string) => Promise<void>;
   loadChapter: (chapterIndex: number, forceRefresh?: boolean, scrollRatio?: number) => Promise<void>;
-  /** Seamlessly append the next chapter into the continuous stream */
   loadNextInStream: () => Promise<boolean>;
-  /** Seamlessly prepend the previous chapter into the continuous stream */
   loadPrevInStream: () => Promise<boolean>;
   clearPendingScrollRatio: () => void;
   refreshChapters: () => Promise<void>;
-  /** Called as user scrolls across chapter boundaries */
   reportVisibleProgress: (chapterIndex: number, scrollRatio: number) => void;
 
   importLocalFile: () => Promise<void>;
@@ -96,29 +100,6 @@ interface ReaderStore {
 
 let progressTimer: ReturnType<typeof setTimeout> | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
-let savedCompactSize: { width: number; height: number } | null = null;
-
-async function expandWindowIfTooSmall(modal: ModalKind) {
-  if (!modal) {
-    if (savedCompactSize) {
-      const prev = savedCompactSize;
-      savedCompactSize = null;
-      await api.windowSetLogicalSize(prev.width, prev.height);
-    }
-    return;
-  }
-
-  const cur = await api.windowGetLogicalSize();
-  if (!cur) return;
-  const minW = modal === 'sources' ? 780 : 620;
-  const minH = modal === 'sources' ? 540 : 480;
-  if (cur.width < minW || cur.height < minH) {
-    if (!savedCompactSize) {
-      savedCompactSize = cur;
-    }
-    await api.windowSetLogicalSize(Math.max(cur.width, minW), Math.max(cur.height, minH));
-  }
-}
 
 export const useReaderStore = create<ReaderStore>((set, get) => ({
   initialized: false,
@@ -153,7 +134,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     }, 2600);
   },
 
-  async init() {
+  async init(loadContent = true) {
     try {
       const boot = await api.bootstrap();
       const merged: AppSettings = { ...DEFAULT_SETTINGS, ...boot.settings };
@@ -169,10 +150,15 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         books: boot.books,
         sources: boot.sources,
         activeBookId: firstBook?.id ?? null,
+        activeChapterIndex: firstBook?.currentChapter ?? 0,
       });
 
       if (firstBook) {
-        await get().openBook(firstBook.id, firstBook.currentChapter, firstBook.scrollRatio);
+        if (loadContent) {
+          await get().openBook(firstBook.id, firstBook.currentChapter, firstBook.scrollRatio);
+        } else {
+          await get().loadBookChaptersOnly(firstBook.id);
+        }
       }
     } catch (err) {
       get().notify(`初始化失败: ${String(err)}`, 'error');
@@ -180,15 +166,52 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     }
   },
 
+  syncExternalSettings(incoming) {
+    const merged: AppSettings = { ...DEFAULT_SETTINGS, ...incoming };
+    set({ settings: merged });
+    applyBlendTheme(merged);
+    if (!isPanelWindow()) {
+      void api.windowSetAlwaysOnTop(merged.alwaysOnTop);
+      void api.windowSetSkipTaskbar(merged.skipTaskbar);
+    }
+  },
+
+  syncExternalBooks(books) {
+    const prevActive = get().activeBookId;
+    const stillExists = books.some((b) => b.id === prevActive);
+    const nextActive = stillExists ? prevActive : (books[0]?.id ?? null);
+    const activeBook = books.find((b) => b.id === nextActive);
+    set({
+      books,
+      activeBookId: nextActive,
+      activeChapterIndex: activeBook ? activeBook.currentChapter : get().activeChapterIndex,
+    });
+  },
+
+  syncExternalSources(sources) {
+    set({ sources });
+  },
+
+  syncExternalProgress(bookId, chapterIndex, scrollRatio) {
+    set({
+      books: get().books.map((b) =>
+        b.id === bookId ? { ...b, currentChapter: chapterIndex, scrollRatio } : b,
+      ),
+      activeChapterIndex: get().activeBookId === bookId ? chapterIndex : get().activeChapterIndex,
+    });
+  },
+
   async updateSettings(patch) {
     const next = { ...get().settings, ...patch };
     set({ settings: next });
     applyBlendTheme(next);
-    if (patch.alwaysOnTop !== undefined) {
-      void api.windowSetAlwaysOnTop(patch.alwaysOnTop);
-    }
-    if (patch.skipTaskbar !== undefined) {
-      void api.windowSetSkipTaskbar(patch.skipTaskbar);
+    if (!isPanelWindow()) {
+      if (patch.alwaysOnTop !== undefined) {
+        void api.windowSetAlwaysOnTop(patch.alwaysOnTop);
+      }
+      if (patch.skipTaskbar !== undefined) {
+        void api.windowSetSkipTaskbar(patch.skipTaskbar);
+      }
     }
     try {
       await api.saveSettings(next);
@@ -215,8 +238,13 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   setActiveModal(modal) {
+    // In Tauri desktop runtime, NEVER resize or cover the main floating reader!
+    // Open a dedicated native secondary window ("panel") instead.
+    if (modal && isTauriRuntime() && !isPanelWindow()) {
+      void api.openPanelWindow(modal);
+      return;
+    }
     set({ activeModal: modal });
-    void expandWindowIfTooSmall(modal);
   },
 
   toggleAutoScroll() {
@@ -225,7 +253,27 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     get().notify(next ? '自动滚屏已开启（空格暂停）' : '自动滚屏已暂停', 'info');
   },
 
+  async loadBookChaptersOnly(bookId) {
+    const book = get().books.find((b) => b.id === bookId);
+    set({
+      activeBookId: bookId,
+      activeChapterIndex: book?.currentChapter ?? 0,
+    });
+    try {
+      const chapters = await api.getBookChapters(bookId);
+      set({ chapters });
+    } catch {
+      set({ chapters: [] });
+    }
+  },
+
   async openBook(bookId, chapterIndex, scrollRatio) {
+    if (isPanelWindow() && isTauriRuntime()) {
+      await get().loadBookChaptersOnly(bookId);
+      void api.navigateMainWindow(bookId, chapterIndex, scrollRatio);
+      return;
+    }
+
     const book = get().books.find((b) => b.id === bookId);
     if (!book) return;
     set({
@@ -259,9 +307,15 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   async loadChapter(chapterIndex, forceRefresh = false, scrollRatio = 0) {
     const { activeBookId, chapters } = get();
     if (!activeBookId) return;
+
+    if (isPanelWindow() && isTauriRuntime()) {
+      set({ activeChapterIndex: chapterIndex });
+      void api.navigateMainWindow(activeBookId, chapterIndex, scrollRatio);
+      return;
+    }
+
     if (chapters.length > 0 && (chapterIndex < 0 || chapterIndex >= chapters.length)) return;
 
-    // If force refreshing a chapter already in stream, replace it in-place without destroying neighbors
     if (forceRefresh && get().loadedChapters.some((c) => c.chapterIndex === chapterIndex)) {
       set({ loadingChapter: true, chapterError: null, streamNextError: null });
       try {
@@ -328,17 +382,13 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
     const lastIdx = loadedChapters[loadedChapters.length - 1].chapterIndex;
     const nextIdx = lastIdx + 1;
-    if (nextIdx >= chapters.length) {
-      return false;
-    }
-    if (loadedChapters.some((c) => c.chapterIndex === nextIdx)) {
+    if (nextIdx >= chapters.length || loadedChapters.some((c) => c.chapterIndex === nextIdx)) {
       return false;
     }
 
     set({ loadingNext: true, streamNextError: null });
     try {
       const nextContent = await api.getChapterContent(activeBookId, nextIdx, false);
-      // Guard against book change or jump while awaiting network
       const latest = get();
       if (
         latest.activeBookId !== activeBookId ||
@@ -370,13 +420,9 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     }
 
     const firstIdx = loadedChapters[0].chapterIndex;
-    if (firstIdx === 0) {
-      return false;
-    }
+    if (firstIdx === 0) return false;
     const prevIdx = firstIdx - 1;
-    if (loadedChapters.some((c) => c.chapterIndex === prevIdx)) {
-      return false;
-    }
+    if (loadedChapters.some((c) => c.chapterIndex === prevIdx)) return false;
 
     set({ loadingPrev: true });
     try {
@@ -475,7 +521,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       get().notify(`正在抓取《${payload.title}》目录...`, 'info');
       const book = await api.addOnlineBook(payload);
       await get().upsertBookFromExternal(book);
-      get().setActiveModal(null);
+      if (!isPanelWindow()) get().setActiveModal(null);
       get().notify(`已加入阅读：《${book.title}》（${book.totalChapters} 章）`, 'success');
     } catch (err) {
       get().notify(`拉取失败: ${String(err)}`, 'error');
@@ -488,7 +534,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       get().notify('正在智能提取目录与编码...', 'info');
       const book = await api.addSmartUrlBook(tocUrl);
       await get().upsertBookFromExternal(book);
-      get().setActiveModal(null);
+      if (!isPanelWindow()) get().setActiveModal(null);
       get().notify(`直连成功：《${book.title}》（${book.totalChapters} 章）`, 'success');
     } catch (err) {
       get().notify(`智能提取失败: ${String(err)}`, 'error');

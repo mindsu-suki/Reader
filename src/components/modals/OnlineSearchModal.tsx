@@ -12,7 +12,7 @@ import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { SearchResultItem } from '../../types/reader';
 
-export const OnlineSearchModal: React.FC = () => {
+export const OnlineSearchModal: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const {
     activeModal,
     sources,
@@ -32,7 +32,7 @@ export const OnlineSearchModal: React.FC = () => {
   const [tocUrl, setTocUrl] = useState('');
   const [smartLoading, setSmartLoading] = useState(false);
 
-  if (activeModal !== 'online') return null;
+  if (!embedded && activeModal !== 'online') return null;
 
   const enabledSources = sources.filter((s) => s.enabled);
 
@@ -91,21 +91,21 @@ export const OnlineSearchModal: React.FC = () => {
     }
   };
 
-  return (
+  const body = (
     <div
-      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
-      onClick={() => setActiveModal(null)}
+      onClick={(e) => e.stopPropagation()}
+      className={
+        embedded
+          ? 'w-full h-full flex flex-col overflow-hidden'
+          : 'w-full max-w-2xl max-h-[82vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden'
+      }
+      style={{
+        backgroundColor: 'var(--bg-elevated)',
+        borderColor: 'var(--border-strong)',
+        color: 'var(--fg-primary)',
+      }}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl max-h-[82vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden"
-        style={{
-          backgroundColor: 'var(--bg-elevated)',
-          borderColor: 'var(--border-strong)',
-          color: 'var(--fg-primary)',
-        }}
-      >
-        {/* Header */}
+      {!embedded && (
         <div
           className="px-4 py-3 border-b flex items-center justify-between"
           style={{ borderColor: 'var(--border)' }}
@@ -121,6 +121,7 @@ export const OnlineSearchModal: React.FC = () => {
             <X className="w-4 h-4" />
           </button>
         </div>
+      )}
 
         {/* Mode Tabs */}
         <div
@@ -331,6 +332,16 @@ export const OnlineSearchModal: React.FC = () => {
           )}
         </div>
       </div>
+  );
+
+  if (embedded) return body;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
+      onClick={() => setActiveModal(null)}
+    >
+      {body}
     </div>
   );
 };

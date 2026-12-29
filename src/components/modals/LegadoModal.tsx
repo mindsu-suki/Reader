@@ -4,7 +4,7 @@ import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { LegadoShelfItem } from '../../types/reader';
 
-export const LegadoModal: React.FC = () => {
+export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const {
     activeModal,
     settings,
@@ -20,7 +20,7 @@ export const LegadoModal: React.FC = () => {
   const [items, setItems] = useState<LegadoShelfItem[]>([]);
   const [err, setErr] = useState<string | null>(null);
 
-  if (activeModal !== 'legado') return null;
+  if (!embedded && activeModal !== 'legado') return null;
 
   const handleFetch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,20 +53,21 @@ export const LegadoModal: React.FC = () => {
     }
   };
 
-  return (
+  const body = (
     <div
-      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
-      onClick={() => setActiveModal(null)}
+      onClick={(e) => e.stopPropagation()}
+      className={
+        embedded
+          ? 'w-full h-full flex flex-col overflow-hidden text-xs'
+          : 'w-full max-w-xl max-h-[80vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden text-xs'
+      }
+      style={{
+        backgroundColor: 'var(--bg-elevated)',
+        borderColor: 'var(--border-strong)',
+        color: 'var(--fg-primary)',
+      }}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-xl max-h-[80vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden text-xs"
-        style={{
-          backgroundColor: 'var(--bg-elevated)',
-          borderColor: 'var(--border-strong)',
-          color: 'var(--fg-primary)',
-        }}
-      >
+      {!embedded && (
         <div
           className="px-4 py-3 border-b flex items-center justify-between"
           style={{ borderColor: 'var(--border)' }}
@@ -82,6 +83,7 @@ export const LegadoModal: React.FC = () => {
             <X className="w-4 h-4" />
           </button>
         </div>
+      )}
 
         <div className="p-4 flex-1 overflow-y-auto space-y-3">
           <form onSubmit={(e) => void handleFetch(e)} className="flex gap-2">
@@ -148,6 +150,16 @@ export const LegadoModal: React.FC = () => {
           </div>
         </div>
       </div>
+  );
+
+  if (embedded) return body;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
+      onClick={() => setActiveModal(null)}
+    >
+      {body}
     </div>
   );
 };

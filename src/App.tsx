@@ -11,6 +11,7 @@ import { SettingsModal } from './components/modals/SettingsModal';
 import { ShelfAndTocModal } from './components/modals/ShelfAndTocModal';
 import { api, isTauriRuntime } from './services/api';
 import { useReaderStore } from './store/useReaderStore';
+import { AppSettings, BookMeta, BookSource } from './types/reader';
 
 export const App: React.FC = () => {
   const {
@@ -33,30 +34,54 @@ export const App: React.FC = () => {
     void init();
   }, [init]);
 
-  // Listen to tray reset-opacity event and native file drop
+  // Listen to tray events, native file drop, and real-time sync from independent Panel window
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    let unlistenReset: (() => void) | undefined;
-    let unlistenDrop: (() => void) | undefined;
+    const unsubs: (() => void)[] = [];
 
     void listen('reader:reset-opacity', () => {
       void useReaderStore.getState().updateSettings({ bgOpacity: 1.0, textOpacity: 0.95 });
-    }).then((fn) => {
-      unlistenReset = fn;
-    });
+    }).then((fn) => unsubs.push(fn));
 
     void listen<{ paths?: string[] }>('tauri://drag-drop', (event) => {
       const first = event.payload?.paths?.[0];
       if (first) {
         void useReaderStore.getState().importLocalPath(first);
       }
-    }).then((fn) => {
-      unlistenDrop = fn;
-    });
+    }).then((fn) => unsubs.push(fn));
+
+    void listen<AppSettings>('sync:settings', (e) => {
+      useReaderStore.getState().syncExternalSettings(e.payload);
+    }).then((fn) => unsubs.push(fn));
+
+    void listen<BookMeta[]>('sync:books', (e) => {
+      useReaderStore.getState().syncExternalBooks(e.payload);
+    }).then((fn) => unsubs.push(fn));
+
+    void listen<BookSource[]>('sync:sources', (e) => {
+      useReaderStore.getState().syncExternalSources(e.payload);
+    }).then((fn) => unsubs.push(fn));
+
+    void listen<{
+      bookId: string;
+      chapterIndex?: number | null;
+      scrollRatio?: number | null;
+    }>('sync:navigate', (e) => {
+      const { bookId, chapterIndex, scrollRatio } = e.payload;
+      const st = useReaderStore.getState();
+      if (bookId === st.activeBookId && chapterIndex !== undefined && chapterIndex !== null) {
+        void st.loadChapter(chapterIndex, false, scrollRatio ?? 0);
+      } else {
+        void st.openBook(
+          bookId,
+          chapterIndex ?? undefined,
+          scrollRatio ?? undefined,
+        );
+      }
+    }).then((fn) => unsubs.push(fn));
 
     return () => {
-      unlistenReset?.();
-      unlistenDrop?.();
+      for (const fn of unsubs) fn();
     };
   }, []);
 

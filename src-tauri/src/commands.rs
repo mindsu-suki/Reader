@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::books::epub::parse_epub_file;
@@ -54,12 +54,58 @@ pub fn toggle_main_window(app: &AppHandle) {
         let minimized = win.is_minimized().unwrap_or(false);
         if visible && !minimized {
             let _ = win.hide();
+            if let Some(panel) = app.get_webview_window("panel") {
+                let _ = panel.hide();
+            }
         } else {
             let _ = win.unminimize();
             let _ = win.show();
             let _ = win.set_focus();
         }
     }
+}
+
+#[tauri::command]
+pub fn open_panel_window(app: AppHandle, tab: String) -> Result<(), String> {
+    if let Some(panel) = app.get_webview_window("panel") {
+        let _ = panel.unminimize();
+        let _ = panel.show();
+        let _ = panel.set_focus();
+        let _ = app.emit_to("panel", "panel:switch-tab", &tab);
+        return Ok(());
+    }
+
+    let url_str = format!("index.html?panel={tab}");
+    let width = if tab == "sources" { 860.0 } else { 740.0 };
+    let height = if tab == "sources" { 580.0 } else { 540.0 };
+
+    WebviewWindowBuilder::new(&app, "panel", WebviewUrl::App(url_str.into()))
+        .title("Reader — 管理与外观设置")
+        .inner_size(width, height)
+        .min_inner_size(560.0, 420.0)
+        .center()
+        .always_on_top(true)
+        .decorations(true)
+        .resizable(true)
+        .build()
+        .map_err(|e| format!("打开独立管理窗口失败: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn navigate_main_window(
+    app: AppHandle,
+    book_id: String,
+    chapter_index: Option<usize>,
+    scroll_ratio: Option<f64>,
+) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "bookId": book_id,
+        "chapterIndex": chapter_index,
+        "scrollRatio": scroll_ratio,
+    });
+    let _ = app.emit_to("main", "sync:navigate", payload);
+    Ok(())
 }
 
 pub fn register_boss_shortcut(app: &AppHandle, hotkey: &str) -> Result<(), String> {
@@ -101,6 +147,7 @@ pub fn save_settings(
 
     *state.settings.lock().unwrap() = settings.clone();
     state.storage.save_settings(&settings)?;
+    let _ = app.emit("sync:settings", &settings);
 
     if old_hotkey != new_hotkey {
         let _ = register_boss_shortcut(&app, &new_hotkey);
@@ -114,7 +161,11 @@ pub fn toggle_window_visibility(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn import_local_book(state: State<'_, AppState>, path: String) -> Result<BookMeta, String> {
+pub fn import_local_book(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<BookMeta, String> {
     let pb = PathBuf::from(&path);
     if !pb.exists() {
         return Err(format!("文件不存在: {path}"));
@@ -186,11 +237,13 @@ pub fn import_local_book(state: State<'_, AppState>, path: String) -> Result<Boo
         meta
     };
     state.storage.save_books(&books)?;
+    let _ = app.emit("sync:books", books.clone());
     Ok(book_meta)
 }
 
 #[tauri::command]
 pub async fn add_online_book(
+    app: AppHandle,
     state: State<'_, AppState>,
     source_id: String,
     title: String,
@@ -238,11 +291,13 @@ pub async fn add_online_book(
         meta
     };
     state.storage.save_books(&books)?;
+    let _ = app.emit("sync:books", books.clone());
     Ok(book_meta)
 }
 
 #[tauri::command]
 pub async fn add_smart_url_book(
+    app: AppHandle,
     state: State<'_, AppState>,
     toc_url: String,
 ) -> Result<BookMeta, String> {
@@ -285,6 +340,7 @@ pub async fn add_smart_url_book(
         meta
     };
     state.storage.save_books(&books)?;
+    let _ = app.emit("sync:books", books.clone());
     Ok(book_meta)
 }
 
@@ -545,18 +601,20 @@ fn spawn_prefetch_next(state: &State<'_, AppState>, book_id: &str, current_index
 
 #[tauri::command]
 pub async fn update_book_progress(
+    app: AppHandle,
     state: State<'_, AppState>,
     book_id: String,
     chapter_index: usize,
     scroll_ratio: f64,
     chapter_title: Option<String>,
 ) -> Result<(), String> {
+    let clamped = scroll_ratio.clamp(0.0, 1.0);
     let legado_sync_info = {
         let mut books = state.books.lock().unwrap();
         let mut sync = None;
         if let Some(b) = books.iter_mut().find(|b| b.id == book_id) {
             b.current_chapter = chapter_index;
-            b.scroll_ratio = scroll_ratio.clamp(0.0, 1.0);
+            b.scroll_ratio = clamped;
             b.last_read_at = chrono::Local::now().to_rfc3339();
             if b.kind == BookKind::Legado {
                 sync = Some((
@@ -569,6 +627,16 @@ pub async fn update_book_progress(
         state.storage.save_books(&books)?;
         sync
     };
+
+    let _ = app.emit_to(
+        "panel",
+        "sync:progress",
+        serde_json::json!({
+            "bookId": book_id,
+            "chapterIndex": chapter_index,
+            "scrollRatio": clamped,
+        }),
+    );
 
     if let Some((srv_opt, name, author)) = legado_sync_info {
         let settings = state.settings.lock().unwrap().clone();
@@ -602,6 +670,7 @@ pub fn update_book_disguise_name(
 
 #[tauri::command]
 pub fn add_bookmark(
+    app: AppHandle,
     state: State<'_, AppState>,
     book_id: String,
     chapter_index: usize,
@@ -623,11 +692,13 @@ pub fn add_bookmark(
         b.bookmarks.insert(0, bm.clone());
     }
     state.storage.save_books(&books)?;
+    let _ = app.emit("sync:books", books.clone());
     Ok(bm)
 }
 
 #[tauri::command]
 pub fn remove_bookmark(
+    app: AppHandle,
     state: State<'_, AppState>,
     book_id: String,
     bookmark_id: String,
@@ -636,17 +707,21 @@ pub fn remove_bookmark(
     if let Some(b) = books.iter_mut().find(|b| b.id == book_id) {
         b.bookmarks.retain(|m| m.id != bookmark_id);
     }
-    state.storage.save_books(&books)
+    state.storage.save_books(&books)?;
+    let _ = app.emit("sync:books", books.clone());
+    Ok(())
 }
 
 #[tauri::command]
-pub fn remove_book(state: State<'_, AppState>, book_id: String) -> Result<(), String> {
-    {
+pub fn remove_book(app: AppHandle, state: State<'_, AppState>, book_id: String) -> Result<(), String> {
+    let snapshot = {
         let mut books = state.books.lock().unwrap();
         books.retain(|b| b.id != book_id);
         state.storage.save_books(&books)?;
-    }
+        books.clone()
+    };
     let _ = state.storage.clear_book_cache(&book_id);
+    let _ = app.emit("sync:books", snapshot);
     Ok(())
 }
 
@@ -749,23 +824,28 @@ pub async fn search_online_books(
 
 #[tauri::command]
 pub fn save_book_sources(
+    app: AppHandle,
     state: State<'_, AppState>,
     sources: Vec<BookSource>,
 ) -> Result<(), String> {
     *state.sources.lock().unwrap() = sources.clone();
-    state.storage.save_sources(&sources)
+    state.storage.save_sources(&sources)?;
+    let _ = app.emit("sync:sources", &sources);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn reset_preset_sources(state: State<'_, AppState>) -> Result<Vec<BookSource>, String> {
+pub fn reset_preset_sources(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<BookSource>, String> {
     let presets = builtin_presets();
     *state.sources.lock().unwrap() = presets.clone();
     state.storage.save_sources(&presets)?;
+    let _ = app.emit("sync:sources", &presets);
     Ok(presets)
 }
 
 #[tauri::command]
 pub fn import_sources_json(
+    app: AppHandle,
     state: State<'_, AppState>,
     json_content: String,
 ) -> Result<Vec<BookSource>, String> {
@@ -781,6 +861,7 @@ pub fn import_sources_json(
     }
     let cloned = sources.clone();
     state.storage.save_sources(&cloned)?;
+    let _ = app.emit("sync:sources", &cloned);
     Ok(cloned)
 }
 
@@ -827,6 +908,7 @@ pub async fn legado_list_shelf(
 
 #[tauri::command]
 pub async fn legado_add_book(
+    app: AppHandle,
     state: State<'_, AppState>,
     server_url: String,
     item: LegadoShelfItem,
@@ -864,5 +946,6 @@ pub async fn legado_add_book(
         m
     };
     state.storage.save_books(&books)?;
+    let _ = app.emit("sync:books", books.clone());
     Ok(meta)
 }

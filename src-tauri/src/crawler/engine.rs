@@ -300,7 +300,19 @@ pub async fn fetch_online_chapter_content(
         extra_regex,
     );
 
-    if cleaned.paragraphs.is_empty() {
+    // Strip redundant first paragraph if it duplicates the chapter title (common on Biquge pages)
+    let mut paragraphs = cleaned.paragraphs;
+    if let Some(first) = paragraphs.first() {
+        let norm_first: String = first.chars().filter(|c| !c.is_whitespace()).collect();
+        let norm_title: String = chapter.title.chars().filter(|c| !c.is_whitespace()).collect();
+        if !norm_title.is_empty()
+            && (norm_first == norm_title || norm_first.starts_with(&norm_title) && norm_first.chars().count() <= norm_title.chars().count() + 8)
+        {
+            paragraphs.remove(0);
+        }
+    }
+
+    if paragraphs.is_empty() {
         return Err("抓取到页面但正文为空，可能是网站改版或触发反爬验证。".into());
     }
 
@@ -308,7 +320,7 @@ pub async fn fetch_online_chapter_content(
         book_id: book_id.to_string(),
         chapter_index: chapter.index,
         title: chapter.title.clone(),
-        paragraphs: cleaned.paragraphs,
+        paragraphs,
         raw_char_count: cleaned.raw_char_count,
         cleaned_ads_count: cleaned.cleaned_ads_count,
         from_cache: false,
@@ -317,14 +329,16 @@ pub async fn fetch_online_chapter_content(
 
 /// Guard against accidentally concatenating the *next chapter* when looking for "下一页" pagination.
 fn is_same_chapter_subpage(base_chapter_url: &str, candidate_url: &str) -> bool {
-    let stem_a = base_chapter_url
+    let base_trimmed = base_chapter_url.trim_end_matches('/');
+    let cand_trimmed = candidate_url.trim_end_matches('/');
+    let stem_a = base_trimmed
         .rsplit('/')
         .next()
         .unwrap_or("")
         .split('.')
         .next()
         .unwrap_or("");
-    let stem_b = candidate_url
+    let stem_b = cand_trimmed
         .rsplit('/')
         .next()
         .unwrap_or("")
@@ -336,6 +350,7 @@ fn is_same_chapter_subpage(base_chapter_url: &str, candidate_url: &str) -> bool 
     }
     stem_b.starts_with(&format!("{stem_a}_"))
         || stem_b.starts_with(&format!("{stem_a}-"))
+        || cand_trimmed.starts_with(&format!("{base_trimmed}/"))
         || candidate_url.contains("page=")
 }
 

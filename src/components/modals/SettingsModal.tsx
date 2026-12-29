@@ -12,7 +12,7 @@ const FONT_PRESETS = [
   { label: '微软雅黑 UI', value: "'Microsoft YaHei UI', 'PingFang SC', sans-serif" },
 ];
 
-export const SettingsModal: React.FC = () => {
+export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const {
     activeModal,
     settings,
@@ -27,7 +27,7 @@ export const SettingsModal: React.FC = () => {
   const [newRulePattern, setNewRulePattern] = useState('');
   const [newRuleRegex, setNewRuleRegex] = useState(false);
 
-  if (activeModal !== 'settings') return null;
+  if (!embedded && activeModal !== 'settings') return null;
 
   const handleAddCleanRule = async () => {
     if (!newRulePattern.trim()) return;
@@ -43,21 +43,21 @@ export const SettingsModal: React.FC = () => {
     setNewRulePattern('');
   };
 
-  return (
+  const body = (
     <div
-      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-3"
-      onClick={() => setActiveModal(null)}
+      onClick={(e) => e.stopPropagation()}
+      className={
+        embedded
+          ? 'w-full h-full flex flex-col overflow-hidden text-xs'
+          : 'w-full max-w-2xl h-[88vh] max-h-[560px] flex flex-col rounded-lg border shadow-2xl overflow-hidden text-xs'
+      }
+      style={{
+        backgroundColor: 'var(--bg-elevated)',
+        borderColor: 'var(--border-strong)',
+        color: 'var(--fg-primary)',
+      }}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl h-[88vh] max-h-[560px] flex flex-col rounded-lg border shadow-2xl overflow-hidden text-xs"
-        style={{
-          backgroundColor: 'var(--bg-elevated)',
-          borderColor: 'var(--border-strong)',
-          color: 'var(--fg-primary)',
-        }}
-      >
-        {/* Header */}
+      {!embedded && (
         <div
           className="px-4 py-2.5 border-b flex items-center justify-between shrink-0"
           style={{ borderColor: 'var(--border)' }}
@@ -73,6 +73,7 @@ export const SettingsModal: React.FC = () => {
             <X className="w-4 h-4" />
           </button>
         </div>
+      )}
 
         <div className="flex-1 flex overflow-hidden">
           {/* Left nav */}
@@ -539,6 +540,16 @@ export const SettingsModal: React.FC = () => {
           </div>
         </div>
       </div>
+  );
+
+  if (embedded) return body;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-3"
+      onClick={() => setActiveModal(null)}
+    >
+      {body}
     </div>
   );
 };
