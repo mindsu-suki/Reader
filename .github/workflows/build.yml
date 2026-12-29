@@ -1,0 +1,80 @@
+name: Build Reader
+
+on:
+  push:
+    branches: [ master, main ]
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: 'Build configuration (Release or Debug)'
+        type: choice
+        default: Release
+        options:
+          - Release
+          - Debug
+      networkless:
+        description: 'Also build networkless version'
+        type: boolean
+        default: false
+
+jobs:
+  build-x64:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Show build toolchain info
+        shell: pwsh
+        run: |
+          msbuild -version
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            & $vswhere -all -property displayName
+            & $vswhere -all -property installationPath
+          }
+
+      - name: Build Reader (x64)
+        shell: pwsh
+        run: |
+          $cfg = "${{ inputs.configuration || 'Release' }}"
+          msbuild Reader.sln /p:Configuration=$cfg /p:Platform=x64 /t:Clean,Build /m /v:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "x64\$cfg\Reader.exe" "dist\Reader.exe"
+          Copy-Item "misc\readme.txt" "dist\readme.txt"
+
+      - name: Build Reader (x64 Networkless)
+        if: ${{ inputs.networkless }}
+        shell: pwsh
+        run: |
+          $cfg = "${{ inputs.configuration || 'Release' }}"
+          $vcxproj = "Reader\Reader.vcxproj"
+          Copy-Item $vcxproj "$vcxproj.bak"
+          try {
+            $content = Get-Content $vcxproj -Raw -Encoding UTF8
+            $content = $content.Replace('ENABLE_NETWORK;', '')
+            Set-Content $vcxproj -Value $content -NoNewline -Encoding UTF8
+            msbuild Reader.sln /p:Configuration=$cfg /p:Platform=x64 /t:Clean,Build /m /v:minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Copy-Item "x64\$cfg\Reader.exe" "dist\Reader_networkless.exe"
+          } finally {
+            Move-Item "$vcxproj.bak" $vcxproj -Force
+          }
+
+      - name: Verify outputs
+        shell: pwsh
+        run: |
+          Get-ChildItem dist | Select-Object Name, Length, LastWriteTime
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Reader-x64-${{ inputs.configuration || 'Release' }}
+          path: dist/
+          retention-days: 30
