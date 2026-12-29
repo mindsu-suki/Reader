@@ -26,6 +26,7 @@ export const HoverToolbar: React.FC = () => {
     books,
     activeBookId,
     chapters,
+    activeChapterIndex,
     applyPreset,
     loadChapter,
     setActiveModal,
@@ -36,7 +37,7 @@ export const HoverToolbar: React.FC = () => {
   const [presetOpen, setPresetOpen] = useState(false);
 
   const activeBook = books.find((b) => b.id === activeBookId);
-  const curIdx = activeBook?.currentChapter ?? 0;
+  const curIdx = activeChapterIndex;
   const preset = getPresetById(settings.themeId);
   const visible = hovered || presetOpen;
 

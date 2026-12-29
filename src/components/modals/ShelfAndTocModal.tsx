@@ -190,7 +190,7 @@ export const ShelfAndTocModal: React.FC = () => {
                   <div
                     key={bm.id}
                     onClick={() => {
-                      void loadChapter(bm.chapterIndex);
+                      void loadChapter(bm.chapterIndex, false, bm.scrollRatio);
                       setActiveModal(null);
                     }}
                     className="group px-2.5 py-2 rounded border cursor-pointer flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)]"

@@ -87,7 +87,7 @@ export const App: React.FC = () => {
 
       const state = useReaderStore.getState();
       const activeBook = state.books.find((b) => b.id === state.activeBookId);
-      const curIdx = activeBook?.currentChapter ?? 0;
+      const curIdx = state.activeChapterIndex;
 
       if (e.ctrlKey && e.key.toLowerCase() === 'o') {
         e.preventDefault();
