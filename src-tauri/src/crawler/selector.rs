@@ -178,8 +178,10 @@ fn compile_branch(raw_expr: &str) -> Option<CompiledBranch> {
             && !right.contains([' ', ']', '"', '\'', ')'])
             && !left.ends_with('[')
         {
-            css = left.trim().to_string();
-            attr = Some(right.trim().to_string());
+            let new_css = left.trim().to_string();
+            let new_attr = right.trim().to_string();
+            css = new_css;
+            attr = Some(new_attr);
         }
     }
 
@@ -254,7 +256,8 @@ pub fn select_values(doc: &Html, rule: &str, preserve_newlines: bool) -> Vec<Str
         // If strict child combinator yielded nothing (e.g. table/tbody mismatch), retry with descendant combinator
         if results.len() == before && branch.css.contains(" > ") {
             let relaxed = branch.css.replace(" > ", " ");
-            if let Ok(sel2) = Selector::parse(&relaxed) {
+            let sel2 = Selector::parse(&relaxed).ok();
+            if let Some(sel2) = sel2 {
                 collect_branch(doc, &sel2, &branch, preserve_newlines, &mut results);
             }
         }
