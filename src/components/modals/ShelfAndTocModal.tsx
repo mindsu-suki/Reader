@@ -20,9 +20,14 @@ import { TextSearchHit } from '../../types/reader';
 interface Props {
   embedded?: boolean;
   embeddedTab?: 'shelf' | 'toc' | 'search';
+  focusNonce?: number;
 }
 
-export const ShelfAndTocModal: React.FC<Props> = ({ embedded = false, embeddedTab }) => {
+export const ShelfAndTocModal: React.FC<Props> = ({
+  embedded = false,
+  embeddedTab,
+  focusNonce = 0,
+}) => {
   const {
     activeModal,
     books,
@@ -72,10 +77,19 @@ export const ShelfAndTocModal: React.FC<Props> = ({ embedded = false, embeddedTa
   // Automatically locate & center the currently reading chapter whenever TOC opens or chapter changes
   useEffect(() => {
     if (currentTab === 'toc' && !tocFilter.trim() && chapters.length > 0) {
-      const id = window.setTimeout(scrollToCurrentChapter, 30);
+      const id = window.setTimeout(scrollToCurrentChapter, 45);
       return () => window.clearTimeout(id);
     }
-  }, [currentTab, activeBookId, activeChapterIndex, chapters.length, tocFilter, reverseOrder, scrollToCurrentChapter]);
+  }, [
+    currentTab,
+    activeBookId,
+    activeChapterIndex,
+    chapters.length,
+    tocFilter,
+    reverseOrder,
+    focusNonce,
+    scrollToCurrentChapter,
+  ]);
 
   if (!isVisible) return null;
 

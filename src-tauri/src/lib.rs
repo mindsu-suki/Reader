@@ -76,14 +76,20 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { .. } = event {
-                    if let Some(panel) = window.app_handle().get_webview_window("panel") {
-                        let _ = panel.close();
-                    }
+        .on_window_event(|window, event| match window.label() {
+            "panel" => {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    // Hide instead of destroying so reopening is instant and never deadlocks WebView2
+                    api.prevent_close();
+                    let _ = window.hide();
                 }
             }
+            "main" => {
+                if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    window.app_handle().exit(0);
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap_app,

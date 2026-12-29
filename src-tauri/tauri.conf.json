@@ -15,6 +15,7 @@
       {
         "label": "main",
         "title": "Reader",
+        "url": "index.html",
         "width": 560,
         "height": 300,
         "minWidth": 200,
@@ -25,6 +26,23 @@
         "alwaysOnTop": true,
         "resizable": true,
         "center": true
+      },
+      {
+        "label": "panel",
+        "title": "Reader — 管理与外观设置",
+        "url": "index.html",
+        "width": 760,
+        "height": 560,
+        "minWidth": 560,
+        "minHeight": 420,
+        "decorations": true,
+        "transparent": false,
+        "shadow": true,
+        "alwaysOnTop": true,
+        "resizable": true,
+        "center": true,
+        "visible": false,
+        "theme": "Dark"
       }
     ],
     "security": {

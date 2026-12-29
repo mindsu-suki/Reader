@@ -66,22 +66,21 @@ pub fn toggle_main_window(app: &AppHandle) {
 }
 
 #[tauri::command]
-pub fn open_panel_window(app: AppHandle, tab: String) -> Result<(), String> {
+pub async fn open_panel_window(app: AppHandle, tab: String) -> Result<(), String> {
     if let Some(panel) = app.get_webview_window("panel") {
+        let _ = app.emit_to("panel", "panel:switch-tab", &tab);
         let _ = panel.unminimize();
         let _ = panel.show();
         let _ = panel.set_focus();
-        let _ = app.emit_to("panel", "panel:switch-tab", &tab);
         return Ok(());
     }
 
-    let width = if tab == "sources" { 860.0 } else { 740.0 };
-    let height = if tab == "sources" { 580.0 } else { 540.0 };
+    // Fallback async build (never blocks Windows WebView2 main message loop)
+    let width = if tab == "sources" { 860.0 } else { 760.0 };
+    let height = if tab == "sources" { 580.0 } else { 560.0 };
     let tab_json = serde_json::to_string(&tab).unwrap_or_else(|_| "\"settings\"".to_string());
     let init_js = format!("window.__READER_PANEL_TAB__ = {tab_json};");
 
-    // IMPORTANT: Always use plain "index.html" with WebviewUrl::App so production embedded
-    // asset resolution never looks up a literal filename containing "?panel=...".
     WebviewWindowBuilder::new(&app, "panel", WebviewUrl::App("index.html".into()))
         .title("Reader — 管理与外观设置")
         .inner_size(width, height)
