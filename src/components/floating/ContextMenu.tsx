@@ -10,6 +10,7 @@ import {
   Globe,
   List,
   Palette,
+  PanelTop,
   Pin,
   Play,
   RefreshCw,
@@ -21,13 +22,21 @@ import {
 import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { IDE_BLEND_PRESETS } from '../../themes/ideThemes';
+import { formatHotkeyLabel } from '../../utils/hotkeys';
 
 interface ContextMenuProps {
   pos: { x: number; y: number } | null;
+  toolbarVisible: boolean;
+  onToggleToolbar: () => void;
   onClose: () => void;
 }
 
-export const ContextMenu: React.FC<ContextMenuProps> = ({ pos, onClose }) => {
+export const ContextMenu: React.FC<ContextMenuProps> = ({
+  pos,
+  toolbarVisible,
+  onToggleToolbar,
+  onClose,
+}) => {
   const {
     settings,
     books,
@@ -52,11 +61,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ pos, onClose }) => {
   if (!pos) return null;
 
   const activeBook = books.find((b) => b.id === activeBookId);
-  // Clamp menu within viewport
-  const menuW = 205;
-  const menuH = 380;
+  // Clamp menu within viewport (supports very short floating windows via vertical scroll)
+  const menuW = 212;
+  const maxMenuH = Math.max(80, window.innerHeight - 12);
+  const estMenuH = Math.min(410, maxMenuH);
   const left = Math.max(6, Math.min(pos.x, window.innerWidth - menuW - 6));
-  const top = Math.max(6, Math.min(pos.y, window.innerHeight - menuH - 6));
+  const top = Math.max(6, Math.min(pos.y, window.innerHeight - estMenuH - 6));
   const subLeft = left + menuW + 195 > window.innerWidth ? -196 : menuW - 2;
 
   const run = (fn: () => void) => {
@@ -75,11 +85,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ pos, onClose }) => {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="fixed rounded-md border shadow-2xl py-1 text-xs select-none"
+        className="fixed rounded-md border shadow-2xl py-1 text-xs select-none overflow-y-auto modal-scroll"
         style={{
           left,
           top,
           width: menuW,
+          maxHeight: maxMenuH,
           backgroundColor: 'var(--bg-elevated)',
           borderColor: 'var(--border-strong)',
           color: 'var(--fg-primary)',
@@ -169,9 +180,15 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ pos, onClose }) => {
 
         <MenuItem
           icon={<Settings className="w-3.5 h-3.5" />}
-          label="外观微调 / 净化设置"
+          label="外观 / 快捷键 / 净化设置"
           shortcut="Ctrl+,"
           onClick={() => run(() => setActiveModal('settings'))}
+        />
+        <MenuItem
+          icon={<PanelTop className="w-3.5 h-3.5" />}
+          label={toolbarVisible ? '隐藏顶部常驻菜单栏' : '显示顶部常驻菜单栏'}
+          shortcut={formatHotkeyLabel(settings.toggleToolbarHotkey)}
+          onClick={() => run(onToggleToolbar)}
         />
         <MenuItem
           icon={<Database className="w-3.5 h-3.5" />}
@@ -210,13 +227,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ pos, onClose }) => {
         <MenuItem
           icon={<Play className="w-3.5 h-3.5" />}
           label={autoScroll ? '暂停自动滚屏' : '开启自动滚屏'}
-          shortcut="Space"
+          shortcut={formatHotkeyLabel(settings.autoScrollHotkey)}
           onClick={() => run(toggleAutoScroll)}
         />
         <MenuItem
           icon={<Pin className="w-3.5 h-3.5" style={{ color: settings.alwaysOnTop ? 'var(--accent)' : undefined }} />}
           label={settings.alwaysOnTop ? '✓ 窗口置顶中' : '开启窗口置顶'}
-          shortcut="Ctrl+T"
+          shortcut={formatHotkeyLabel(settings.toggleTopHotkey)}
           onClick={() => run(() => void updateSettings({ alwaysOnTop: !settings.alwaysOnTop }))}
         />
 
@@ -225,7 +242,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ pos, onClose }) => {
         <MenuItem
           icon={<EyeOff className="w-3.5 h-3.5" />}
           label="隐藏到托盘"
-          shortcut={settings.bossHotkey}
+          shortcut={formatHotkeyLabel(settings.bossHotkey)}
           onClick={() => run(() => void api.windowHide())}
         />
         <MenuItem

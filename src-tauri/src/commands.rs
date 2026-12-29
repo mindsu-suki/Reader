@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -31,6 +32,7 @@ pub struct AppState {
     pub settings: Mutex<AppSettings>,
     pub books: Mutex<Vec<BookMeta>>,
     pub sources: Mutex<Vec<BookSource>>,
+    pub boss_shortcut_paused: AtomicBool,
 }
 
 impl AppState {
@@ -44,6 +46,7 @@ impl AppState {
             settings: Mutex::new(settings),
             books: Mutex::new(books),
             sources: Mutex::new(sources),
+            boss_shortcut_paused: AtomicBool::new(false),
         }
     }
 }
@@ -112,19 +115,63 @@ pub fn navigate_main_window(
     Ok(())
 }
 
+/// Translate frontend canonical hotkey tokens (e.g. "Alt+H", "Ctrl+Shift+`", "Alt+[")
+/// into syntax accepted by `tauri_plugin_global_shortcut::Shortcut::from_str`.
+pub fn normalize_global_shortcut(raw: &str) -> String {
+    raw.split('+')
+        .map(|part| {
+            let t = part.trim();
+            match t {
+                "," => "Comma",
+                "." => "Period",
+                "[" => "BracketLeft",
+                "]" => "BracketRight",
+                "-" => "Minus",
+                "=" => "Equal",
+                "/" => "Slash",
+                "`" => "Backquote",
+                ";" => "Semicolon",
+                "'" => "Quote",
+                "\\" => "Backslash",
+                _ => t,
+            }
+        })
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 pub fn register_boss_shortcut(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
-    let trimmed = hotkey.trim();
-    if trimmed.is_empty() {
+    let normalized = normalize_global_shortcut(hotkey);
+    if normalized.is_empty() {
         return Ok(());
     }
-    gs.on_shortcut(trimmed, |app_handle, _shortcut, event| {
+    gs.on_shortcut(normalized.as_str(), |app_handle, _shortcut, event| {
         if event.state == ShortcutState::Pressed {
             toggle_main_window(app_handle);
         }
     })
-    .map_err(|e| format!("注册全局老板键 ({trimmed}) 失败: {e}"))
+    .map_err(|e| format!("注册全局老板键 ({hotkey}) 失败: {e}"))
+}
+
+#[tauri::command]
+pub fn set_boss_shortcut_paused(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paused: bool,
+) -> Result<(), String> {
+    if paused {
+        state.boss_shortcut_paused.store(true, Ordering::SeqCst);
+        let _ = app.global_shortcut().unregister_all();
+        Ok(())
+    } else if state.boss_shortcut_paused.swap(false, Ordering::SeqCst) {
+        let hotkey = state.settings.lock().unwrap().boss_hotkey.clone();
+        register_boss_shortcut(&app, &hotkey)
+    } else {
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -149,13 +196,19 @@ pub fn save_settings(
     let old_hotkey = state.settings.lock().unwrap().boss_hotkey.clone();
     let new_hotkey = settings.boss_hotkey.clone();
 
+    if old_hotkey != new_hotkey {
+        state.boss_shortcut_paused.store(false, Ordering::SeqCst);
+        if let Err(err) = register_boss_shortcut(&app, &new_hotkey) {
+            let _ = register_boss_shortcut(&app, &old_hotkey);
+            let current = state.settings.lock().unwrap().clone();
+            let _ = app.emit("sync:settings", &current);
+            return Err(err);
+        }
+    }
+
     *state.settings.lock().unwrap() = settings.clone();
     state.storage.save_settings(&settings)?;
     let _ = app.emit("sync:settings", &settings);
-
-    if old_hotkey != new_hotkey {
-        let _ = register_boss_shortcut(&app, &new_hotkey);
-    }
     Ok(())
 }
 
@@ -952,4 +1005,47 @@ pub async fn legado_add_book(
     state.storage.save_books(&books)?;
     let _ = app.emit("sync:books", books.clone());
     Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+    use tauri_plugin_global_shortcut::Shortcut;
+
+    use super::normalize_global_shortcut;
+    use crate::models::AppSettings;
+
+    #[test]
+    fn normalize_global_shortcut_parses_in_tauri_plugin() {
+        let cases = [
+            ("Alt+H", "Alt+H"),
+            ("Ctrl+Shift+H", "Ctrl+Shift+H"),
+            ("Alt+`", "Alt+Backquote"),
+            ("Ctrl+Alt+]", "Ctrl+Alt+BracketRight"),
+            ("F9", "F9"),
+            ("Alt+Space", "Alt+Space"),
+        ];
+        for (input, expected) in cases {
+            let norm = normalize_global_shortcut(input);
+            assert_eq!(norm, expected);
+            assert!(
+                Shortcut::from_str(&norm).is_ok(),
+                "Shortcut::from_str failed for {norm}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_settings_json_gets_default_hotkeys() {
+        let legacy = r#"{"themeId":"idea-new-comment","bossHotkey":"Alt+H"}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.boss_hotkey, "Alt+H");
+        assert_eq!(parsed.page_up_hotkey, "W");
+        assert_eq!(parsed.page_down_hotkey, "S");
+        assert_eq!(parsed.toggle_toolbar_hotkey, "F11");
+        assert_eq!(parsed.prev_chapter_hotkey, "ArrowLeft");
+        assert_eq!(parsed.next_chapter_hotkey, "ArrowRight");
+        assert_eq!(parsed.auto_scroll_hotkey, "Space");
+        assert_eq!(parsed.toggle_top_hotkey, "Ctrl+T");
+    }
 }

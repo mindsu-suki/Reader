@@ -6,6 +6,8 @@ pub mod legado;
 pub mod models;
 pub mod storage;
 
+use std::sync::atomic::Ordering;
+
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager};
@@ -36,7 +38,12 @@ pub fn run() {
             let _ = register_boss_shortcut(app.handle(), &boss_hotkey);
 
             // Build discreet system tray menu
-            let show_item = MenuItem::with_id(app, "toggle", "显示 / 隐藏悬浮窗 (Alt+H)", true, None::<&str>)?;
+            let toggle_label = if boss_hotkey.trim().is_empty() {
+                "显示 / 隐藏悬浮窗".to_string()
+            } else {
+                format!("显示 / 隐藏悬浮窗 ({})", boss_hotkey.trim())
+            };
+            let show_item = MenuItem::with_id(app, "toggle", toggle_label, true, None::<&str>)?;
             let center_item = MenuItem::with_id(app, "center", "重置窗口居中并恢复不透明", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 Reader", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &center_item, &quit_item])?;
@@ -81,6 +88,12 @@ pub fn run() {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     // Hide instead of destroying so reopening is instant and never deadlocks WebView2
                     api.prevent_close();
+                    let app_handle = window.app_handle();
+                    let state = app_handle.state::<AppState>();
+                    if state.boss_shortcut_paused.swap(false, Ordering::SeqCst) {
+                        let hotkey = state.settings.lock().unwrap().boss_hotkey.clone();
+                        let _ = register_boss_shortcut(app_handle, &hotkey);
+                    }
                     let _ = window.hide();
                 }
             }
@@ -94,6 +107,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap_app,
             commands::save_settings,
+            commands::set_boss_shortcut_paused,
             commands::toggle_window_visibility,
             commands::open_panel_window,
             commands::navigate_main_window,

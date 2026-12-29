@@ -145,6 +145,13 @@ export interface AppSettings {
   enableMouseLrHide: boolean;
   hideOnMouseLeave: boolean;
   bossHotkey: string;
+  pageUpHotkey: string;
+  pageDownHotkey: string;
+  toggleToolbarHotkey: string;
+  prevChapterHotkey: string;
+  nextChapterHotkey: string;
+  autoScrollHotkey: string;
+  toggleTopHotkey: string;
   autoScrollSpeed: number;
   enableBuiltinAdClean: boolean;
   customCleanRules: CleanRule[];

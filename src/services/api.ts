@@ -55,6 +55,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
   enableMouseLrHide: true,
   hideOnMouseLeave: false,
   bossHotkey: 'Alt+H',
+  pageUpHotkey: 'W',
+  pageDownHotkey: 'S',
+  toggleToolbarHotkey: 'F11',
+  prevChapterHotkey: 'ArrowLeft',
+  nextChapterHotkey: 'ArrowRight',
+  autoScrollHotkey: 'Space',
+  toggleTopHotkey: 'Ctrl+T',
   autoScrollSpeed: 32,
   enableBuiltinAdClean: true,
   customCleanRules: [],
@@ -93,10 +100,10 @@ const MOCK_CONTENTS: Record<number, ChapterContent> = {
     chapterIndex: 0,
     title: '第1章 悬浮窗融入 IDE 指南',
     paragraphs: [
-      '欢迎使用 Reader 极简悬浮窗版！整个窗口无边框、无外阴影、无任何多余工具栏，默认即可自由拖拽贴合到 IntelliJ IDEA / VS Code 的编辑器空白区、底部控制台或代码旁边。',
-      '右键点击窗口任意位置（或将鼠标移到窗口最顶部边缘），即可一键切换 10 套精准对齐真实 IDE 的配色、字体与字号预设：IntelliJ IDEA New UI Dark（正文/注释灰）、IDEA Darcula、IDEA Light、VS Code Dark Modern / Dark+ / 注释绿 / One Dark Pro / Light+，以及背景 0% 的纯透明文字浮层。',
+      '欢迎使用 Reader 极简悬浮窗版！整个窗口无边框、无外阴影、默认隐藏菜单栏，不遮挡一行文字，可直接自由贴合到 IntelliJ IDEA / VS Code 的编辑器空白区、底部控制台或代码旁边。',
+      '聚焦本窗口时按【F11】可切换显示/隐藏顶部常驻菜单栏（拖拽移动窗口、切换配色、打开目录与设置）；按右键同样可打开快捷菜单。内置 10 套精准对齐真实 IDE 的配色、字体与字号预设。',
       '如果背景色与你正在用的 IDE 有一丁点色差，按右键 →「外观与配色设置」可以直接微调背景色 HEX、文字色 HEX、字体、字号、行高与内边距，实现肉眼零边界无缝融入。',
-      '按住窗口四条边或四个角可以任意拉伸大小（最小支持缩成单行/双行极窄条），按住顶部热区即可随意拖动位置。',
+      '按住窗口四条边或四个角可以任意拉伸大小（最小支持缩成单行/双行极窄条）；小窗口下按【W / S】会严格按行精准翻页，绝不裁切文字，下一页永远精准落在当前最后一行的下一行。',
     ],
     rawCharCount: 342,
     cleanedAdsCount: 0,
@@ -120,9 +127,9 @@ const MOCK_CONTENTS: Record<number, ChapterContent> = {
     chapterIndex: 2,
     title: '第3章 快捷键与隐身操控',
     paragraphs: [
-      '【Ctrl + 滚轮】实时调节背景透明度（支持 0% 背景全透明、文字保持不透明！）；【Alt + 滚轮】独立调节文字透明度；【Ctrl + = / -】缩放字号。',
-      '【Alt + H】系统级全局老板键，随时一键秒隐/秒显至托盘；也可以【鼠标左右键同时按下】或按【Esc】快速隐藏窗口。',
-      '【Ctrl + T】切换窗口置顶；【← / →】切换上一章 / 下一章；【空格键】开始或暂停平滑自动滚屏；【右键菜单】随时切换主题、打开目录、搜书或设置。',
+      '【W / S】精准按行上一页 / 下一页（仅聚焦本窗口时生效，可在设置中自定义），自动隐藏底部显示不全的半行文字，翻页正好接续当前最后一行的下一行；【← / →】切换上一章 / 下一章。',
+      '【F11】显示 / 隐藏顶部常驻菜单栏（仅聚焦本窗口时生效，不再因鼠标经过顶部误弹出）；【Alt + 鼠标左键拖拽】也可直接移动无边框窗口。',
+      '【Alt + H】系统级全局老板键（任意软件焦点下秒隐/秒显）；【Ctrl + 滚轮】调背景透明度，【Alt + 滚轮】调文字透明度，【空格键】自动滚屏，【Ctrl + T】切换置顶，所有快捷键均可在「外观与设置 → 快捷键设置」自由配置。',
     ],
     rawCharCount: 210,
     cleanedAdsCount: 0,
@@ -385,6 +392,11 @@ export const api = {
   ): Promise<void> {
     if (!isTauriRuntime()) return;
     return invoke('navigate_main_window', { bookId, chapterIndex, scrollRatio });
+  },
+
+  async setBossShortcutPaused(paused: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke('set_boss_shortcut_paused', { paused });
   },
 
   // Window helpers

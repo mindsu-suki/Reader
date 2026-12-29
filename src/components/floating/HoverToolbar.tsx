@@ -3,6 +3,7 @@ import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   EyeOff,
   Globe,
   GripHorizontal,
@@ -15,12 +16,13 @@ import {
 import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { IDE_BLEND_PRESETS, getPresetById } from '../../themes/ideThemes';
+import { formatHotkeyLabel } from '../../utils/hotkeys';
 
 /**
- * Completely invisible during normal reading.
- * Only softly fades in when the cursor enters the top edge of the floating window.
+ * Persistent top menu bar toggled explicitly by hotkey (default F11 while focused).
+ * Never pops up accidentally on mouse hover, and flows above the reader canvas so it never covers text.
  */
-export const HoverToolbar: React.FC = () => {
+export const HoverToolbar: React.FC<{ onHideToolbar: () => void }> = ({ onHideToolbar }) => {
   const {
     settings,
     books,
@@ -33,26 +35,23 @@ export const HoverToolbar: React.FC = () => {
     updateSettings,
   } = useReaderStore();
 
-  const [hovered, setHovered] = useState(false);
   const [presetOpen, setPresetOpen] = useState(false);
 
   const activeBook = books.find((b) => b.id === activeBookId);
   const curIdx = activeChapterIndex;
   const preset = getPresetById(settings.themeId);
-  const visible = hovered || presetOpen;
+  const toggleKey = formatHotkeyLabel(settings.toggleToolbarHotkey);
+  const prevChKey = formatHotkeyLabel(settings.prevChapterHotkey);
+  const nextChKey = formatHotkeyLabel(settings.nextChapterHotkey);
+  const topKey = formatHotkeyLabel(settings.toggleTopHotkey);
+  const bossKey = formatHotkeyLabel(settings.bossHotkey);
 
   return (
-    <div
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => {
-        setHovered(false);
-        setPresetOpen(false);
-      }}
-      className="fixed top-0 left-0 right-0 z-30 h-7 px-2 flex items-center justify-between select-none transition-opacity duration-150"
+    <header
+      className="relative z-30 h-7 px-2 flex items-center justify-between shrink-0 select-none"
       style={{
-        opacity: visible ? 1 : 0,
-        backgroundColor: visible ? 'var(--bg-elevated)' : 'transparent',
-        borderBottom: visible ? '1px solid var(--border)' : 'none',
+        backgroundColor: 'var(--bg-elevated)',
+        borderBottom: '1px solid var(--border)',
         color: 'var(--fg-secondary)',
       }}
       onMouseDown={(e) => {
@@ -83,7 +82,7 @@ export const HoverToolbar: React.FC = () => {
           onClick={() => void loadChapter(curIdx - 1)}
           disabled={curIdx <= 0}
           className="p-1 rounded hover:bg-[var(--bg-hover)] disabled:opacity-30"
-          title="上一章 (←)"
+          title={`上一章 (${prevChKey})`}
         >
           <ChevronLeft className="w-3.5 h-3.5" />
         </button>
@@ -91,7 +90,7 @@ export const HoverToolbar: React.FC = () => {
           onClick={() => void loadChapter(curIdx + 1)}
           disabled={curIdx + 1 >= chapters.length}
           className="p-1 rounded hover:bg-[var(--bg-hover)] disabled:opacity-30"
-          title="下一章 (→)"
+          title={`下一章 (${nextChKey})`}
         >
           <ChevronRight className="w-3.5 h-3.5" />
         </button>
@@ -111,7 +110,7 @@ export const HoverToolbar: React.FC = () => {
 
           {presetOpen && (
             <div
-              className="absolute right-0 mt-1 w-60 max-h-64 overflow-y-auto modal-scroll rounded-md border shadow-2xl py-1 z-50"
+              className="absolute right-0 mt-1 w-60 max-h-[calc(100vh-36px)] overflow-y-auto modal-scroll rounded-md border shadow-2xl py-1 z-50"
               style={{
                 backgroundColor: 'var(--bg-elevated)',
                 borderColor: 'var(--border-strong)',
@@ -179,7 +178,7 @@ export const HoverToolbar: React.FC = () => {
         <button
           onClick={() => setActiveModal('settings')}
           className="p-1 rounded hover:bg-[var(--bg-hover)]"
-          title="外观配色与设置"
+          title="外观配色与快捷键设置"
         >
           <Settings className="w-3.5 h-3.5" />
         </button>
@@ -187,14 +186,21 @@ export const HoverToolbar: React.FC = () => {
           onClick={() => void updateSettings({ alwaysOnTop: !settings.alwaysOnTop })}
           className="p-1 rounded hover:bg-[var(--bg-hover)]"
           style={{ color: settings.alwaysOnTop ? 'var(--accent)' : undefined }}
-          title={settings.alwaysOnTop ? '取消置顶 (Ctrl+T)' : '窗口置顶 (Ctrl+T)'}
+          title={settings.alwaysOnTop ? `取消置顶 (${topKey})` : `窗口置顶 (${topKey})`}
         >
           <Pin className="w-3.5 h-3.5" />
         </button>
         <button
+          onClick={onHideToolbar}
+          className="p-1 rounded hover:bg-[var(--bg-hover)]"
+          title={`收起菜单栏 (${toggleKey})`}
+        >
+          <ChevronUp className="w-3.5 h-3.5" />
+        </button>
+        <button
           onClick={() => void api.windowHide()}
           className="p-1 rounded hover:bg-[var(--bg-hover)]"
-          title="隐藏到托盘 (Alt+H)"
+          title={`隐藏到托盘 (${bossKey})`}
         >
           <EyeOff className="w-3.5 h-3.5" />
         </button>
@@ -206,6 +212,6 @@ export const HoverToolbar: React.FC = () => {
           <X className="w-3.5 h-3.5" />
         </button>
       </div>
-    </div>
+    </header>
   );
 };

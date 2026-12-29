@@ -223,7 +223,8 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   async updateSettings(patch) {
-    const next = { ...get().settings, ...patch };
+    const prev = get().settings;
+    const next = { ...prev, ...patch };
     set({ settings: next });
     applyBlendTheme(next);
     if (!isPanelWindow()) {
@@ -237,6 +238,8 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     try {
       await api.saveSettings(next);
     } catch (err) {
+      set({ settings: prev });
+      applyBlendTheme(prev);
       get().notify(`保存设置失败: ${String(err)}`, 'error');
     }
   },

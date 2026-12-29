@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { ContextMenu } from './components/floating/ContextMenu';
-import { FloatingReader } from './components/floating/FloatingReader';
+import { FloatingReader, FloatingReaderHandle } from './components/floating/FloatingReader';
 import { HoverToolbar } from './components/floating/HoverToolbar';
 import { ResizeHandles } from './components/floating/ResizeHandles';
 import { BookSourceModal } from './components/modals/BookSourceModal';
@@ -12,6 +12,7 @@ import { ShelfAndTocModal } from './components/modals/ShelfAndTocModal';
 import { api, isTauriRuntime } from './services/api';
 import { useReaderStore } from './store/useReaderStore';
 import { AppSettings, BookMeta, BookSource } from './types/reader';
+import { matchesHotkey } from './utils/hotkeys';
 
 export const App: React.FC = () => {
   const {
@@ -29,6 +30,8 @@ export const App: React.FC = () => {
   } = useReaderStore();
 
   const [ctxPos, setCtxPos] = useState<{ x: number; y: number } | null>(null);
+  const [toolbarVisible, setToolbarVisible] = useState(false);
+  const readerActionsRef = useRef<FloatingReaderHandle | null>(null);
 
   useEffect(() => {
     void init();
@@ -85,7 +88,8 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Keyboard shortcuts & dual-opacity wheel controls (Ctrl+Wheel = bgOpacity, Alt+Wheel = textOpacity)
+  // Focused-window keyboard shortcuts & dual-opacity wheel controls
+  // Note: Only fires when this main reader window has OS focus. Global boss key (Alt+H) is handled in Rust.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -93,7 +97,8 @@ export const App: React.FC = () => {
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT');
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
 
       if (e.key === 'Escape') {
         if (ctxPos) {
@@ -111,46 +116,93 @@ export const App: React.FC = () => {
       if (inInput) return;
 
       const state = useReaderStore.getState();
+      const s = state.settings;
       const activeBook = state.books.find((b) => b.id === state.activeBookId);
       const curIdx = state.activeChapterIndex;
 
-      if (e.ctrlKey && e.key.toLowerCase() === 'o') {
+      // Toggle persistent top menu bar (default F11, only while focused on this window)
+      if (!state.activeModal && matchesHotkey(e, s.toggleToolbarHotkey)) {
+        e.preventDefault();
+        if (ctxPos) setCtxPos(null);
+        setToolbarVisible((v) => !v);
+        return;
+      }
+
+      // Configurable focused-window reading shortcuts
+      if (!state.activeModal && !ctxPos) {
+        if (matchesHotkey(e, s.pageUpHotkey)) {
+          e.preventDefault();
+          readerActionsRef.current?.pageUp();
+          return;
+        }
+        if (matchesHotkey(e, s.pageDownHotkey)) {
+          e.preventDefault();
+          readerActionsRef.current?.pageDown();
+          return;
+        }
+        if (matchesHotkey(e, s.prevChapterHotkey)) {
+          e.preventDefault();
+          void loadChapter(curIdx - 1);
+          return;
+        }
+        if (matchesHotkey(e, s.nextChapterHotkey)) {
+          e.preventDefault();
+          void loadChapter(curIdx + 1);
+          return;
+        }
+        if (matchesHotkey(e, s.autoScrollHotkey)) {
+          e.preventDefault();
+          toggleAutoScroll();
+          return;
+        }
+      }
+
+      if (matchesHotkey(e, s.toggleTopHotkey)) {
+        e.preventDefault();
+        void updateSettings({ alwaysOnTop: !s.alwaysOnTop });
+        return;
+      }
+
+      // Hardware PageUp / PageDown fallback also uses line-exact pagination
+      if (!state.activeModal && !ctxPos && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+        if (e.key === 'PageUp') {
+          e.preventDefault();
+          readerActionsRef.current?.pageUp();
+          return;
+        }
+        if (e.key === 'PageDown') {
+          e.preventDefault();
+          readerActionsRef.current?.pageDown();
+          return;
+        }
+      }
+
+      // Standard utility shortcuts
+      if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'o') {
         e.preventDefault();
         void importLocalFile();
-      } else if (e.ctrlKey && e.key === ',') {
+      } else if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key === ',') {
         e.preventDefault();
         setActiveModal('settings');
-      } else if (e.ctrlKey && e.key.toLowerCase() === 't') {
-        e.preventDefault();
-        void updateSettings({ alwaysOnTop: !state.settings.alwaysOnTop });
-      } else if (e.ctrlKey && e.key.toLowerCase() === 'f') {
+      } else if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         setActiveModal('search');
-      } else if (e.ctrlKey && e.key.toLowerCase() === 'm') {
+      } else if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'm') {
         e.preventDefault();
         if (activeBook) void createBookmark(activeBook.scrollRatio);
-      } else if (e.ctrlKey && (e.key === '=' || e.key === '+')) {
+      } else if (e.ctrlKey && !e.altKey && (e.key === '=' || e.key === '+')) {
         e.preventDefault();
-        void updateSettings({ fontSize: Math.min(24, state.settings.fontSize + 0.5) });
-      } else if (e.ctrlKey && e.key === '-') {
+        void updateSettings({ fontSize: Math.min(24, s.fontSize + 0.5) });
+      } else if (e.ctrlKey && !e.altKey && e.key === '-') {
         e.preventDefault();
-        void updateSettings({ fontSize: Math.max(10, state.settings.fontSize - 0.5) });
-      } else if (e.key === 'F5') {
+        void updateSettings({ fontSize: Math.max(10, s.fontSize - 0.5) });
+      } else if (e.key === 'F5' && !e.altKey && !e.shiftKey) {
         e.preventDefault();
         if (e.ctrlKey) {
           void loadChapter(curIdx, true);
         } else {
           void refreshChapters();
         }
-      } else if (e.key === 'ArrowRight' && !state.activeModal) {
-        e.preventDefault();
-        void loadChapter(curIdx + 1);
-      } else if (e.key === 'ArrowLeft' && !state.activeModal) {
-        e.preventDefault();
-        void loadChapter(curIdx - 1);
-      } else if (e.key === ' ' && !state.activeModal) {
-        e.preventDefault();
-        toggleAutoScroll();
       }
     };
 
@@ -196,16 +248,25 @@ export const App: React.FC = () => {
   return (
     <div
       onMouseLeave={handleMouseLeave}
-      className="w-screen h-screen relative overflow-hidden"
+      className="w-screen h-screen relative overflow-hidden flex flex-col"
       style={{
         border: settings.showBorder ? '1px solid var(--border-strong)' : 'none',
         boxSizing: 'border-box',
       }}
     >
       <ResizeHandles />
-      {!activeModal && <HoverToolbar />}
-      <FloatingReader onOpenContextMenu={setCtxPos} />
-      <ContextMenu pos={ctxPos} onClose={() => setCtxPos(null)} />
+      {toolbarVisible && !activeModal && (
+        <HoverToolbar onHideToolbar={() => setToolbarVisible(false)} />
+      )}
+      <div className="flex-1 min-h-0 relative overflow-hidden">
+        <FloatingReader onOpenContextMenu={setCtxPos} actionsRef={readerActionsRef} />
+      </div>
+      <ContextMenu
+        pos={ctxPos}
+        toolbarVisible={toolbarVisible}
+        onToggleToolbar={() => setToolbarVisible((v) => !v)}
+        onClose={() => setCtxPos(null)}
+      />
 
       {/* On-demand modals (zero footprint during normal reading) */}
       <ShelfAndTocModal />
