@@ -5,7 +5,6 @@ use scraper::{ElementRef, Html, Node, Selector};
 #[derive(Debug, Clone)]
 enum PositionFilter {
     None,
-    Eq(usize),  // 1-based XPath [1]
     Gt(usize),  // 1-based XPath [position()>12]
     Gte(usize), // 1-based XPath [position()>=2]
     Last,       // XPath [last()]
@@ -278,7 +277,6 @@ fn collect_branch(
         let idx1 = idx0 + 1;
         let pass = match branch.pos_filter {
             PositionFilter::None => true,
-            PositionFilter::Eq(n) => idx1 == n,
             PositionFilter::Gt(n) => idx1 > n,
             PositionFilter::Gte(n) => idx1 >= n,
             PositionFilter::Last => idx1 == total,

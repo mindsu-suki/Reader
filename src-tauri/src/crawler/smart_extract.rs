@@ -144,20 +144,19 @@ pub fn smart_extract_toc(html: &str, page_url: &str) -> Result<SmartTocResult, S
         return Err("未能自动识别出章节目录，请检查链接是否为小说目录页，或在书源管理中配置规则。".to_string());
     }
 
-    // 3. Deduplicate: on Biquge pages, the top "最新章节" list often repeats the last 9-12 chapters.
-    // Keep the LAST occurrence of duplicate URLs if they appear near the very start, or simply preserve order skipping duplicates cleanly.
-    let mut url_counts: HashMap<String, usize> = HashMap::new();
-    for (_, u) in &best_links {
-        *url_counts.entry(u.clone()).or_insert(0) += 1;
+    // 3. Deduplicate: Biquge pages typically list the latest 9-12 chapters at the top before the
+    // full ordered chapter list. Keeping the *last* occurrence of each URL cleanly drops top preview
+    // duplicates regardless of whether the book has 6 chapters or 5,000 chapters.
+    let mut last_occurrence: HashMap<String, usize> = HashMap::new();
+    for (idx, (_, u)) in best_links.iter().enumerate() {
+        last_occurrence.insert(u.clone(), idx);
     }
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut chapters: Vec<ChapterMeta> = Vec::new();
-    let head_cutoff = best_links.len().min(15);
 
     for (idx, (ch_title, ch_url)) in best_links.iter().enumerate() {
-        // If a URL appears twice and we are in the top 15 items, skip the top "latest chapters" preview duplicate
-        if idx < head_cutoff && url_counts.get(ch_url).copied().unwrap_or(0) > 1 {
+        if last_occurrence.get(ch_url).copied() != Some(idx) {
             continue;
         }
         if seen.insert(ch_url.clone()) {
