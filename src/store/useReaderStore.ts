@@ -4,8 +4,12 @@ import { api, DEFAULT_SETTINGS, isMobileRuntime, isTauriRuntime } from '../servi
 import { applyBlendTheme, getPresetById } from '../themes/ideThemes';
 import { describeAutoReadMode } from '../utils/autoRead';
 import { formatHotkeyLabel } from '../utils/hotkeys';
+import { isAiConfigured, shouldTriggerAutoMemory } from '../utils/aiHelpers';
 import {
+  AiMemorySyncResult,
+  AiUsageStats,
   AppSettings,
+  BookMemoryIndex,
   BookMeta,
   BookSource,
   ChapterContent,
@@ -87,6 +91,11 @@ interface ReaderStore {
   autoScroll: boolean;
   toast: ToastMessage | null;
 
+  aiUsage: AiUsageStats | null;
+  memoryCountsByBook: Record<string, number>;
+  memorizedChaptersByBook: Record<string, number[]>;
+  memorizingChaptersByBook: Record<string, number[]>;
+
   init: (loadContent?: boolean) => Promise<void>;
   notify: (text: string, kind?: 'info' | 'success' | 'error') => void;
   updateSettings: (
@@ -148,6 +157,26 @@ interface ReaderStore {
   setSources: (sources: BookSource[]) => Promise<boolean>;
   resetSources: () => Promise<void>;
   importSources: (json: string) => Promise<number>;
+
+  refreshAiUsage: () => Promise<void>;
+  refreshAllMemoryCounts: () => Promise<void>;
+  refreshBookMemoryIndex: (bookId: string) => Promise<BookMemoryIndex | null>;
+  syncBookMemory: (
+    bookId: string,
+    chapterIndices: number[],
+    options?: { force?: boolean; silent?: boolean },
+  ) => Promise<AiMemorySyncResult | null>;
+  clearBookMemory: (bookId: string) => Promise<void>;
+  clearAllAiCache: () => Promise<void>;
+  applyRefinedChapter: (chapter: ChapterContent) => void;
+  pauseAutoMemoryDwell: () => void;
+  armAutoMemoryDwell: (bookId: string, chapterIndex: number) => void;
+  recordChapterTransitionForAutoMemory: (
+    bookId: string,
+    prevChapter: number,
+    nextChapter: number,
+    capturedDwellMs?: number,
+  ) => void;
 }
 
 let progressTimer: ReturnType<typeof setTimeout> | null = null;
@@ -168,6 +197,139 @@ let settingsSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingSettingsSnapshot: AppSettings | null = null;
 let pendingSettingsSeq = 0;
 let pendingSettingsRollback: AppSettings | null = null;
+
+interface DwellTracker {
+  bookId: string;
+  chapterIndex: number;
+  enteredAt: number;
+}
+
+let dwellTracker: DwellTracker | null = null;
+const pendingAutoQueues = new Map<string, number[]>();
+const serialQueueRunning = new Set<string>();
+let globalMemoryClearSeq = 0;
+let usageFetchSeq = 0;
+const bookMemoryClearSeq = new Map<string, number>();
+const memorizingRefCounts = new Map<string, Map<number, number>>();
+
+function getActiveMemorizingChapters(bookId: string): number[] {
+  const counts = memorizingRefCounts.get(bookId);
+  if (!counts || counts.size === 0) return [];
+  const active: number[] = [];
+  for (const [idx, count] of counts.entries()) {
+    if (count > 0) active.push(idx);
+  }
+  return active.sort((a, b) => a - b);
+}
+
+function incrementMemorizingRefCounts(bookId: string, indices: number[]): number[] {
+  let counts = memorizingRefCounts.get(bookId);
+  if (!counts) {
+    counts = new Map<number, number>();
+    memorizingRefCounts.set(bookId, counts);
+  }
+  for (const idx of indices) {
+    counts.set(idx, (counts.get(idx) ?? 0) + 1);
+  }
+  return getActiveMemorizingChapters(bookId);
+}
+
+function decrementMemorizingRefCounts(bookId: string, indices: number[]): number[] {
+  const counts = memorizingRefCounts.get(bookId);
+  if (!counts) return [];
+  for (const idx of indices) {
+    const next = (counts.get(idx) ?? 0) - 1;
+    if (next <= 0) {
+      counts.delete(idx);
+    } else {
+      counts.set(idx, next);
+    }
+  }
+  if (counts.size === 0) {
+    memorizingRefCounts.delete(bookId);
+    return [];
+  }
+  return getActiveMemorizingChapters(bookId);
+}
+
+function getBookClearSeq(bookId: string): number {
+  return bookMemoryClearSeq.get(bookId) ?? 0;
+}
+
+function bumpBookClearSeq(bookId: string): void {
+  bookMemoryClearSeq.set(bookId, getBookClearSeq(bookId) + 1);
+}
+
+function normalizeAutoMemoryBatchSize(size: number): 1 | 3 | 5 {
+  if (size >= 5) return 5;
+  if (size >= 3) return 3;
+  return 1;
+}
+
+function ensureDwell(bookId: string, chapterIndex: number): void {
+  if (!dwellTracker || dwellTracker.bookId !== bookId || dwellTracker.chapterIndex !== chapterIndex) {
+    dwellTracker = { bookId, chapterIndex, enteredAt: Date.now() };
+  }
+}
+
+function clearPendingAutoQueue(bookId?: string): void {
+  if (!bookId) {
+    pendingAutoQueues.clear();
+    dwellTracker = null;
+    return;
+  }
+  pendingAutoQueues.delete(bookId);
+  if (dwellTracker?.bookId === bookId) {
+    dwellTracker = null;
+  }
+}
+
+function omitRecordKeys<T>(record: Record<string, T>, keys: string[]): Record<string, T> {
+  let changed = false;
+  const next = { ...record };
+  for (const key of keys) {
+    if (key in next) {
+      delete next[key];
+      changed = true;
+    }
+  }
+  return changed ? next : record;
+}
+
+async function runSerialAutoQueue(bookId: string, get: () => ReaderStore): Promise<void> {
+  if (serialQueueRunning.has(bookId)) return;
+  serialQueueRunning.add(bookId);
+  try {
+    while (true) {
+      const settings = get().settings;
+      if (!settings.aiAutoMemoryEnabled || !isAiConfigured(settings)) break;
+
+      const batchSize = normalizeAutoMemoryBatchSize(settings.aiAutoMemoryBatchSize);
+      const rawQueue = pendingAutoQueues.get(bookId);
+      if (!rawQueue || rawQueue.length === 0) break;
+
+      const memorized = new Set(get().memorizedChaptersByBook[bookId] ?? []);
+      const memorizing = new Set(get().memorizingChaptersByBook[bookId] ?? []);
+      const filtered = rawQueue.filter((idx) => !memorized.has(idx) && !memorizing.has(idx));
+      if (filtered.length === 0) {
+        pendingAutoQueues.delete(bookId);
+        break;
+      }
+      pendingAutoQueues.set(bookId, filtered);
+      if (filtered.length < batchSize) break;
+
+      const batch = filtered.splice(0, batchSize);
+      if (filtered.length === 0) {
+        pendingAutoQueues.delete(bookId);
+      } else {
+        pendingAutoQueues.set(bookId, filtered);
+      }
+      await get().syncBookMemory(bookId, batch, { force: false, silent: true });
+    }
+  } finally {
+    serialQueueRunning.delete(bookId);
+  }
+}
 
 function cancelPendingProgress(bookId?: string) {
   if (!pendingProgress) return;
@@ -218,6 +380,11 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   autoScroll: false,
   toast: null,
 
+  aiUsage: null,
+  memoryCountsByBook: {},
+  memorizedChaptersByBook: {},
+  memorizingChaptersByBook: {},
+
   notify(text, kind = 'info') {
     if (toastTimer) clearTimeout(toastTimer);
     const id = Date.now();
@@ -249,6 +416,9 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
             activeBookId: firstBook?.id ?? null,
             activeChapterIndex: firstBook?.currentChapter ?? 0,
           });
+
+          void get().refreshAllMemoryCounts();
+          void get().refreshAiUsage();
 
           if (firstBook) {
             if (loadContent) {
@@ -540,9 +710,11 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     ++chapterLoadSeq;
     ++streamNextSeq;
     ++streamPrevSeq;
+    const initialChapterIndex = Math.max(0, chapterIndex ?? book.currentChapter);
 
     set({
       activeBookId: bookId,
+      activeChapterIndex: initialChapterIndex,
       chaptersBookId: null,
       chapters: [],
       chapterError: null,
@@ -553,6 +725,12 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       loadedChapters: [],
     });
     void get().updateSettings({ activeBookId: bookId });
+    void get().refreshBookMemoryIndex(bookId);
+    dwellTracker = {
+      bookId,
+      chapterIndex: initialChapterIndex,
+      enteredAt: Date.now(),
+    };
 
     try {
       const chapters = await api.getBookChapters(bookId);
@@ -562,6 +740,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         Math.max(0, chapterIndex ?? book.currentChapter),
         Math.max(0, chapters.length - 1),
       );
+      ensureDwell(bookId, targetIdx);
       const ratio = scrollRatio ?? (chapterIndex === undefined ? book.scrollRatio : 0);
       await get().loadChapter(targetIdx, false, ratio);
     } catch (err) {
@@ -590,6 +769,13 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
     // Jumping explicitly supersedes any pending debounced progress save for this book
     cancelPendingProgress(activeBookId);
+    const prevChapter = get().activeChapterIndex;
+    const capturedDwellMs =
+      dwellTracker &&
+      dwellTracker.bookId === activeBookId &&
+      dwellTracker.chapterIndex === prevChapter
+        ? Math.max(0, Date.now() - dwellTracker.enteredAt)
+        : 0;
     const seq = ++chapterLoadSeq;
     ++streamNextSeq;
     ++streamPrevSeq;
@@ -650,6 +836,16 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         ),
         loadingChapter: false,
       });
+      if (!forceRefresh && prevChapter !== chapterIndex) {
+        get().recordChapterTransitionForAutoMemory(
+          activeBookId,
+          prevChapter,
+          chapterIndex,
+          capturedDwellMs,
+        );
+      } else {
+        ensureDwell(activeBookId, chapterIndex);
+      }
       void api.updateBookProgress(activeBookId, chapterIndex, clampedRatio, content.title);
     } catch (err) {
       if (seq !== chapterLoadSeq || get().activeBookId !== activeBookId) return;
@@ -789,7 +985,10 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     const chObj = loadedChapters.find((c) => c.chapterIndex === chapterIndex);
 
     if (chapterIndex !== activeChapterIndex) {
+      get().recordChapterTransitionForAutoMemory(activeBookId, activeChapterIndex, chapterIndex);
       set({ activeChapterIndex: chapterIndex });
+    } else {
+      ensureDwell(activeBookId, chapterIndex);
     }
 
     set({
@@ -914,10 +1113,18 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   async deleteBook(bookId) {
     try {
       cancelPendingProgress(bookId);
+      clearPendingAutoQueue(bookId);
+      bumpBookClearSeq(bookId);
+      memorizingRefCounts.delete(bookId);
       await api.removeBook(bookId);
       const deletedWasActive = get().activeBookId === bookId;
       const books = get().books.filter((b) => b.id !== bookId);
-      set({ books });
+      set({
+        books,
+        memoryCountsByBook: omitRecordKeys(get().memoryCountsByBook, [bookId]),
+        memorizedChaptersByBook: omitRecordKeys(get().memorizedChaptersByBook, [bookId]),
+        memorizingChaptersByBook: omitRecordKeys(get().memorizingChaptersByBook, [bookId]),
+      });
 
       if (deletedWasActive) {
         const nextActive = books[0]?.id ?? null;
@@ -963,11 +1170,19 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       const deletedSet = new Set(deletedIds);
       for (const id of deletedIds) {
         cancelPendingProgress(id);
+        clearPendingAutoQueue(id);
+        bumpBookClearSeq(id);
+        memorizingRefCounts.delete(id);
       }
       const prevActive = get().activeBookId;
       const deletedWasActive = prevActive !== null && deletedSet.has(prevActive);
       const books = get().books.filter((b) => !deletedSet.has(b.id));
-      set({ books });
+      set({
+        books,
+        memoryCountsByBook: omitRecordKeys(get().memoryCountsByBook, deletedIds),
+        memorizedChaptersByBook: omitRecordKeys(get().memorizedChaptersByBook, deletedIds),
+        memorizingChaptersByBook: omitRecordKeys(get().memorizingChaptersByBook, deletedIds),
+      });
 
       if (deletedWasActive) {
         const nextActive = books[0]?.id ?? null;
@@ -1139,5 +1354,210 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     }
     get().notify(`已导入书源，当前共 ${sources.length} 个`, 'success');
     return sources.length;
+  },
+
+  async refreshAiUsage() {
+    const seq = ++usageFetchSeq;
+    try {
+      const aiUsage = await api.aiGetUsage();
+      if (seq !== usageFetchSeq) return;
+      set({ aiUsage });
+    } catch (err) {
+      console.debug('[ai] refreshAiUsage failed:', err);
+    }
+  },
+
+  async refreshAllMemoryCounts() {
+    const startGlobalSeq = globalMemoryClearSeq;
+    try {
+      const counts = await api.aiGetAllMemoryCounts();
+      if (startGlobalSeq !== globalMemoryClearSeq) return;
+      set({ memoryCountsByBook: counts });
+    } catch (err) {
+      console.debug('[ai] refreshAllMemoryCounts failed:', err);
+    }
+  },
+
+  async refreshBookMemoryIndex(bookId) {
+    if (!bookId) return null;
+    const startGlobalSeq = globalMemoryClearSeq;
+    const startBookSeq = getBookClearSeq(bookId);
+    try {
+      const index = await api.aiGetBookMemoryIndex(bookId);
+      if (startGlobalSeq !== globalMemoryClearSeq || startBookSeq !== getBookClearSeq(bookId)) {
+        return null;
+      }
+      const nextCounts = { ...get().memoryCountsByBook };
+      if (index.totalMemorized > 0) {
+        nextCounts[bookId] = index.totalMemorized;
+      } else {
+        delete nextCounts[bookId];
+      }
+      set({
+        memoryCountsByBook: nextCounts,
+        memorizedChaptersByBook: {
+          ...get().memorizedChaptersByBook,
+          [bookId]: index.memorizedChapters,
+        },
+      });
+      return index;
+    } catch (err) {
+      console.debug('[ai] refreshBookMemoryIndex failed:', err);
+      return null;
+    }
+  },
+
+  async syncBookMemory(bookId, chapterIndices, options) {
+    const validIndices = Array.from(
+      new Set(chapterIndices.filter((i) => Number.isInteger(i) && i >= 0)),
+    ).sort((a, b) => a - b);
+    if (!bookId || validIndices.length === 0) return null;
+
+    const startGlobalSeq = globalMemoryClearSeq;
+    const startBookSeq = getBookClearSeq(bookId);
+    const activeAfterStart = incrementMemorizingRefCounts(bookId, validIndices);
+    set({
+      memorizingChaptersByBook: {
+        ...get().memorizingChaptersByBook,
+        [bookId]: activeAfterStart,
+      },
+    });
+
+    try {
+      const res = await api.aiSyncBookMemory(bookId, validIndices, options?.force ?? false);
+      if (startGlobalSeq !== globalMemoryClearSeq || startBookSeq !== getBookClearSeq(bookId)) {
+        return null;
+      }
+      usageFetchSeq++;
+      const nextCounts = { ...get().memoryCountsByBook };
+      if (res.index.totalMemorized > 0) {
+        nextCounts[bookId] = res.index.totalMemorized;
+      } else {
+        delete nextCounts[bookId];
+      }
+      set({
+        aiUsage: res.usage,
+        memoryCountsByBook: nextCounts,
+        memorizedChaptersByBook: {
+          ...get().memorizedChaptersByBook,
+          [bookId]: res.index.memorizedChapters,
+        },
+      });
+      if (!options?.silent) {
+        if (res.syncedChapters.length > 0) {
+          get().notify(`已记住 ${res.syncedChapters.length} 章剧情`, 'success');
+        } else {
+          get().notify('所选章节已在记忆中', 'info');
+        }
+      }
+      return res;
+    } catch (err) {
+      if (!options?.silent) {
+        get().notify(`记忆同步失败: ${String(err)}`, 'error');
+      } else {
+        console.debug('[ai] silent syncBookMemory failed:', err);
+      }
+      return null;
+    } finally {
+      const remaining = decrementMemorizingRefCounts(bookId, validIndices);
+      const nextMap = { ...get().memorizingChaptersByBook };
+      if (remaining.length > 0) {
+        nextMap[bookId] = remaining;
+      } else {
+        delete nextMap[bookId];
+      }
+      set({ memorizingChaptersByBook: nextMap });
+    }
+  },
+
+  async clearBookMemory(bookId) {
+    if (!bookId) return;
+    clearPendingAutoQueue(bookId);
+    bumpBookClearSeq(bookId);
+    try {
+      await api.aiClearBookMemory(bookId);
+      set({
+        memoryCountsByBook: omitRecordKeys(get().memoryCountsByBook, [bookId]),
+        memorizedChaptersByBook: omitRecordKeys(get().memorizedChaptersByBook, [bookId]),
+      });
+      get().notify('已清空本书 AI 记忆', 'info');
+    } catch (err) {
+      get().notify(`清空记忆失败: ${String(err)}`, 'error');
+    }
+  },
+
+  async clearAllAiCache() {
+    clearPendingAutoQueue();
+    globalMemoryClearSeq++;
+    try {
+      await api.aiClearAllCache();
+      set({
+        memoryCountsByBook: {},
+        memorizedChaptersByBook: {},
+      });
+      void get().refreshAiUsage();
+      get().notify('已清空所有 AI 记忆与缓存', 'info');
+    } catch (err) {
+      get().notify(`清空 AI 缓存失败: ${String(err)}`, 'error');
+    }
+  },
+
+  applyRefinedChapter(chapter) {
+    if (get().activeBookId !== chapter.bookId) return;
+    set({
+      loadedChapters: get().loadedChapters.map((c) =>
+        c.chapterIndex === chapter.chapterIndex ? chapter : c,
+      ),
+    });
+  },
+
+  pauseAutoMemoryDwell() {
+    dwellTracker = null;
+  },
+
+  armAutoMemoryDwell(bookId, chapterIndex) {
+    if (!bookId || !Number.isInteger(chapterIndex) || chapterIndex < 0) {
+      dwellTracker = null;
+      return;
+    }
+    dwellTracker = { bookId, chapterIndex, enteredAt: Date.now() };
+  },
+
+  recordChapterTransitionForAutoMemory(bookId, prevChapter, nextChapter, capturedDwellMs) {
+    if (!bookId) return;
+    if (prevChapter === nextChapter) {
+      ensureDwell(bookId, nextChapter);
+      return;
+    }
+    const dwellMs =
+      capturedDwellMs !== undefined
+        ? Math.max(0, capturedDwellMs)
+        : dwellTracker &&
+            dwellTracker.bookId === bookId &&
+            dwellTracker.chapterIndex === prevChapter
+          ? Math.max(0, Date.now() - dwellTracker.enteredAt)
+          : 0;
+    dwellTracker = { bookId, chapterIndex: nextChapter, enteredAt: Date.now() };
+
+    const state = get();
+    const alreadyMemorized = (state.memorizedChaptersByBook[bookId] ?? []).includes(prevChapter);
+    const existingQueue = pendingAutoQueues.get(bookId) ?? [];
+    const inFlight =
+      (state.memorizingChaptersByBook[bookId] ?? []).includes(prevChapter) ||
+      existingQueue.includes(prevChapter);
+
+    const shouldEnqueue = shouldTriggerAutoMemory({
+      enabled: state.settings.aiAutoMemoryEnabled,
+      configured: isAiConfigured(state.settings),
+      dwellMs,
+      fromChapter: prevChapter,
+      toChapter: nextChapter,
+      alreadyMemorized,
+      inFlight,
+    });
+    if (!shouldEnqueue) return;
+
+    pendingAutoQueues.set(bookId, [...existingQueue, prevChapter]);
+    void runSerialAutoQueue(bookId, get);
   },
 }));

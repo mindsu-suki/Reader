@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod books;
 pub mod cleaner;
 pub mod commands;
@@ -170,6 +171,21 @@ pub fn run() {
             commands::test_book_source_rule,
             commands::legado_list_shelf,
             commands::legado_add_book,
+            commands::ai_list_models,
+            commands::ai_test_connection,
+            commands::ai_get_usage,
+            commands::ai_get_book_memory_index,
+            commands::ai_get_all_memory_counts,
+            commands::ai_get_book_memory,
+            commands::ai_sync_book_memory,
+            commands::ai_clear_book_memory,
+            commands::ai_clear_all_cache,
+            commands::ai_ask_book,
+            commands::ai_summarize_chapter,
+            commands::ai_recap_recent,
+            commands::ai_refine_chapter,
+            commands::ai_generate_source_rules,
+            commands::ai_recommend_books,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Reader v4");

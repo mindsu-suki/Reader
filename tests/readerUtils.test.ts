@@ -38,6 +38,15 @@ import {
   getMobileTheme,
   MOBILE_READING_THEMES,
 } from '../src/mobile/mobileThemes';
+import {
+  AI_PROVIDER_PRESETS,
+  computeMemoryProgress,
+  formatTokenCount,
+  isAiConfigured,
+  isLocalAiBaseUrl,
+  resolveAiMemoryModel,
+  shouldTriggerAutoMemory,
+} from '../src/utils/aiHelpers';
 
 describe('hotkeys utility', () => {
   test('matches single-key W/S/F11 with strict modifier check and Chinese IME resilience', () => {
@@ -595,5 +604,115 @@ describe('mobile horizontalPagination & themes', () => {
     expect(stripLeadingParagraphSpaces('\u3000\u3000第一章 开头')).toBe('第一章 开头');
     expect(stripLeadingParagraphSpaces('\u00A0\u2003\u200B\uFEFF  正文内容  ')).toBe('正文内容  ');
     expect(stripLeadingParagraphSpaces('没有前导空格')).toBe('没有前导空格');
+  });
+});
+
+describe('aiHelpers utility', () => {
+  test('presets contain zero hardcoded keys and cover standard providers', () => {
+    expect(AI_PROVIDER_PRESETS.length).toBeGreaterThanOrEqual(7);
+    const ollama = AI_PROVIDER_PRESETS.find((p) => p.id === 'ollama');
+    expect(ollama?.requiresKey).toBe(false);
+    expect(AI_PROVIDER_PRESETS.every((p) => !/sk-|ghp_|github_pat_|AIza/.test(p.baseUrl))).toBe(true);
+  });
+
+  test('isLocalAiBaseUrl detects loopback/private LAN hosts with or without scheme', () => {
+    expect(isLocalAiBaseUrl('http://127.0.0.1:11434/v1')).toBe(true);
+    expect(isLocalAiBaseUrl('localhost:11434/v1')).toBe(true);
+    expect(isLocalAiBaseUrl('192.168.1.50:8080/v1')).toBe(true);
+    expect(isLocalAiBaseUrl('http://10.0.0.5/v1')).toBe(true);
+    expect(isLocalAiBaseUrl('http://172.16.0.2/v1')).toBe(true);
+    expect(isLocalAiBaseUrl('http://172.32.0.2/v1')).toBe(false);
+    expect(isLocalAiBaseUrl('https://api.deepseek.com/v1')).toBe(false);
+    expect(isLocalAiBaseUrl('api.example.com/v1')).toBe(false);
+    expect(isLocalAiBaseUrl('')).toBe(false);
+  });
+
+  test('isAiConfigured allows empty key for local Ollama and requires key for cloud', () => {
+    expect(
+      isAiConfigured({
+        aiBaseUrl: 'http://127.0.0.1:11434/v1',
+        aiApiKey: '',
+        aiModel: 'qwen2.5:7b',
+      }),
+    ).toBe(true);
+    expect(
+      isAiConfigured({
+        aiBaseUrl: 'https://api.deepseek.com/v1',
+        aiApiKey: '',
+        aiModel: 'deepseek-chat',
+      }),
+    ).toBe(false);
+    expect(
+      isAiConfigured({
+        aiBaseUrl: 'https://api.deepseek.com/v1',
+        aiApiKey: 'test-placeholder-only',
+        aiModel: 'deepseek-chat',
+      }),
+    ).toBe(true);
+    expect(
+      isAiConfigured({
+        aiBaseUrl: 'https://api.deepseek.com/v1',
+        aiApiKey: 'test-placeholder-only',
+        aiModel: '   ',
+      }),
+    ).toBe(false);
+  });
+
+  test('resolveAiMemoryModel falls back to main model when blank', () => {
+    expect(resolveAiMemoryModel({ aiModel: 'main-m', aiMemoryModel: 'small-m' })).toBe('small-m');
+    expect(resolveAiMemoryModel({ aiModel: 'main-m', aiMemoryModel: '   ' })).toBe('main-m');
+  });
+
+  test('shouldTriggerAutoMemory enforces direction, dwell, enabled, configured, dedup and inFlight', () => {
+    const base = {
+      enabled: true,
+      configured: true,
+      dwellMs: 10000,
+      fromChapter: 2,
+      toChapter: 3,
+      alreadyMemorized: false,
+      inFlight: false,
+    };
+    expect(shouldTriggerAutoMemory(base)).toBe(true);
+    expect(shouldTriggerAutoMemory({ ...base, enabled: false })).toBe(false);
+    expect(shouldTriggerAutoMemory({ ...base, configured: false })).toBe(false);
+    expect(shouldTriggerAutoMemory({ ...base, dwellMs: 7999 })).toBe(false);
+    expect(shouldTriggerAutoMemory({ ...base, dwellMs: 8000 })).toBe(true);
+    expect(shouldTriggerAutoMemory({ ...base, toChapter: 1 })).toBe(false); // backward
+    expect(shouldTriggerAutoMemory({ ...base, toChapter: 4 })).toBe(false); // jump skip
+    expect(shouldTriggerAutoMemory({ ...base, alreadyMemorized: true })).toBe(false);
+    expect(shouldTriggerAutoMemory({ ...base, inFlight: true })).toBe(false);
+  });
+
+  test('formatTokenCount formats integers, thousands, and millions cleanly', () => {
+    expect(formatTokenCount(0)).toBe('0');
+    expect(formatTokenCount(850)).toBe('850');
+    expect(formatTokenCount(1000)).toBe('1.0k');
+    expect(formatTokenCount(12400)).toBe('12.4k');
+    expect(formatTokenCount(12500)).toBe('12.5k');
+    expect(formatTokenCount(1500000)).toBe('1.5M');
+    expect(formatTokenCount(-5)).toBe('0');
+    expect(formatTokenCount(Number.NaN)).toBe('0');
+  });
+
+  test('computeMemoryProgress enforces anti-spoiler scope 0..=currentChapter', () => {
+    expect(computeMemoryProgress(4, [0, 2, 4, 7, 9])).toEqual({
+      totalToDate: 5,
+      memorizedToDate: 3,
+      missingChapters: [1, 3],
+      pct: 60,
+    });
+    expect(computeMemoryProgress(0, [0])).toEqual({
+      totalToDate: 1,
+      memorizedToDate: 1,
+      missingChapters: [],
+      pct: 100,
+    });
+    expect(computeMemoryProgress(2, [])).toEqual({
+      totalToDate: 3,
+      memorizedToDate: 0,
+      missingChapters: [0, 1, 2],
+      pct: 0,
+    });
   });
 });

@@ -3,8 +3,10 @@ import {
   ArrowUpDown,
   Bookmark as BookmarkIcon,
   Crosshair,
+  Loader2,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -32,6 +34,8 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
   const chapters = useReaderStore((s) => s.chapters);
   const activeChapterIndex = useReaderStore((s) => s.activeChapterIndex);
   const refreshingChapters = useReaderStore((s) => s.refreshingChapters);
+  const memorizedChaptersByBook = useReaderStore((s) => s.memorizedChaptersByBook);
+  const memorizingChaptersByBook = useReaderStore((s) => s.memorizingChaptersByBook);
   const loadChapter = useReaderStore((s) => s.loadChapter);
   const refreshChapters = useReaderStore((s) => s.refreshChapters);
   const deleteBookmark = useReaderStore((s) => s.deleteBookmark);
@@ -51,6 +55,15 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
     [books, activeBookId],
   );
   const bookmarks = activeBook?.bookmarks ?? [];
+
+  const memorizedSet = useMemo(
+    () => new Set(activeBookId ? memorizedChaptersByBook[activeBookId] ?? [] : []),
+    [memorizedChaptersByBook, activeBookId],
+  );
+  const memorizingSet = useMemo(
+    () => new Set(activeBookId ? memorizingChaptersByBook[activeBookId] ?? [] : []),
+    [memorizingChaptersByBook, activeBookId],
+  );
 
   const filteredChapters = useMemo(() => {
     const kw = filterQuery.trim().toLowerCase();
@@ -123,8 +136,28 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
             <h2 className="text-[16px] font-semibold truncate">
               {activeBook?.title ?? '未打开书籍'}
             </h2>
-            <p className="text-xs mt-0.5 tabular-nums" style={{ color: theme.secondary }}>
-              共 {chapters.length} 章
+            <p
+              className="text-xs mt-0.5 tabular-nums flex items-center gap-x-1 gap-y-0.5 flex-wrap leading-snug"
+              style={{ color: theme.secondary }}
+            >
+              <span>共 {chapters.length} 章</span>
+              {(memorizedSet.size > 0 || memorizingSet.size > 0) && (
+                <>
+                  <span>·</span>
+                  <span
+                    className="inline-flex items-center gap-0.5"
+                    style={{ color: theme.isDark ? '#34D399' : '#047857' }}
+                  >
+                    <Sparkles className="w-3 h-3 shrink-0" />
+                    已记忆 {memorizedSet.size} 章
+                  </span>
+                  {memorizingSet.size > 0 && (
+                    <span style={{ color: theme.isDark ? '#FBBF24' : '#B45309' }}>
+                      （记忆中 {memorizingSet.size}）
+                    </span>
+                  )}
+                </>
+              )}
             </p>
           </div>
           <button
@@ -256,6 +289,8 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
               ) : (
                 filteredChapters.map((ch) => {
                   const isActive = ch.index === activeChapterIndex;
+                  const isMemorizing = memorizingSet.has(ch.index);
+                  const isMemorized = memorizedSet.has(ch.index);
                   return (
                     <button
                       key={ch.index}
@@ -279,21 +314,58 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
                       >
                         {ch.title}
                       </span>
-                      {ch.cached && (
-                        <span
-                          className="shrink-0 flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-full"
-                          style={{
-                            backgroundColor: subtleBg,
-                            color: isActive ? theme.accent : theme.secondary,
-                          }}
-                        >
-                          <span
-                            className="w-1.5 h-1.5 rounded-full"
-                            style={{
-                              backgroundColor: isActive ? theme.accent : '#22C55E',
-                            }}
-                          />
-                          已缓存
+                      {(isMemorizing || isMemorized || ch.cached) && (
+                        <span className="shrink-0 flex items-center gap-1">
+                          {isMemorizing ? (
+                            <span
+                              className="inline-flex items-center gap-0.5 text-[10px] leading-none px-1.5 py-0.5 rounded-full border whitespace-nowrap"
+                              style={{
+                                backgroundColor: theme.isDark
+                                  ? 'rgba(245, 158, 11, 0.16)'
+                                  : 'rgba(245, 158, 11, 0.12)',
+                                borderColor: theme.isDark
+                                  ? 'rgba(251, 191, 36, 0.30)'
+                                  : 'rgba(217, 119, 6, 0.28)',
+                                color: theme.isDark ? '#FBBF24' : '#B45309',
+                              }}
+                            >
+                              <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+                              记忆中…
+                            </span>
+                          ) : isMemorized ? (
+                            <span
+                              className="inline-flex items-center gap-0.5 text-[10px] leading-none px-1.5 py-0.5 rounded-full border whitespace-nowrap"
+                              style={{
+                                backgroundColor: theme.isDark
+                                  ? 'rgba(16, 185, 129, 0.15)'
+                                  : 'rgba(16, 185, 129, 0.10)',
+                                borderColor: theme.isDark
+                                  ? 'rgba(52, 211, 153, 0.30)'
+                                  : 'rgba(5, 150, 105, 0.24)',
+                                color: theme.isDark ? '#34D399' : '#047857',
+                              }}
+                            >
+                              <Sparkles className="w-2.5 h-2.5 shrink-0" />
+                              已记忆
+                            </span>
+                          ) : null}
+                          {ch.cached && (
+                            <span
+                              className="inline-flex items-center gap-1 text-[10px] leading-none px-1.5 py-0.5 rounded-full whitespace-nowrap"
+                              style={{
+                                backgroundColor: subtleBg,
+                                color: isActive ? theme.accent : theme.secondary,
+                              }}
+                            >
+                              <span
+                                className="w-1.5 h-1.5 rounded-full"
+                                style={{
+                                  backgroundColor: isActive ? theme.accent : '#22C55E',
+                                }}
+                              />
+                              已缓存
+                            </span>
+                          )}
                         </span>
                       )}
                     </button>

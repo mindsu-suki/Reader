@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -253,6 +255,15 @@ pub struct AppSettings {
     pub proxy_url: String,
     pub legado_server_url: String,
     pub active_book_id: Option<String>,
+    pub ai_base_url: String,
+    pub ai_api_key: String,
+    pub ai_model: String,
+    pub ai_memory_model: String,
+    pub ai_auto_memory_enabled: bool,
+    pub ai_auto_memory_batch_size: u32,
+    pub ai_daily_call_limit: u32,
+    pub ai_max_context_chars: u32,
+    pub ai_temperature: f32,
 }
 
 impl Default for AppSettings {
@@ -313,6 +324,15 @@ impl Default for AppSettings {
             proxy_url: String::new(),
             legado_server_url: "http://192.168.1.100:1122".to_string(),
             active_book_id: Some("demo-guide".to_string()),
+            ai_base_url: String::new(),
+            ai_api_key: String::new(),
+            ai_model: String::new(),
+            ai_memory_model: String::new(),
+            ai_auto_memory_enabled: true,
+            ai_auto_memory_batch_size: 1,
+            ai_daily_call_limit: 100,
+            ai_max_context_chars: 12000,
+            ai_temperature: 0.5,
         }
     }
 }
@@ -374,7 +394,221 @@ impl AppSettings {
         if !matches!(self.prefix_style.as_str(), "none" | "slash" | "star" | "hash") {
             self.prefix_style = d.prefix_style;
         }
+        if !matches!(self.ai_auto_memory_batch_size, 1 | 3 | 5) {
+            self.ai_auto_memory_batch_size = d.ai_auto_memory_batch_size;
+        }
+        self.ai_daily_call_limit = self.ai_daily_call_limit.min(10000);
+        self.ai_max_context_chars = self.ai_max_context_chars.clamp(2000, 50000);
+        self.ai_temperature = sanitize_f32(self.ai_temperature, d.ai_temperature, 0.0, 1.5);
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AiUsageStats {
+    pub date: String,
+    pub today_calls: u32,
+    pub today_prompt_tokens: u64,
+    pub today_completion_tokens: u64,
+    pub total_calls: u64,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+}
+
+impl Default for AiUsageStats {
+    fn default() -> Self {
+        Self {
+            date: chrono::Local::now().format("%Y-%m-%d").to_string(),
+            today_calls: 0,
+            today_prompt_tokens: 0,
+            today_completion_tokens: 0,
+            total_calls: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiModelInfo {
+    pub id: String,
+    pub display_name: String,
+    pub owned_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub model: String,
+    pub reply: String,
+    pub usage: AiUsageStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RagCitation {
+    pub chapter_index: usize,
+    pub chapter_title: String,
+    pub snippet: String,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChapterMemoryEntry {
+    pub chapter_index: usize,
+    pub chapter_title: String,
+    pub summary: String,
+    pub key_events: Vec<String>,
+    pub characters_mentioned: Vec<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MemoryCharacter {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub role: String,
+    pub status: String,
+    pub first_chapter: usize,
+    pub last_chapter: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MemoryFaction {
+    pub name: String,
+    pub description: String,
+    pub last_chapter: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MemoryClue {
+    pub title: String,
+    pub detail: String,
+    pub status: String,
+    pub first_chapter: usize,
+    pub last_chapter: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BookAiMemory {
+    pub book_id: String,
+    pub updated_at: String,
+    pub chapters: BTreeMap<usize, ChapterMemoryEntry>,
+    pub characters: Vec<MemoryCharacter>,
+    pub factions: Vec<MemoryFaction>,
+    pub clues: Vec<MemoryClue>,
+}
+
+impl BookAiMemory {
+    pub fn empty(book_id: &str) -> Self {
+        Self {
+            book_id: book_id.to_string(),
+            updated_at: String::new(),
+            chapters: BTreeMap::new(),
+            characters: Vec::new(),
+            factions: Vec::new(),
+            clues: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BookMemoryIndex {
+    pub book_id: String,
+    pub memorized_chapters: Vec<usize>,
+    pub total_memorized: usize,
+    pub characters_count: usize,
+    pub clues_count: usize,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiMemorySyncResult {
+    pub synced_chapters: Vec<usize>,
+    pub index: BookMemoryIndex,
+    pub memory: BookAiMemory,
+    pub usage: AiUsageStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiChatTurn {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiAskResponse {
+    pub answer: String,
+    pub citations: Vec<RagCitation>,
+    pub used_memory_chapters: usize,
+    pub usage: AiUsageStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiChapterSummaryResult {
+    pub chapter_index: usize,
+    pub chapter_title: String,
+    pub summary: String,
+    pub key_events: Vec<String>,
+    pub from_cache: bool,
+    pub usage: AiUsageStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTextResult {
+    pub content: String,
+    pub from_cache: bool,
+    pub usage: AiUsageStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiRefineResult {
+    pub chapter: ChapterContent,
+    pub usage: AiUsageStats,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiGeneratedSourceRules {
+    pub book_name_rule: String,
+    pub book_url_rule: String,
+    pub book_author_rule: String,
+    pub chapter_title_rule: String,
+    pub chapter_url_rule: String,
+    pub content_rule: String,
+    pub explanation: String,
+    pub usage: AiUsageStats,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AiBookRecommendation {
+    pub title: String,
+    pub author: String,
+    pub reason: String,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiRecommendResult {
+    pub recommendations: Vec<AiBookRecommendation>,
+    pub usage: AiUsageStats,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

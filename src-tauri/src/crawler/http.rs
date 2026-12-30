@@ -15,7 +15,14 @@ use url::Url;
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_HTML_BYTES: usize = 16 * 1024 * 1024;
 
-static CLIENT_CACHE: Lazy<Mutex<HashMap<(bool, String, u64), Client>>> =
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RedirectMode {
+    Public,
+    Global,
+    AllowPrivate,
+}
+
+static CLIENT_CACHE: Lazy<Mutex<HashMap<(RedirectMode, String, u64), Client>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 const MAX_CLIENT_CACHE_ENTRIES: usize = 16;
@@ -27,13 +34,12 @@ static HTML_META_CHARSET_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"(?i)<meta\b[^>]*charset\s*=\s*["']?([a-z0-9_-]+)"#).unwrap());
 
 fn build_client_internal(
-    is_legado: bool,
+    redirect_mode: RedirectMode,
     proxy_url: &str,
     timeout_secs: u64,
-    allow_private_redirects: bool,
 ) -> Result<Client, String> {
     let p = proxy_url.trim().to_string();
-    let key = (is_legado, p.clone(), timeout_secs);
+    let key = (redirect_mode, p.clone(), timeout_secs);
     if let Some(existing) = CLIENT_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -54,10 +60,9 @@ fn build_client_internal(
         HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"),
     );
 
-    let redirect_policy = if allow_private_redirects {
-        reqwest::redirect::Policy::limited(6)
-    } else {
-        reqwest::redirect::Policy::custom(|attempt| {
+    let redirect_policy = match redirect_mode {
+        RedirectMode::AllowPrivate => reqwest::redirect::Policy::limited(6),
+        RedirectMode::Public => reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 6 {
                 return attempt.error("too many redirects");
             }
@@ -65,7 +70,16 @@ fn build_client_internal(
                 Ok(_) => attempt.follow(),
                 Err(e) => attempt.error(e),
             }
-        })
+        }),
+        RedirectMode::Global => reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 6 {
+                return attempt.error("too many redirects");
+            }
+            match validate_global_http_url(attempt.url().as_str()) {
+                Ok(_) => attempt.follow(),
+                Err(e) => attempt.error(e),
+            }
+        }),
     };
 
     let mut builder = Client::builder()
@@ -92,7 +106,11 @@ fn build_client_internal(
 }
 
 pub fn build_client(proxy_url: &str, timeout_secs: u64) -> Result<Client, String> {
-    build_client_internal(false, proxy_url, timeout_secs, false)
+    build_client_internal(RedirectMode::Public, proxy_url, timeout_secs)
+}
+
+pub fn build_global_client(proxy_url: &str, timeout_secs: u64) -> Result<Client, String> {
+    build_client_internal(RedirectMode::Global, proxy_url, timeout_secs)
 }
 
 pub fn build_client_for_legado(
@@ -101,9 +119,9 @@ pub fn build_client_for_legado(
     target_url: &str,
 ) -> Result<Client, String> {
     if is_private_or_loopback_url(target_url) {
-        build_client_internal(true, "", timeout_secs, true)
+        build_client_internal(RedirectMode::AllowPrivate, "", timeout_secs)
     } else {
-        build_client_internal(false, proxy_url, timeout_secs, false)
+        build_client_internal(RedirectMode::Public, proxy_url, timeout_secs)
     }
 }
 
@@ -184,6 +202,17 @@ pub fn validate_public_http_url(raw: &str) -> Result<Url, String> {
         if blocked {
             return Err("出于安全考虑，不允许访问回环或链路本地地址".to_string());
         }
+    }
+    Ok(parsed)
+}
+
+/// Strictly validate global HTTP/HTTPS URLs, rejecting loopback, link-local, unspecified,
+/// RFC 1918 private IPv4 (`10/8`, `172.16/12`, `192.168/16`), IPv4-mapped private IPv6,
+/// and IPv6 ULA (`fc00::/7`) targets.
+pub fn validate_global_http_url(raw: &str) -> Result<Url, String> {
+    let parsed = validate_public_http_url(raw)?;
+    if is_private_or_loopback_url(parsed.as_str()) {
+        return Err("出于安全考虑，不允许访问内网或私有 IP 地址".to_string());
     }
     Ok(parsed)
 }
@@ -455,6 +484,23 @@ mod tests {
         assert!(validate_public_http_url("http://[::ffff:0.0.0.0]/").is_err());
         assert!(validate_public_http_url("http://[::1]:1122/").is_err());
         assert!(validate_public_http_url("http://[fe80::1]/").is_err());
+    }
+
+    #[test]
+    fn validate_global_http_url_blocks_private_and_ula_ranges() {
+        assert!(validate_global_http_url("https://example.com/book/1").is_ok());
+        assert!(validate_global_http_url("http://8.8.8.8/").is_ok());
+        assert!(validate_global_http_url("http://10.0.0.1/").is_err());
+        assert!(validate_global_http_url("http://172.16.0.1/").is_err());
+        assert!(validate_global_http_url("http://172.31.255.254/").is_err());
+        assert!(validate_global_http_url("http://192.168.1.10/").is_err());
+        assert!(validate_global_http_url("http://[::ffff:10.0.0.1]/").is_err());
+        assert!(validate_global_http_url("http://[::ffff:172.16.5.4]/").is_err());
+        assert!(validate_global_http_url("http://[::ffff:192.168.1.10]/").is_err());
+        assert!(validate_global_http_url("http://[fc00::1]/").is_err());
+        assert!(validate_global_http_url("http://[fd00::1]/").is_err());
+        assert!(validate_global_http_url("http://127.0.0.1:8080/").is_err());
+        assert!(validate_global_http_url("http://169.254.169.254/latest").is_err());
     }
 
     #[test]

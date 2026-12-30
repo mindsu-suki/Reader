@@ -13,19 +13,21 @@ import {
   RefreshCw,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   SunDim,
   Timer,
   X,
 } from 'lucide-react';
 import { useReaderStore } from '../../store/useReaderStore';
-import { api } from '../../services/api';
+import { api, isTauriRuntime } from '../../services/api';
 import { AutoPageMode, MobilePageTurnMode, TextSearchHit } from '../../types/reader';
+import { isAiConfigured } from '../../utils/aiHelpers';
 import { computeAutoPageSchedule, describeAutoReadMode } from '../../utils/autoRead';
 import { MOBILE_READING_THEMES, MobileReadingTheme } from '../mobileThemes';
 import { MobileSheet } from '../components/MobileSheet';
 
-export type ReaderOverlayKind = null | 'settings' | 'autoread' | 'search';
+export type ReaderOverlayKind = null | 'settings' | 'autoread' | 'search' | 'ai';
 
 export interface MobileReaderMenusProps {
   visible: boolean;
@@ -35,6 +37,7 @@ export interface MobileReaderMenusProps {
   onBackToShelf: () => void;
   onOpenToc: () => void;
   onOpenSources: () => void;
+  onOpenAiMemory?: () => void;
   theme: MobileReadingTheme;
   currentPageMetrics: { visibleChars: number; visibleLines: number };
 }
@@ -160,6 +163,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
   onBackToShelf,
   onOpenToc,
   onOpenSources,
+  onOpenAiMemory,
   theme,
   currentPageMetrics,
 }) => {
@@ -170,6 +174,8 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
   const activeChapterIndex = useReaderStore((s) => s.activeChapterIndex);
   const loadingChapter = useReaderStore((s) => s.loadingChapter);
   const autoScroll = useReaderStore((s) => s.autoScroll);
+  const memorizedChaptersByBook = useReaderStore((s) => s.memorizedChaptersByBook);
+  const memorizingChaptersByBook = useReaderStore((s) => s.memorizingChaptersByBook);
   const loadChapter = useReaderStore((s) => s.loadChapter);
   const createBookmark = useReaderStore((s) => s.createBookmark);
   const updateSettings = useReaderStore((s) => s.updateSettings);
@@ -179,6 +185,25 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
     () => books.find((b) => b.id === activeBookId) ?? null,
     [books, activeBookId],
   );
+
+  const memorizedChapters = useMemo(
+    () => (activeBookId ? memorizedChaptersByBook[activeBookId] ?? [] : []),
+    [memorizedChaptersByBook, activeBookId],
+  );
+  const memorizingChapters = useMemo(
+    () => (activeBookId ? memorizingChaptersByBook[activeBookId] ?? [] : []),
+    [memorizingChaptersByBook, activeBookId],
+  );
+  const isCurrentMemorizing = useMemo(
+    () => memorizingChapters.includes(activeChapterIndex),
+    [memorizingChapters, activeChapterIndex],
+  );
+  const isCurrentMemorized = useMemo(
+    () => memorizedChapters.includes(activeChapterIndex),
+    [memorizedChapters, activeChapterIndex],
+  );
+  const isAnyMemorizing = memorizingChapters.length > 0;
+  const aiReadyOrPreview = isAiConfigured(settings) || !isTauriRuntime();
 
   const hasBookmarkInCurrent = useMemo(
     () => Boolean(activeBook?.bookmarks.some((bm) => bm.chapterIndex === activeChapterIndex)),
@@ -349,28 +374,106 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
           color: theme.text,
         }}
       >
-        <div className="h-[52px] px-2 flex items-center justify-between gap-2">
-          <div className="flex items-center min-w-0 flex-1 gap-1">
+        <div className="h-[54px] px-1.5 flex items-center justify-between gap-1">
+          <div className="flex items-center min-w-0 flex-1 gap-0.5">
             <button
               type="button"
               onClick={onBackToShelf}
               aria-label="返回书架"
-              className="w-10 h-10 shrink-0 rounded-full flex items-center justify-center active:opacity-70 transition-opacity"
+              className="w-9 h-10 shrink-0 rounded-full flex items-center justify-center active:opacity-70 transition-opacity"
             >
               <ArrowLeft className="w-5 h-5" />
             </button>
-            <h1 className="text-[15px] font-semibold truncate min-w-0">
-              {activeBook?.title ?? '未打开书籍'}
-            </h1>
+            <div className="min-w-0 flex-1 flex flex-col justify-center">
+              <h1 className="text-[14px] font-semibold leading-tight truncate min-w-0">
+                {activeBook?.title ?? '未打开书籍'}
+              </h1>
+              {activeBookId &&
+                (isCurrentMemorizing || isCurrentMemorized || aiReadyOrPreview) && (
+                  <button
+                    type="button"
+                    onClick={() => (onOpenAiMemory ? onOpenAiMemory() : onSetOverlay('ai'))}
+                    className="mt-0.5 self-start max-w-full inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] leading-none font-medium border active:opacity-70 transition-opacity whitespace-nowrap"
+                    style={
+                      isCurrentMemorizing
+                        ? {
+                            backgroundColor: theme.isDark
+                              ? 'rgba(245, 158, 11, 0.18)'
+                              : 'rgba(245, 158, 11, 0.12)',
+                            borderColor: theme.isDark
+                              ? 'rgba(251, 191, 36, 0.35)'
+                              : 'rgba(217, 119, 6, 0.28)',
+                            color: theme.isDark ? '#FBBF24' : '#B45309',
+                          }
+                        : isCurrentMemorized
+                          ? {
+                              backgroundColor: theme.isDark
+                                ? 'rgba(16, 185, 129, 0.16)'
+                                : 'rgba(16, 185, 129, 0.11)',
+                              borderColor: theme.isDark
+                                ? 'rgba(52, 211, 153, 0.32)'
+                                : 'rgba(5, 150, 105, 0.24)',
+                              color: theme.isDark ? '#34D399' : '#047857',
+                            }
+                          : {
+                              backgroundColor: subtleBtnBg,
+                              borderColor: theme.border,
+                              color: theme.secondary,
+                            }
+                    }
+                  >
+                    {isCurrentMemorizing ? (
+                      <>
+                        <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+                        <span>记忆中…</span>
+                      </>
+                    ) : isCurrentMemorized ? (
+                      <>
+                        <Sparkles className="w-2.5 h-2.5 shrink-0" />
+                        <span>已记忆</span>
+                      </>
+                    ) : (
+                      <span>未记忆</span>
+                    )}
+                  </button>
+                )}
+            </div>
           </div>
 
           <div className="flex items-center shrink-0 gap-0.5">
             <button
               type="button"
+              onClick={() => onSetOverlay('ai')}
+              disabled={!activeBookId}
+              aria-label="AI 伴读"
+              className="relative w-9 h-10 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-40 transition-opacity"
+              style={isCurrentMemorized || isAnyMemorizing ? { color: theme.accent } : undefined}
+            >
+              <Sparkles className="w-[18px] h-[18px]" />
+              {isAnyMemorizing ? (
+                <span
+                  className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full animate-pulse"
+                  style={{
+                    backgroundColor: '#F59E0B',
+                    boxShadow: `0 0 0 1.5px ${theme.surface}`,
+                  }}
+                />
+              ) : isCurrentMemorized ? (
+                <span
+                  className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full"
+                  style={{
+                    backgroundColor: '#10B981',
+                    boxShadow: `0 0 0 1.5px ${theme.surface}`,
+                  }}
+                />
+              ) : null}
+            </button>
+            <button
+              type="button"
               onClick={() => void loadChapter(activeChapterIndex, true)}
               disabled={!activeBookId || loadingChapter}
               aria-label="刷新当前章"
-              className="w-10 h-10 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-40 transition-opacity"
+              className="w-9 h-10 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-40 transition-opacity"
             >
               <RefreshCw className={`w-[18px] h-[18px] ${loadingChapter ? 'animate-spin' : ''}`} />
             </button>
@@ -379,7 +482,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
               onClick={() => void createBookmark(activeBook?.scrollRatio ?? 0)}
               disabled={!activeBookId}
               aria-label="添加书签"
-              className="w-10 h-10 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-40 transition-opacity"
+              className="w-9 h-10 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-40 transition-opacity"
               style={hasBookmarkInCurrent ? { color: theme.accent } : undefined}
             >
               <Bookmark
@@ -392,7 +495,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
               onClick={() => onSetOverlay('search')}
               disabled={!activeBookId}
               aria-label="全书搜索"
-              className="w-10 h-10 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-40 transition-opacity"
+              className="w-9 h-10 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-40 transition-opacity"
             >
               <Search className="w-[18px] h-[18px]" />
             </button>

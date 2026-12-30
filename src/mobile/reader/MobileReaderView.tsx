@@ -16,10 +16,12 @@ import {
 } from './horizontalPagination';
 import { MobileReaderMenus, type ReaderOverlayKind } from './MobileReaderMenus';
 import { MobileTocDrawer } from './MobileTocDrawer';
+import { MobileAiSheet, type AiSheetTab } from './MobileAiSheet';
 
 export interface MobileReaderViewProps {
   onBackToShelf: () => void;
   onOpenSources: () => void;
+  onOpenAiSettings?: () => void;
   backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }
 
@@ -67,6 +69,7 @@ function clamp(value: number, min: number, max: number): number {
 export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   onBackToShelf,
   onOpenSources,
+  onOpenAiSettings,
   backHandlerRef,
 }) => {
   const settings = useReaderStore((s) => s.settings);
@@ -119,12 +122,17 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   // Menu & overlay state
   const [menuVisible, setMenuVisible] = useState(false);
   const [activeOverlay, setActiveOverlay] = useState<ReaderOverlayKind>(null);
+  const [aiInitialTab, setAiInitialTab] = useState<AiSheetTab>('ask');
   const [tocOpen, setTocOpen] = useState(false);
+  const aiBackDismissRef = useRef<(() => boolean) | null>(null);
 
-  // Register Android Back button handler (overlay -> TOC -> menus -> exit)
+  // Register Android Back button handler (AI confirm -> overlay -> TOC -> menus -> exit)
   useEffect(() => {
     if (!backHandlerRef) return;
     backHandlerRef.current = () => {
+      if (activeOverlay === 'ai' && aiBackDismissRef.current?.()) {
+        return true;
+      }
       if (activeOverlay !== null) {
         setActiveOverlay(null);
         return true;
@@ -818,11 +826,23 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     (overlay: ReaderOverlayKind) => {
       if (overlay === 'autoread') {
         setCurrentPageMetrics(measureMetricsNow());
+      } else if (overlay === 'ai') {
+        setAiInitialTab('ask');
       }
       setActiveOverlay(overlay);
     },
     [measureMetricsNow],
   );
+
+  const handleOpenAiMemory = useCallback(() => {
+    setAiInitialTab('memory');
+    setActiveOverlay('ai');
+  }, []);
+
+  const handleOpenAiSettingsFromSheet = useCallback(() => {
+    setActiveOverlay(null);
+    onOpenAiSettings?.();
+  }, [onOpenAiSettings]);
 
   // Stop auto-read on chapter load error
   useEffect(() => {
@@ -2071,8 +2091,23 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         onBackToShelf={onBackToShelf}
         onOpenToc={handleOpenToc}
         onOpenSources={onOpenSources}
+        onOpenAiMemory={handleOpenAiMemory}
         theme={theme}
         currentPageMetrics={currentPageMetrics}
+      />
+
+      {/* AI Companion Bottom Sheet */}
+      <MobileAiSheet
+        open={activeOverlay === 'ai'}
+        initialTab={aiInitialTab}
+        onClose={() => setActiveOverlay(null)}
+        onJumpToChapter={(idx) => {
+          void loadChapter(idx, false, 0);
+          handleCloseAllMenus();
+        }}
+        onOpenAiSettings={handleOpenAiSettingsFromSheet}
+        backDismissRef={aiBackDismissRef}
+        theme={theme}
       />
 
       {/* Slide-in Table of Contents drawer */}

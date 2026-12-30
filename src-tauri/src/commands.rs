@@ -2,9 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 #[cfg(desktop)]
 use std::str::FromStr;
-#[cfg(desktop)]
-use std::sync::atomic::Ordering;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(desktop)]
@@ -12,13 +10,23 @@ use tauri::menu::MenuItem;
 #[cfg(desktop)]
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use percent_encoding::percent_decode_str;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 #[cfg(desktop)]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::sync::Semaphore;
 
+use crate::ai::client::{
+    chat_completion, chat_completion_with_meta, chat_completion_with_timeout, extract_json_block,
+    list_models, truncate_chars, AI_COMPLETION_TIMEOUT_SECS, AI_META_TIMEOUT_SECS,
+};
+use crate::ai::memory::{
+    build_memory_context, filter_memory_for_chapter, recap_recent_chapters,
+    summarize_single_chapter, sync_chapters_batch, MemoryClearGuard,
+};
+use crate::ai::rag::{load_local_chapter, search_book_bm25};
+use crate::ai::source_gen::generate_source_rules;
 use crate::books::epub::parse_epub_file;
 use crate::books::txt::{build_chapter_content, parse_txt_file_with_title};
 use crate::crawler::engine::{
@@ -33,8 +41,11 @@ use crate::legado::{
     sync_legado_progress, LegadoShelfItem,
 };
 use crate::models::{
-    AppBootstrap, AppSettings, BookKind, BookMeta, BookSource, Bookmark, ChapterContent,
-    ChapterMeta, RuleTestPreview, SearchResultItem, SourceHealthResult, TextSearchHit,
+    AiAskResponse, AiBookRecommendation, AiChapterSummaryResult, AiChatTurn,
+    AiGeneratedSourceRules, AiMemorySyncResult, AiModelInfo, AiRecommendResult, AiRefineResult,
+    AiTestResult, AiTextResult, AiUsageStats, AppBootstrap, AppSettings, BookAiMemory, BookKind,
+    BookMemoryIndex, BookMeta, BookSource, Bookmark, ChapterContent, ChapterMeta, RuleTestPreview,
+    SearchResultItem, SourceHealthResult, TextSearchHit,
 };
 use crate::storage::{
     demo_chapter_content, demo_chapters_meta, pick_disguise_filename, stable_id, validate_book_id,
@@ -119,6 +130,9 @@ pub struct AppState {
     pub tray_toggle_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub pending_panel_tab: Mutex<Option<String>>,
     pub legado_sync_seq: Arc<Mutex<HashMap<String, u64>>>,
+    pub ai_global_clear_seq: Arc<AtomicU64>,
+    pub ai_book_clear_seqs: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    pub ai_book_sync_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl AppState {
@@ -137,7 +151,24 @@ impl AppState {
             tray_toggle_item: Mutex::new(None),
             pending_panel_tab: Mutex::new(None),
             legado_sync_seq: Arc::new(Mutex::new(HashMap::new())),
+            ai_global_clear_seq: Arc::new(AtomicU64::new(0)),
+            ai_book_clear_seqs: Mutex::new(HashMap::new()),
+            ai_book_sync_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn book_clear_seq(&self, book_id: &str) -> Arc<AtomicU64> {
+        let mut map = lock_unpoisoned(&self.ai_book_clear_seqs);
+        map.entry(book_id.to_string())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone()
+    }
+
+    fn book_sync_lock(&self, book_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = lock_unpoisoned(&self.ai_book_sync_locks);
+        map.entry(book_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 }
 
@@ -1563,6 +1594,564 @@ pub async fn legado_add_book(
     };
     emit_books_sync(&app, &snapshot);
     Ok(meta)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RawRecommendPayload {
+    recommendations: Vec<AiBookRecommendation>,
+}
+
+fn resolve_book_info(state: &State<'_, AppState>, book_id: &str) -> (String, String, bool) {
+    let books = lock_unpoisoned(&state.books);
+    let found = books.iter().find(|b| b.id == book_id);
+    (
+        found
+            .map(|b| b.title.clone())
+            .unwrap_or_else(|| "当前书籍".to_string()),
+        found.map(|b| b.author.clone()).unwrap_or_default(),
+        found
+            .map(|b| b.kind == BookKind::Demo)
+            .unwrap_or(book_id == "demo-guide"),
+    )
+}
+
+#[tauri::command]
+pub async fn ai_list_models(
+    base_url: String,
+    api_key: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<AiModelInfo>, String> {
+    let proxy = lock_unpoisoned(&state.settings).proxy_url.clone();
+    list_models(&base_url, &api_key, &proxy).await
+}
+
+#[tauri::command]
+pub async fn ai_test_connection(
+    base_url: String,
+    api_key: String,
+    model: String,
+    state: State<'_, AppState>,
+) -> Result<AiTestResult, String> {
+    let model_trimmed = model.trim().to_string();
+    if model_trimmed.is_empty() {
+        return Err("请先选择或填写要测试的模型名称".to_string());
+    }
+    let proxy = lock_unpoisoned(&state.settings).proxy_url.clone();
+    let messages = vec![AiChatTurn {
+        role: "user".to_string(),
+        content: "请只回复 OK".to_string(),
+    }];
+    let started = std::time::Instant::now();
+    let (reply, usage) = chat_completion_with_timeout(
+        &state.storage,
+        &base_url,
+        &api_key,
+        &proxy,
+        &model_trimmed,
+        messages,
+        32,
+        0.0,
+        0,
+        false,
+        AI_META_TIMEOUT_SECS,
+    )
+    .await?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    Ok(AiTestResult {
+        ok: true,
+        latency_ms,
+        model: model_trimmed,
+        reply,
+        usage,
+    })
+}
+
+#[tauri::command(async)]
+pub fn ai_get_usage(state: State<'_, AppState>) -> Result<AiUsageStats, String> {
+    Ok(state.storage.load_ai_usage())
+}
+
+#[tauri::command(async)]
+pub fn ai_get_book_memory_index(
+    book_id: String,
+    state: State<'_, AppState>,
+) -> Result<BookMemoryIndex, String> {
+    validate_book_id(&book_id)?;
+    Ok(state.storage.load_book_memory_index(&book_id))
+}
+
+#[tauri::command(async)]
+pub fn ai_get_all_memory_counts(
+    state: State<'_, AppState>,
+) -> Result<HashMap<String, usize>, String> {
+    Ok(state.storage.load_all_memory_counts())
+}
+
+#[tauri::command(async)]
+pub fn ai_get_book_memory(
+    book_id: String,
+    max_chapter_index: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<BookAiMemory, String> {
+    validate_book_id(&book_id)?;
+    let mem = state.storage.load_book_ai_memory(&book_id);
+    Ok(match max_chapter_index {
+        Some(max_ch) => filter_memory_for_chapter(&mem, max_ch),
+        None => mem,
+    })
+}
+
+#[tauri::command]
+pub async fn ai_sync_book_memory(
+    book_id: String,
+    chapter_indices: Vec<usize>,
+    force: bool,
+    state: State<'_, AppState>,
+) -> Result<AiMemorySyncResult, String> {
+    validate_book_id(&book_id)?;
+    let (_, _, is_demo) = resolve_book_info(&state, &book_id);
+    let settings = lock_unpoisoned(&state.settings).clone();
+    let book_clear_seq = state.book_clear_seq(&book_id);
+    let clear_guard = MemoryClearGuard {
+        global_seq: state.ai_global_clear_seq.clone(),
+        global_snapshot: state.ai_global_clear_seq.load(Ordering::SeqCst),
+        book_seq: book_clear_seq.clone(),
+        book_snapshot: book_clear_seq.load(Ordering::SeqCst),
+    };
+    let book_lock = state.book_sync_lock(&book_id);
+    let _guard = book_lock.lock().await;
+    sync_chapters_batch(
+        &state.storage,
+        &settings,
+        &book_id,
+        is_demo,
+        chapter_indices,
+        force,
+        Some(clear_guard),
+    )
+    .await
+}
+
+#[tauri::command(async)]
+pub fn ai_clear_book_memory(
+    book_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    validate_book_id(&book_id)?;
+    let book_seq = state.book_clear_seq(&book_id);
+    book_seq.fetch_add(1, Ordering::SeqCst);
+    state.storage.clear_book_ai_memory(&book_id)
+}
+
+#[tauri::command(async)]
+pub fn ai_clear_all_cache(state: State<'_, AppState>) -> Result<(), String> {
+    state.ai_global_clear_seq.fetch_add(1, Ordering::SeqCst);
+    state.storage.clear_all_ai_cache()
+}
+
+#[tauri::command]
+pub async fn ai_ask_book(
+    book_id: String,
+    current_chapter: usize,
+    question: String,
+    history: Vec<AiChatTurn>,
+    state: State<'_, AppState>,
+) -> Result<AiAskResponse, String> {
+    validate_book_id(&book_id)?;
+    let trimmed_q = question.trim().to_string();
+    if trimmed_q.is_empty() {
+        return Err("请输入要提问的内容".to_string());
+    }
+
+    let (book_title, book_author, is_demo) = resolve_book_info(&state, &book_id);
+    let settings = lock_unpoisoned(&state.settings).clone();
+    let storage = state.storage.clone();
+    let bid_bg = book_id.clone();
+    let q_bg = trimmed_q.clone();
+    let max_ctx = (settings.ai_max_context_chars as usize).clamp(2000, 50000);
+
+    let (citations, memory_context, used_memory_chapters, fallback_excerpt) =
+        tokio::task::spawn_blocking(move || {
+            let citations =
+                search_book_bm25(&storage, &bid_bg, is_demo, current_chapter, &q_bg, 4);
+            let memory = storage.load_book_ai_memory(&bid_bg);
+            let filtered = filter_memory_for_chapter(&memory, current_chapter);
+            let used_mem_count = filtered.chapters.len();
+            let mem_budget = (max_ctx * 45 / 100).clamp(800, 6000);
+            let memory_context = build_memory_context(&memory, current_chapter, mem_budget);
+            let fallback_excerpt = if citations.is_empty() && used_mem_count == 0 {
+                load_local_chapter(&storage, &bid_bg, is_demo, current_chapter)
+                    .map(|ch| truncate_chars(&ch.paragraphs.join("\n"), 1800))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (citations, memory_context, used_mem_count, fallback_excerpt)
+        })
+        .await
+        .map_err(|e| format!("检索本地阅读记忆失败: {e}"))?;
+
+    let author_note = if book_author.trim().is_empty() {
+        String::new()
+    } else {
+        format!("（作者：{}）", book_author.trim())
+    };
+    let mut system_prompt = format!(
+        "你是《{book_title}》{author_note}的防剧透专属阅读助手。读者当前只读到第{}章（chapterIndex={}）。\n\
+        铁律：\n\
+        1. 严禁剧透或暗示第{}章之后的任何剧情、人物结局、隐藏身份或反转；\n\
+        2. 优先依据下方提供的「阅读记忆档案」和「本地原文引用」作答；若资料不足以确定，请如实说明目前前文尚未提及，不要编造；\n\
+        3. 回答简洁清晰，尽量点出相关章节号。",
+        current_chapter.saturating_add(1),
+        current_chapter,
+        current_chapter.saturating_add(1)
+    );
+
+    if !memory_context.is_empty() {
+        system_prompt.push_str("\n\n=== 阅读记忆档案（已防剧透隔离）===\n");
+        system_prompt.push_str(&memory_context);
+    }
+
+    if !citations.is_empty() {
+        system_prompt.push_str("\n\n=== 本地原文引用（BM25 检索）===\n");
+        for (i, c) in citations.iter().enumerate() {
+            system_prompt.push_str(&format!(
+                "[引用{}] 第{}章 {}：{}\n",
+                i + 1,
+                c.chapter_index.saturating_add(1),
+                c.chapter_title,
+                c.snippet
+            ));
+        }
+    } else if !fallback_excerpt.is_empty() {
+        system_prompt.push_str(&format!(
+            "\n\n=== 当前第{}章原文节选 ===\n{}\n",
+            current_chapter.saturating_add(1),
+            fallback_excerpt
+        ));
+    }
+
+    let mut messages = vec![AiChatTurn {
+        role: "system".to_string(),
+        content: system_prompt,
+    }];
+
+    let hist_start = history.len().saturating_sub(8);
+    for turn in &history[hist_start..] {
+        let role = turn.role.trim().to_ascii_lowercase();
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let content = turn.content.trim();
+        if content.is_empty() {
+            continue;
+        }
+        messages.push(AiChatTurn {
+            role,
+            content: truncate_chars(content, 1500),
+        });
+    }
+
+    messages.push(AiChatTurn {
+        role: "user".to_string(),
+        content: trimmed_q,
+    });
+
+    let (answer, usage) = chat_completion(
+        &state.storage,
+        &settings.ai_base_url,
+        &settings.ai_api_key,
+        &settings.proxy_url,
+        &settings.ai_model,
+        messages,
+        1200,
+        settings.ai_temperature,
+        settings.ai_daily_call_limit,
+        true,
+    )
+    .await?;
+
+    Ok(AiAskResponse {
+        answer,
+        citations,
+        used_memory_chapters,
+        usage,
+    })
+}
+
+#[tauri::command]
+pub async fn ai_summarize_chapter(
+    book_id: String,
+    chapter_index: usize,
+    force: bool,
+    state: State<'_, AppState>,
+) -> Result<AiChapterSummaryResult, String> {
+    validate_book_id(&book_id)?;
+    let (_, _, is_demo) = resolve_book_info(&state, &book_id);
+    let settings = lock_unpoisoned(&state.settings).clone();
+    let book_clear_seq = state.book_clear_seq(&book_id);
+    let clear_guard = MemoryClearGuard {
+        global_seq: state.ai_global_clear_seq.clone(),
+        global_snapshot: state.ai_global_clear_seq.load(Ordering::SeqCst),
+        book_seq: book_clear_seq.clone(),
+        book_snapshot: book_clear_seq.load(Ordering::SeqCst),
+    };
+    let book_lock = state.book_sync_lock(&book_id);
+    let _guard = book_lock.lock().await;
+    summarize_single_chapter(
+        &state.storage,
+        &settings,
+        &book_id,
+        is_demo,
+        chapter_index,
+        force,
+        Some(clear_guard),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn ai_recap_recent(
+    book_id: String,
+    current_chapter: usize,
+    count: usize,
+    state: State<'_, AppState>,
+) -> Result<AiTextResult, String> {
+    validate_book_id(&book_id)?;
+    let (book_title, _, is_demo) = resolve_book_info(&state, &book_id);
+    let settings = lock_unpoisoned(&state.settings).clone();
+    recap_recent_chapters(
+        &state.storage,
+        &settings,
+        &book_id,
+        is_demo,
+        &book_title,
+        current_chapter,
+        count,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn ai_refine_chapter(
+    book_id: String,
+    chapter_index: usize,
+    state: State<'_, AppState>,
+) -> Result<AiRefineResult, String> {
+    validate_book_id(&book_id)?;
+    let (_, _, is_demo) = resolve_book_info(&state, &book_id);
+    let settings = lock_unpoisoned(&state.settings).clone();
+    let storage = state.storage.clone();
+    let bid_bg = book_id.clone();
+
+    let orig = tokio::task::spawn_blocking(move || {
+        load_local_chapter(&storage, &bid_bg, is_demo, chapter_index)
+    })
+    .await
+    .map_err(|e| format!("读取本地章节失败: {e}"))?
+    .ok_or_else(|| "该章节尚未缓存到本地，请先打开阅读后再进行 AI 精校".to_string())?;
+
+    let original_text = orig.paragraphs.join("\n");
+    let original_chars = original_text.chars().count();
+    let max_ctx = (settings.ai_max_context_chars as usize).clamp(2000, 50000);
+    if original_chars == 0 {
+        return Err("该章节正文为空，无需精校".to_string());
+    }
+    if original_chars > max_ctx {
+        return Err(format!(
+            "该章节字数（{original_chars} 字）超过当前 AI 上下文上限（{max_ctx} 字），请先在 AI 设置中调大上下文上限后再精校，以免截断正文"
+        ));
+    }
+
+    let messages = vec![
+        AiChatTurn {
+            role: "system".to_string(),
+            content: concat!(
+                "你是专业的小说文本精校助手。请对用户给出的章节正文进行净化与排版修复：\n",
+                "1. 彻底移除混入正文的广告、求票/求收藏话术、网站水印、防盗乱码与无意义符号；\n",
+                "2. 修复错误断行、多余空格与明显的错乱标点；\n",
+                "3. 严格忠实原作剧情、对话与文风，严禁删减情节、严禁续写或总结；\n",
+                "4. 直接输出精校后的纯正文段落，段落间用一个空行分隔，不要添加标题、解释说明或 Markdown 代码块。"
+            )
+            .to_string(),
+        },
+        AiChatTurn {
+            role: "user".to_string(),
+            content: format!("章节：{}\n\n{}", orig.title, original_text),
+        },
+    ];
+
+    let temp = if settings.ai_temperature.is_finite() {
+        settings.ai_temperature.clamp(0.0, 0.25)
+    } else {
+        0.15
+    };
+    let out = chat_completion_with_meta(
+        &state.storage,
+        &settings.ai_base_url,
+        &settings.ai_api_key,
+        &settings.proxy_url,
+        &settings.ai_model,
+        messages,
+        8192,
+        temp,
+        settings.ai_daily_call_limit,
+        true,
+        AI_COMPLETION_TIMEOUT_SECS,
+    )
+    .await?;
+
+    if out.finish_reason == "length" {
+        return Err("AI 精修输出被截断，未覆盖原章节".to_string());
+    }
+
+    let paragraphs: Vec<String> = out
+        .text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .map(|l| l.to_string())
+        .collect();
+    let refined_chars: usize = paragraphs.iter().map(|p| p.chars().count()).sum();
+    if paragraphs.is_empty() || (original_chars > 120 && refined_chars * 10 < original_chars * 7) {
+        return Err("AI 精修结果过短，疑似遗漏正文，未覆盖原章节".to_string());
+    }
+
+    let removed_paras = orig.paragraphs.len().saturating_sub(paragraphs.len());
+    let refined = ChapterContent {
+        book_id: orig.book_id,
+        chapter_index: orig.chapter_index,
+        title: orig.title,
+        paragraphs,
+        raw_char_count: refined_chars,
+        cleaned_ads_count: orig.cleaned_ads_count.saturating_add(removed_paras),
+        from_cache: true,
+    };
+
+    if !is_demo && book_id != "demo-guide" {
+        let storage_save = state.storage.clone();
+        let refined_save = refined.clone();
+        tokio::task::spawn_blocking(move || storage_save.save_cached_chapter(&refined_save))
+            .await
+            .map_err(|e| format!("保存精校章节任务异常: {e}"))??;
+    }
+
+    Ok(AiRefineResult {
+        chapter: refined,
+        usage: out.usage,
+    })
+}
+
+#[tauri::command]
+pub async fn ai_generate_source_rules(
+    url: String,
+    mode: String,
+    charset: String,
+    state: State<'_, AppState>,
+) -> Result<AiGeneratedSourceRules, String> {
+    let settings = lock_unpoisoned(&state.settings).clone();
+    generate_source_rules(&state.storage, &settings, &url, &mode, &charset).await
+}
+
+#[tauri::command]
+pub async fn ai_recommend_books(
+    state: State<'_, AppState>,
+) -> Result<AiRecommendResult, String> {
+    let shelf_summary = {
+        let books = lock_unpoisoned(&state.books);
+        let items: Vec<String> = books
+            .iter()
+            .filter(|b| b.kind != BookKind::Demo && b.id != "demo-guide")
+            .take(30)
+            .map(|b| {
+                let author = if b.author.trim().is_empty() {
+                    "未知"
+                } else {
+                    b.author.trim()
+                };
+                format!(
+                    "- 《{}》 作者：{} 进度：{}/{}章",
+                    b.title,
+                    author,
+                    b.current_chapter.saturating_add(1),
+                    b.total_chapters
+                )
+            })
+            .collect();
+        items.join("\n")
+    };
+    let settings = lock_unpoisoned(&state.settings).clone();
+
+    let user_prompt = if shelf_summary.is_empty() {
+        "读者书架目前为空。请推荐 5 本口碑极佳、题材多样的中文网文或经典小说（覆盖仙侠、玄幻、科幻、悬疑、历史等）。".to_string()
+    } else {
+        format!(
+            "以下是读者书架上的书籍列表及阅读进度（不包含正文）：\n{shelf_summary}\n\n请根据以上口味推荐 4 至 6 本读者可能会喜欢、且未出现在书架中的中文小说。"
+        )
+    };
+
+    let messages = vec![
+        AiChatTurn {
+            role: "system".to_string(),
+            content: concat!(
+                "你是资深中文网文与小说荐书助手。请只输出一个合法 JSON 对象，不要包含 Markdown 代码块或多余文字。\n",
+                "JSON 结构：{\"recommendations\":[{\"title\":\"书名\",\"author\":\"作者\",\"reason\":\"1至2句推荐理由\",\"tags\":[\"标签1\",\"标签2\"]}]}"
+            )
+            .to_string(),
+        },
+        AiChatTurn {
+            role: "user".to_string(),
+            content: user_prompt,
+        },
+    ];
+
+    let (reply, usage) = chat_completion(
+        &state.storage,
+        &settings.ai_base_url,
+        &settings.ai_api_key,
+        &settings.proxy_url,
+        &settings.ai_model,
+        messages,
+        1200,
+        settings.ai_temperature,
+        settings.ai_daily_call_limit,
+        true,
+    )
+    .await?;
+
+    let slice = extract_json_block(&reply);
+    let raw_list: Vec<AiBookRecommendation> =
+        if let Ok(obj) = serde_json::from_str::<RawRecommendPayload>(&slice) {
+            obj.recommendations
+        } else {
+            serde_json::from_str::<Vec<AiBookRecommendation>>(&slice)
+                .map_err(|e| format!("AI 返回的荐书 JSON 无法解析: {e}"))?
+        };
+
+    let recommendations: Vec<AiBookRecommendation> = raw_list
+        .into_iter()
+        .filter(|r| !r.title.trim().is_empty())
+        .map(|mut r| {
+            r.title = r.title.trim().to_string();
+            r.author = r.author.trim().to_string();
+            r.reason = r.reason.trim().to_string();
+            r.tags = r
+                .tags
+                .into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .take(5)
+                .collect();
+            r
+        })
+        .take(6)
+        .collect();
+
+    Ok(AiRecommendResult {
+        recommendations,
+        usage,
+    })
 }
 
 #[cfg(test)]

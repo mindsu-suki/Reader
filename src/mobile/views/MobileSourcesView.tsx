@@ -4,6 +4,8 @@ import {
   AlertCircle,
   ArrowLeft,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Database,
   Download,
@@ -13,6 +15,7 @@ import {
   RotateCcw,
   Save,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -20,7 +23,12 @@ import {
 } from 'lucide-react';
 import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
-import { BookSource, RuleTestPreview, SourceHealthResult } from '../../types/reader';
+import {
+  AiGeneratedSourceRules,
+  BookSource,
+  RuleTestPreview,
+  SourceHealthResult,
+} from '../../types/reader';
 import { MobileSheet } from '../components/MobileSheet';
 import { getAppChromeColors } from '../mobileThemes';
 
@@ -157,6 +165,15 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
   const [testing, setTesting] = useState(false);
   const [testPreview, setTestPreview] = useState<RuleTestPreview | null>(null);
 
+  // AI rule generator
+  const [aiPanelOpen, setAiPanelOpen] = useState(true);
+  const [aiRuleMode, setAiRuleMode] = useState<'content' | 'toc' | 'search'>('content');
+  const [aiRuleUrl, setAiRuleUrl] = useState('');
+  const [aiRuleUrlDirty, setAiRuleUrlDirty] = useState(false);
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiRuleErr, setAiRuleErr] = useState<string | null>(null);
+  const [aiRuleResult, setAiRuleResult] = useState<AiGeneratedSourceRules | null>(null);
+
   // Sheets
   const [showImportSheet, setShowImportSheet] = useState(false);
   const [importJson, setImportJson] = useState('');
@@ -170,6 +187,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
 
   const mountedRef = useRef(true);
   const testSeqRef = useRef(0);
+  const aiRuleSeqRef = useRef(0);
   const healthSeqRef = useRef(0);
   const regexSeqRef = useRef(0);
 
@@ -178,6 +196,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
     return () => {
       mountedRef.current = false;
       testSeqRef.current += 1;
+      aiRuleSeqRef.current += 1;
       healthSeqRef.current += 1;
       regexSeqRef.current += 1;
     };
@@ -275,10 +294,18 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
 
   const openEditorWith = (source: BookSource, isNew: boolean, markDirty: boolean) => {
     testSeqRef.current += 1;
+    aiRuleSeqRef.current += 1;
     regexSeqRef.current += 1;
     setTesting(false);
     setTestPreview(null);
     setTestUrl('');
+    setAiPanelOpen(true);
+    setAiRuleMode('content');
+    setAiRuleUrl('');
+    setAiRuleUrlDirty(false);
+    setAiGenerating(false);
+    setAiRuleErr(null);
+    setAiRuleResult(null);
     setFilterRegexErr(null);
     setDraft({ ...source });
     setIsNewDraft(isNew);
@@ -288,10 +315,18 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
 
   const closeEditorImmediately = () => {
     testSeqRef.current += 1;
+    aiRuleSeqRef.current += 1;
     regexSeqRef.current += 1;
     setTesting(false);
     setTestPreview(null);
     setTestUrl('');
+    setAiPanelOpen(true);
+    setAiRuleMode('content');
+    setAiRuleUrl('');
+    setAiRuleUrlDirty(false);
+    setAiGenerating(false);
+    setAiRuleErr(null);
+    setAiRuleResult(null);
     setFilterRegexErr(null);
     setEditorOpen(false);
     setDraft(null);
@@ -566,6 +601,80 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
       notify(`已删除书源：${targetName}`, 'info');
       closeEditorImmediately();
     }
+  };
+
+  const handleGenerateAiRules = async () => {
+    if (!draft || aiGenerating) return;
+    const rawUrl = (aiRuleUrl.trim() || testUrl.trim());
+    if (!rawUrl) {
+      setAiRuleErr('请输入待识别网页 URL（http:// 或 https://）');
+      return;
+    }
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('仅支持 http:// 或 https:// 协议');
+      }
+    } catch {
+      setAiRuleErr('请输入合法的 http:// 或 https:// 目标网页 URL');
+      return;
+    }
+
+    const seq = ++aiRuleSeqRef.current;
+    setAiGenerating(true);
+    setAiRuleErr(null);
+    setAiRuleResult(null);
+    try {
+      const res = await api.aiGenerateSourceRules(rawUrl, aiRuleMode, draft.charset);
+      if (!mountedRef.current || seq !== aiRuleSeqRef.current) return;
+      setAiRuleResult(res);
+      void useReaderStore.getState().refreshAiUsage();
+      notify('AI 规则识别完成，可预览后一键回填', 'success');
+    } catch (err) {
+      if (!mountedRef.current || seq !== aiRuleSeqRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setAiRuleErr(msg);
+      notify(`AI 识别失败：${msg}`, 'error');
+    } finally {
+      if (mountedRef.current && seq === aiRuleSeqRef.current) {
+        setAiGenerating(false);
+      }
+    }
+  };
+
+  const handleApplyAiRules = () => {
+    if (!draft || !aiRuleResult) return;
+    const patch: Partial<BookSource> = {};
+    const fields: Array<
+      | 'bookNameRule'
+      | 'bookUrlRule'
+      | 'bookAuthorRule'
+      | 'chapterTitleRule'
+      | 'chapterUrlRule'
+      | 'contentRule'
+    > = [
+      'bookNameRule',
+      'bookUrlRule',
+      'bookAuthorRule',
+      'chapterTitleRule',
+      'chapterUrlRule',
+      'contentRule',
+    ];
+    let filledCount = 0;
+    for (const key of fields) {
+      const val = aiRuleResult[key].trim();
+      if (val) {
+        patch[key] = val;
+        filledCount += 1;
+      }
+    }
+    if (filledCount === 0) {
+      notify('AI 未返回可回填的非空规则', 'info');
+      return;
+    }
+    setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
+    setDirty(true);
+    notify(`已回填 ${filledCount} 条 AI 识别规则，请点击右上角保存`, 'success');
   };
 
   const handleRunRuleTest = async () => {
@@ -1267,6 +1376,181 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
               />
             </section>
 
+            {/* Section 2.5: AI Smart Rule Generator */}
+            <section
+              className="rounded-2xl border p-3.5 space-y-3"
+              style={{ backgroundColor: c.card, borderColor: c.border }}
+            >
+              <button
+                type="button"
+                onClick={() => setAiPanelOpen((v) => !v)}
+                className="w-full flex items-center justify-between gap-2 text-left min-w-0"
+                aria-expanded={aiPanelOpen}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Sparkles className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
+                  <h3 className="text-[14px] font-bold truncate">AI 智能识别规则</h3>
+                </div>
+                {aiPanelOpen ? (
+                  <ChevronUp className="w-4 h-4 shrink-0" style={{ color: c.muted }} />
+                ) : (
+                  <ChevronDown className="w-4 h-4 shrink-0" style={{ color: c.muted }} />
+                )}
+              </button>
+
+              {aiPanelOpen && (
+                <div className="space-y-3 pt-1">
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: 'content', label: '正文页' },
+                        { id: 'toc', label: '目录页' },
+                        { id: 'search', label: '搜索页' },
+                      ] as const
+                    ).map((m) => {
+                      const active = aiRuleMode === m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            if (aiRuleMode === m.id) return;
+                            aiRuleSeqRef.current += 1;
+                            setAiGenerating(false);
+                            setAiRuleErr(null);
+                            setAiRuleResult(null);
+                            setAiRuleMode(m.id);
+                          }}
+                          className="min-h-[38px] rounded-xl border text-[12.5px] font-medium whitespace-nowrap"
+                          style={{
+                            backgroundColor: active ? c.accentSoft : c.input,
+                            borderColor: active ? c.accent : c.border,
+                            color: active ? c.accent : c.secondary,
+                          }}
+                        >
+                          {m.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <input
+                    type="url"
+                    inputMode="url"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    value={aiRuleUrl}
+                    onChange={(e) => {
+                      setAiRuleUrl(e.target.value);
+                      setAiRuleUrlDirty(true);
+                      if (aiRuleErr) setAiRuleErr(null);
+                    }}
+                    placeholder="输入样本网页 URL（留空则复用下方测试 URL）"
+                    className="w-full min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
+                    style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerateAiRules()}
+                    disabled={aiGenerating}
+                    className="w-full min-h-[42px] rounded-xl text-[13.5px] font-semibold flex items-center justify-center gap-1.5 disabled:opacity-55"
+                    style={{ backgroundColor: c.accentSoft, color: c.accent }}
+                  >
+                    {aiGenerating ? (
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    ) : (
+                      <Sparkles className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>{aiGenerating ? 'AI 分析页面中…' : 'AI 识别规则'}</span>
+                  </button>
+
+                  {aiRuleErr && (
+                    <div
+                      className="rounded-xl border px-3 py-2 flex items-start gap-2 text-[12px] break-words"
+                      style={{
+                        backgroundColor: 'rgba(239, 68, 68, 0.1)',
+                        borderColor: 'rgba(239, 68, 68, 0.35)',
+                        color: '#EF4444',
+                      }}
+                    >
+                      <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span className="min-w-0 flex-1">{aiRuleErr}</span>
+                    </div>
+                  )}
+
+                  {aiRuleResult && (() => {
+                    const ruleEntries = (
+                      [
+                        { label: '书名规则', key: 'bookNameRule', val: aiRuleResult.bookNameRule },
+                        { label: '书链规则', key: 'bookUrlRule', val: aiRuleResult.bookUrlRule },
+                        { label: '作者规则', key: 'bookAuthorRule', val: aiRuleResult.bookAuthorRule },
+                        { label: '章节标题', key: 'chapterTitleRule', val: aiRuleResult.chapterTitleRule },
+                        { label: '章节链接', key: 'chapterUrlRule', val: aiRuleResult.chapterUrlRule },
+                        { label: '正文规则', key: 'contentRule', val: aiRuleResult.contentRule },
+                      ] as const
+                    ).filter((item) => item.val.trim().length > 0);
+
+                    return (
+                      <div
+                        className="rounded-xl border p-3 space-y-2.5 min-w-0"
+                        style={{
+                          backgroundColor: c.input,
+                          borderColor: 'rgba(16, 185, 129, 0.45)',
+                        }}
+                      >
+                        {aiRuleResult.explanation && (
+                          <p
+                            className="text-[12px] leading-relaxed break-words"
+                            style={{ color: c.secondary }}
+                          >
+                            {aiRuleResult.explanation}
+                          </p>
+                        )}
+
+                        {ruleEntries.length === 0 ? (
+                          <p className="text-[12px]" style={{ color: c.muted }}>
+                            AI 未提取到有效的 CSS 规则，请尝试更换页面 URL 或切换识别模式。
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {ruleEntries.map((item) => (
+                              <div
+                                key={item.key}
+                                className="rounded-lg px-2.5 py-1.5 space-y-0.5 min-w-0"
+                                style={{ backgroundColor: c.card }}
+                              >
+                                <div className="text-[10.5px]" style={{ color: c.muted }}>
+                                  {item.label}
+                                </div>
+                                <div
+                                  className="text-[11.5px] font-mono break-all"
+                                  style={{ color: c.text }}
+                                >
+                                  {item.val}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={handleApplyAiRules}
+                          disabled={ruleEntries.length === 0}
+                          className="w-full min-h-[40px] rounded-xl text-[13px] font-semibold text-white flex items-center justify-center gap-1.5 disabled:opacity-45 active:opacity-85"
+                          style={{ backgroundColor: c.accent }}
+                        >
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                          <span>一键回填到表单</span>
+                        </button>
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+            </section>
+
             {/* Section 3: Built-in Rule Tester */}
             <section
               className="rounded-2xl border p-3.5 space-y-3"
@@ -1334,7 +1618,13 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
               <input
                 type="url"
                 value={testUrl}
-                onChange={(e) => setTestUrl(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setTestUrl(val);
+                  if (!aiRuleUrlDirty) {
+                    setAiRuleUrl(val);
+                  }
+                }}
                 placeholder="输入待测试网页 URL（https://...）"
                 className="w-full min-h-[42px] px-3 rounded-xl border font-mono text-[13px] outline-none"
                 style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}

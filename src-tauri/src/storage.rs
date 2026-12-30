@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +9,10 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use crate::crawler::presets::builtin_presets;
-use crate::models::{AppSettings, BookKind, BookMeta, BookSource, ChapterContent, ChapterMeta};
+use crate::models::{
+    AiUsageStats, AppSettings, BookAiMemory, BookKind, BookMemoryIndex, BookMeta, BookSource,
+    ChapterContent, ChapterMeta,
+};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -160,6 +163,15 @@ impl Storage {
         }
     }
 
+    #[cfg(test)]
+    pub fn new_for_test(root: PathBuf) -> Self {
+        let _ = fs::create_dir_all(root.join("cache"));
+        Self {
+            root,
+            write_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
     #[cfg(desktop)]
     fn is_writable_dir(dir: &Path) -> bool {
         if fs::create_dir_all(dir).is_err() {
@@ -202,15 +214,37 @@ impl Storage {
         self.root.join("sources.json")
     }
 
+    pub fn ai_usage_path(&self) -> PathBuf {
+        self.root.join("ai_usage.json")
+    }
+
     fn book_cache_dir(&self, book_id: &str) -> Result<PathBuf, String> {
         validate_book_id(book_id)?;
         Ok(self.root.join("cache").join(book_id))
+    }
+
+    pub fn book_ai_dir(&self, book_id: &str) -> Result<PathBuf, String> {
+        Ok(self.book_cache_dir(book_id)?.join("ai"))
+    }
+
+    pub fn book_ai_memory_path(&self, book_id: &str) -> Result<PathBuf, String> {
+        Ok(self.book_ai_dir(book_id)?.join("memory.json"))
     }
 
     fn chapter_cache_path(&self, book_id: &str, chapter_index: usize) -> Result<PathBuf, String> {
         Ok(self
             .book_cache_dir(book_id)?
             .join(format!("ch_{chapter_index:05}.json")))
+    }
+
+    fn write_json_atomic_unlocked<T: serde::Serialize>(
+        path: &Path,
+        value: &T,
+        sync: bool,
+    ) -> Result<(), String> {
+        let data = serde_json::to_string_pretty(value)
+            .map_err(|e| format!("Failed to serialize json: {e}"))?;
+        write_bytes_atomic_opts(path, data.as_bytes(), sync)
     }
 
     fn write_json_atomic_opts<T: serde::Serialize>(
@@ -220,9 +254,7 @@ impl Storage {
         sync: bool,
     ) -> Result<(), String> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let data = serde_json::to_string_pretty(value)
-            .map_err(|e| format!("Failed to serialize json: {e}"))?;
-        write_bytes_atomic_opts(path, data.as_bytes(), sync)
+        Self::write_json_atomic_unlocked(path, value, sync)
     }
 
     fn write_json_atomic<T: serde::Serialize>(&self, path: &Path, value: &T) -> Result<(), String> {
@@ -360,6 +392,175 @@ impl Storage {
         }
         Ok(())
     }
+
+    fn load_ai_usage_unlocked(&self) -> AiUsageStats {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let path = self.ai_usage_path();
+        let mut stats = match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<AiUsageStats>(&raw) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    backup_corrupt_file(&path);
+                    AiUsageStats::default()
+                }
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => AiUsageStats::default(),
+            Err(_) => AiUsageStats::default(),
+        };
+        if stats.date != today {
+            stats.date = today;
+            stats.today_calls = 0;
+            stats.today_prompt_tokens = 0;
+            stats.today_completion_tokens = 0;
+        }
+        stats
+    }
+
+    pub fn load_ai_usage(&self) -> AiUsageStats {
+        self.load_ai_usage_unlocked()
+    }
+
+    pub fn save_ai_usage(&self, usage: &AiUsageStats) -> Result<(), String> {
+        self.write_json_atomic(&self.ai_usage_path(), usage)
+    }
+
+    pub fn record_ai_usage(
+        &self,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        count_against_limit: bool,
+    ) -> Result<AiUsageStats, String> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stats = self.load_ai_usage_unlocked();
+        if count_against_limit {
+            stats.today_calls = stats.today_calls.saturating_add(1);
+        }
+        stats.today_prompt_tokens = stats.today_prompt_tokens.saturating_add(prompt_tokens);
+        stats.today_completion_tokens = stats
+            .today_completion_tokens
+            .saturating_add(completion_tokens);
+        stats.total_calls = stats.total_calls.saturating_add(1);
+        stats.total_prompt_tokens = stats.total_prompt_tokens.saturating_add(prompt_tokens);
+        stats.total_completion_tokens = stats
+            .total_completion_tokens
+            .saturating_add(completion_tokens);
+        Self::write_json_atomic_unlocked(&self.ai_usage_path(), &stats, true)?;
+        Ok(stats)
+    }
+
+    pub fn load_book_ai_memory(&self, book_id: &str) -> BookAiMemory {
+        let Ok(path) = self.book_ai_memory_path(book_id) else {
+            return BookAiMemory::empty(book_id);
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return BookAiMemory::empty(book_id);
+        };
+        match serde_json::from_str::<BookAiMemory>(&raw) {
+            Ok(mut mem) => {
+                mem.book_id = book_id.to_string();
+                mem
+            }
+            Err(_) => {
+                backup_corrupt_file(&path);
+                BookAiMemory::empty(book_id)
+            }
+        }
+    }
+
+    pub fn save_book_ai_memory(&self, memory: &BookAiMemory) -> Result<(), String> {
+        let path = self.book_ai_memory_path(&memory.book_id)?;
+        self.write_json_atomic(&path, memory)
+    }
+
+    pub fn save_book_ai_memory_if<F>(
+        &self,
+        memory: &BookAiMemory,
+        allow: F,
+    ) -> Result<bool, String>
+    where
+        F: FnOnce() -> bool,
+    {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !allow() {
+            return Ok(false);
+        }
+        let path = self.book_ai_memory_path(&memory.book_id)?;
+        Self::write_json_atomic_unlocked(&path, memory, true)?;
+        Ok(true)
+    }
+
+    pub fn clear_book_ai_memory(&self, book_id: &str) -> Result<(), String> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = self.book_ai_dir(book_id)?;
+        if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(|e| format!("Failed to clear AI memory: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn load_book_memory_index(&self, book_id: &str) -> BookMemoryIndex {
+        let mem = self.load_book_ai_memory(book_id);
+        let memorized_chapters: Vec<usize> = mem.chapters.keys().copied().collect();
+        let total_memorized = memorized_chapters.len();
+        BookMemoryIndex {
+            book_id: book_id.to_string(),
+            memorized_chapters,
+            total_memorized,
+            characters_count: mem.characters.len(),
+            clues_count: mem.clues.len(),
+            updated_at: mem.updated_at,
+        }
+    }
+
+    pub fn load_all_memory_counts(&self) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        let cache_root = self.root.join("cache");
+        let Ok(entries) = fs::read_dir(&cache_root) else {
+            return counts;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if validate_book_id(name).is_err() {
+                continue;
+            }
+            let mem_path = path.join("ai").join("memory.json");
+            let Ok(raw) = fs::read_to_string(&mem_path) else {
+                continue;
+            };
+            if let Ok(mem) = serde_json::from_str::<BookAiMemory>(&raw) {
+                if !mem.chapters.is_empty() {
+                    counts.insert(name.to_string(), mem.chapters.len());
+                }
+            }
+        }
+        counts
+    }
+
+    pub fn clear_all_ai_cache(&self) -> Result<(), String> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cache_root = self.root.join("cache");
+        let Ok(entries) = fs::read_dir(&cache_root) else {
+            return Ok(());
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let ai_dir = path.join("ai");
+            if ai_dir.exists() {
+                fs::remove_dir_all(&ai_dir)
+                    .map_err(|e| format!("Failed to clear AI cache dir: {e}"))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn demo_book_meta() -> BookMeta {
@@ -465,5 +666,145 @@ mod tests {
         assert!(validate_book_id("../secret").is_err());
         assert!(validate_book_id("C:\\Windows").is_err());
         assert!(validate_book_id("a/b").is_err());
+    }
+
+    fn temp_storage(label: &str) -> (PathBuf, Storage) {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "reader_ai_storage_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("cache")).unwrap();
+        let storage = Storage {
+            root: root.clone(),
+            write_lock: Arc::new(Mutex::new(())),
+        };
+        (root, storage)
+    }
+
+    #[test]
+    fn ai_usage_rollover_resets_today_and_preserves_totals() {
+        let (root, storage) = temp_storage("usage");
+        let old = AiUsageStats {
+            date: "2020-01-01".to_string(),
+            today_calls: 42,
+            today_prompt_tokens: 1000,
+            today_completion_tokens: 2000,
+            total_calls: 100,
+            total_prompt_tokens: 5000,
+            total_completion_tokens: 8000,
+        };
+        storage.save_ai_usage(&old).unwrap();
+
+        let loaded = storage.load_ai_usage();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        assert_eq!(loaded.date, today);
+        assert_eq!(loaded.today_calls, 0);
+        assert_eq!(loaded.today_prompt_tokens, 0);
+        assert_eq!(loaded.today_completion_tokens, 0);
+        assert_eq!(loaded.total_calls, 100);
+        assert_eq!(loaded.total_prompt_tokens, 5000);
+        assert_eq!(loaded.total_completion_tokens, 8000);
+
+        let updated = storage.record_ai_usage(120, 80, true).unwrap();
+        assert_eq!(updated.today_calls, 1);
+        assert_eq!(updated.total_calls, 101);
+        assert_eq!(updated.today_prompt_tokens, 120);
+        assert_eq!(updated.total_completion_tokens, 8080);
+
+        let probe = storage.record_ai_usage(10, 5, false).unwrap();
+        assert_eq!(probe.today_calls, 1);
+        assert_eq!(probe.total_calls, 102);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn book_ai_memory_save_load_index_and_clear_preserves_usage() {
+        use crate::models::{ChapterMemoryEntry, MemoryCharacter, MemoryClue};
+        let (root, storage) = temp_storage("memory");
+
+        let usage = AiUsageStats {
+            total_calls: 7,
+            ..AiUsageStats::default()
+        };
+        storage.save_ai_usage(&usage).unwrap();
+
+        let mut mem = BookAiMemory::empty("local-abc123");
+        mem.updated_at = "2026-12-30T10:00:00+08:00".to_string();
+        mem.chapters.insert(
+            2,
+            ChapterMemoryEntry {
+                chapter_index: 2,
+                chapter_title: "第3章".to_string(),
+                summary: "摘要".to_string(),
+                key_events: vec!["事件A".to_string()],
+                characters_mentioned: vec!["张三".to_string()],
+                updated_at: mem.updated_at.clone(),
+            },
+        );
+        mem.chapters.insert(
+            0,
+            ChapterMemoryEntry {
+                chapter_index: 0,
+                chapter_title: "第1章".to_string(),
+                summary: "开篇".to_string(),
+                key_events: vec![],
+                characters_mentioned: vec![],
+                updated_at: mem.updated_at.clone(),
+            },
+        );
+        mem.characters.push(MemoryCharacter {
+            name: "张三".to_string(),
+            aliases: vec!["老张".to_string()],
+            role: "主角".to_string(),
+            status: "存活".to_string(),
+            first_chapter: 0,
+            last_chapter: 2,
+        });
+        mem.clues.push(MemoryClue {
+            title: "神秘玉佩".to_string(),
+            detail: "发光".to_string(),
+            status: "未解".to_string(),
+            first_chapter: 0,
+            last_chapter: 2,
+        });
+
+        storage.save_book_ai_memory(&mem).unwrap();
+        let loaded = storage.load_book_ai_memory("local-abc123");
+        assert_eq!(loaded.chapters.len(), 2);
+        assert_eq!(loaded.characters.len(), 1);
+
+        let idx = storage.load_book_memory_index("local-abc123");
+        assert_eq!(idx.memorized_chapters, vec![0, 2]);
+        assert_eq!(idx.total_memorized, 2);
+        assert_eq!(idx.characters_count, 1);
+        assert_eq!(idx.clues_count, 1);
+
+        let counts = storage.load_all_memory_counts();
+        assert_eq!(counts.get("local-abc123").copied(), Some(2));
+
+        // Invalid book_id fails safely
+        assert!(storage.load_book_ai_memory("../evil").chapters.is_empty());
+
+        // Corrupt memory.json is backed up before returning empty memory
+        let mem_path = storage.book_ai_memory_path("local-abc123").unwrap();
+        write_text_atomic(&mem_path, "{corrupt json").unwrap();
+        assert!(storage.load_book_ai_memory("local-abc123").chapters.is_empty());
+        let ai_dir = storage.book_ai_dir("local-abc123").unwrap();
+        let has_backup = fs::read_dir(&ai_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_backup);
+
+        storage.clear_all_ai_cache().unwrap();
+        assert!(storage.load_all_memory_counts().is_empty());
+        assert_eq!(storage.load_ai_usage().total_calls, 7);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

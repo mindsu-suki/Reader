@@ -12,14 +12,29 @@ export type ResizeDir =
   | 'SouthWest'
   | 'West';
 import {
+  AiAskResponse,
+  AiChapterSummaryResult,
+  AiChatTurn,
+  AiGeneratedSourceRules,
+  AiMemorySyncResult,
+  AiModelInfo,
+  AiRecommendResult,
+  AiRefineResult,
+  AiTestResult,
+  AiTextResult,
+  AiUsageStats,
   AppBootstrap,
   AppSettings,
+  BookAiMemory,
+  BookMemoryIndex,
   BookMeta,
   BookSource,
   Bookmark,
   ChapterContent,
+  ChapterMemoryEntry,
   ChapterMeta,
   LegadoShelfItem,
+  RagCitation,
   RuleTestPreview,
   SearchResultItem,
   SourceHealthResult,
@@ -96,6 +111,15 @@ export const DEFAULT_SETTINGS: AppSettings = {
   proxyUrl: '',
   legadoServerUrl: 'http://192.168.1.100:1122',
   activeBookId: 'demo-guide',
+  aiBaseUrl: '',
+  aiApiKey: '',
+  aiModel: '',
+  aiMemoryModel: '',
+  aiAutoMemoryEnabled: true,
+  aiAutoMemoryBatchSize: 1,
+  aiDailyCallLimit: 100,
+  aiMaxContextChars: 12000,
+  aiTemperature: 0.5,
 };
 
 const MOCK_DEMO_BOOK: BookMeta = {
@@ -210,6 +234,241 @@ const MOCK_SOURCES: BookSource[] = [
     contentFilterRegex: '',
   },
 ];
+
+const PREVIEW_AI_MEMORY_KEY = 'reader-v44-preview-ai-memory';
+const PREVIEW_AI_USAGE_KEY = 'reader-v44-preview-ai-usage';
+
+function todayIsoDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function emptyPreviewUsage(): AiUsageStats {
+  return {
+    date: todayIsoDate(),
+    todayCalls: 0,
+    todayPromptTokens: 0,
+    todayCompletionTokens: 0,
+    totalCalls: 0,
+    totalPromptTokens: 0,
+    totalCompletionTokens: 0,
+  };
+}
+
+function safeReadStorage<T>(key: string, fallback: T): T {
+  try {
+    if (typeof localStorage === 'undefined') return fallback;
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeWriteStorage(key: string, value: unknown): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore storage quota / restricted context errors in preview mode
+  }
+}
+
+function safeRemoveStorage(key: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+function readPreviewUsage(): AiUsageStats {
+  const saved = safeReadStorage<Partial<AiUsageStats>>(PREVIEW_AI_USAGE_KEY, {});
+  const today = todayIsoDate();
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
+  const sameDay = saved.date === today;
+  return {
+    date: today,
+    todayCalls: sameDay ? num(saved.todayCalls) : 0,
+    todayPromptTokens: sameDay ? num(saved.todayPromptTokens) : 0,
+    todayCompletionTokens: sameDay ? num(saved.todayCompletionTokens) : 0,
+    totalCalls: num(saved.totalCalls),
+    totalPromptTokens: num(saved.totalPromptTokens),
+    totalCompletionTokens: num(saved.totalCompletionTokens),
+  };
+}
+
+function recordPreviewUsage(
+  promptTokens: number,
+  completionTokens: number,
+  countCall = true,
+): AiUsageStats {
+  const cur = readPreviewUsage();
+  const next: AiUsageStats = {
+    date: cur.date,
+    todayCalls: cur.todayCalls + (countCall ? 1 : 0),
+    todayPromptTokens: cur.todayPromptTokens + promptTokens,
+    todayCompletionTokens: cur.todayCompletionTokens + completionTokens,
+    totalCalls: cur.totalCalls + (countCall ? 1 : 0),
+    totalPromptTokens: cur.totalPromptTokens + promptTokens,
+    totalCompletionTokens: cur.totalCompletionTokens + completionTokens,
+  };
+  safeWriteStorage(PREVIEW_AI_USAGE_KEY, next);
+  return next;
+}
+
+function readPreviewMemoryMap(): Record<string, BookAiMemory> {
+  const raw = safeReadStorage<Record<string, BookAiMemory>>(PREVIEW_AI_MEMORY_KEY, {});
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  return raw;
+}
+
+function writePreviewMemoryMap(map: Record<string, BookAiMemory>): void {
+  safeWriteStorage(PREVIEW_AI_MEMORY_KEY, map);
+}
+
+function emptyPreviewBookMemory(bookId: string): BookAiMemory {
+  return {
+    bookId,
+    updatedAt: '',
+    chapters: {},
+    characters: [],
+    factions: [],
+    clues: [],
+  };
+}
+
+function buildPreviewMemoryIndex(bookId: string, mem: BookAiMemory): BookMemoryIndex {
+  const memorizedChapters = Object.values(mem.chapters)
+    .map((entry) => entry.chapterIndex)
+    .filter((idx) => Number.isInteger(idx) && idx >= 0)
+    .sort((a, b) => a - b);
+  return {
+    bookId,
+    memorizedChapters: Array.from(new Set(memorizedChapters)),
+    totalMemorized: new Set(memorizedChapters).size,
+    charactersCount: mem.characters.length,
+    cluesCount: mem.clues.length,
+    updatedAt: mem.updatedAt,
+  };
+}
+
+function filterPreviewMemoryByChapter(
+  mem: BookAiMemory,
+  maxChapterIndex?: number,
+): BookAiMemory {
+  if (maxChapterIndex === undefined || !Number.isFinite(maxChapterIndex)) {
+    return {
+      ...mem,
+      chapters: { ...mem.chapters },
+      characters: mem.characters.map((c) => ({ ...c, aliases: [...c.aliases] })),
+      factions: mem.factions.map((f) => ({ ...f })),
+      clues: mem.clues.map((c) => ({ ...c })),
+    };
+  }
+  const cap = Math.max(0, Math.floor(maxChapterIndex));
+  const chapters: Record<string, ChapterMemoryEntry> = {};
+  for (const [key, entry] of Object.entries(mem.chapters)) {
+    if (entry.chapterIndex <= cap) {
+      chapters[key] = entry;
+    }
+  }
+  return {
+    bookId: mem.bookId,
+    updatedAt: mem.updatedAt,
+    chapters,
+    characters: mem.characters
+      .filter((c) => c.firstChapter <= cap)
+      .map((c) => ({ ...c, aliases: [...c.aliases], lastChapter: Math.min(c.lastChapter, cap) })),
+    factions: mem.factions
+      .filter((f) => f.lastChapter <= cap)
+      .map((f) => ({ ...f })),
+    clues: mem.clues
+      .filter((c) => c.firstChapter <= cap)
+      .map((c) => ({ ...c, lastChapter: Math.min(c.lastChapter, cap) })),
+  };
+}
+
+function buildPreviewChapterEntry(chapterIndex: number, now: string): ChapterMemoryEntry {
+  const mock = MOCK_CONTENTS[chapterIndex];
+  const chapterTitle =
+    mock?.title ?? MOCK_CHAPTERS[chapterIndex]?.title ?? `第${chapterIndex + 1}章`;
+  const lead = mock?.paragraphs[0] ?? `本节记录了《${chapterTitle}》的关键情节与信息脉络。`;
+  const summary =
+    chapterIndex === 0
+      ? '介绍 Reader 无边框悬浮窗融入 IntelliJ IDEA / VS Code 的核心方式，以及 F11 菜单栏、配色微调和按行精准翻页能力。'
+      : chapterIndex === 1
+        ? '说明多书源并发搜书、URL 智能直连抓取、GBK/UTF-8 编码识别与广告净化机制，以及本地 TXT/EPUB 与 Legado 同步。'
+        : chapterIndex === 2
+          ? '梳理阅读区拖拽移动、W/S 按行翻页、←/→ 切章、Alt+H 全局老板键、Ctrl/Alt 滚轮调透明度与自动阅读快捷键。'
+          : `${lead.slice(0, 72)}（预览模拟摘要）`;
+  const keyEvents =
+    chapterIndex === 0
+      ? ['极客读者启用悬浮窗引擎贴合 IDE 空白区', '确认 F11 切换常驻菜单栏与外观微调入口', '了解按行精准翻页算法']
+      : chapterIndex === 1
+        ? ['配置多书源并测试 URL 智能直连抓取', '启用广告过滤与编码自动识别', '支持本地电子书与 Legado 同步']
+        : chapterIndex === 2
+          ? ['掌握 W/S 按行翻页与 ←/→ 切章', '绑定 Alt+H 老板键与 Ctrl+T 置顶', '开启自动阅读并按需调整透明度']
+          : [`梳理「${chapterTitle}」主要事件`, '更新角色与设定关联线索'];
+  return {
+    chapterIndex,
+    chapterTitle,
+    summary,
+    keyEvents,
+    charactersMentioned: ['极客读者', '悬浮窗引擎'],
+    updatedAt: now,
+  };
+}
+
+function rebuildPreviewEntities(mem: BookAiMemory): void {
+  const indices = Object.values(mem.chapters)
+    .map((c) => c.chapterIndex)
+    .filter((i) => Number.isInteger(i) && i >= 0)
+    .sort((a, b) => a - b);
+  if (indices.length === 0) {
+    mem.characters = [];
+    mem.factions = [];
+    mem.clues = [];
+    return;
+  }
+  const minCh = indices[0];
+  const maxCh = indices[indices.length - 1];
+  mem.characters = [
+    {
+      name: '极客读者',
+      aliases: ['开发者', '隐身读者'],
+      role: '核心使用者',
+      status: '活跃',
+      firstChapter: minCh,
+      lastChapter: maxCh,
+    },
+    {
+      name: '悬浮窗引擎',
+      aliases: ['无边框窗口', '阅读内核'],
+      role: '核心模块',
+      status: '运行中',
+      firstChapter: minCh,
+      lastChapter: maxCh,
+    },
+  ];
+  mem.factions = [
+    {
+      name: 'IDE 隐身阵营',
+      description: '融合 IntelliJ IDEA / VS Code 主题色、字体与热键操控的纯净阅读体系。',
+      lastChapter: maxCh,
+    },
+  ];
+  mem.clues = [
+    {
+      title: '按行精准翻页算法',
+      detail: '依据当前窗口高度与行高只展示完整整数行，下一页严格接续当前末行之后。',
+      status: maxCh >= 2 ? '已验证' : '初步揭示',
+      firstChapter: minCh,
+      lastChapter: maxCh,
+    },
+  ];
+}
 
 export const api = {
   async bootstrap(): Promise<AppBootstrap> {
@@ -567,6 +826,387 @@ export const api = {
   async setBossShortcutPaused(paused: boolean): Promise<void> {
     if (!isTauriRuntime()) return;
     return invoke('set_boss_shortcut_paused', { paused });
+  },
+
+  async aiListModels(baseUrl: string, apiKey: string): Promise<AiModelInfo[]> {
+    if (!isTauriRuntime()) {
+      return [
+        { id: 'demo-chat', displayName: 'Demo Chat (预览)', ownedBy: 'preview' },
+        { id: 'demo-flash', displayName: 'Demo Flash (轻量记忆)', ownedBy: 'preview' },
+        { id: 'deepseek-chat', displayName: 'DeepSeek Chat', ownedBy: 'deepseek' },
+        { id: 'qwen-turbo', displayName: 'Qwen Turbo', ownedBy: 'alibaba' },
+      ];
+    }
+    return invoke<AiModelInfo[]>('ai_list_models', { baseUrl, apiKey });
+  },
+
+  async aiTestConnection(
+    baseUrl: string,
+    apiKey: string,
+    model: string,
+  ): Promise<AiTestResult> {
+    if (!isTauriRuntime()) {
+      return {
+        ok: true,
+        latencyMs: 86,
+        model: model.trim() || 'demo-chat',
+        reply: '连接成功（预览模拟）',
+        usage: recordPreviewUsage(0, 0, false),
+      };
+    }
+    return invoke<AiTestResult>('ai_test_connection', { baseUrl, apiKey, model });
+  },
+
+  async aiGetUsage(): Promise<AiUsageStats> {
+    if (!isTauriRuntime()) {
+      return readPreviewUsage();
+    }
+    return invoke<AiUsageStats>('ai_get_usage');
+  },
+
+  async aiGetBookMemoryIndex(bookId: string): Promise<BookMemoryIndex> {
+    if (!isTauriRuntime()) {
+      const map = readPreviewMemoryMap();
+      const mem = map[bookId] ?? emptyPreviewBookMemory(bookId);
+      return buildPreviewMemoryIndex(bookId, mem);
+    }
+    return invoke<BookMemoryIndex>('ai_get_book_memory_index', { bookId });
+  },
+
+  async aiGetAllMemoryCounts(): Promise<Record<string, number>> {
+    if (!isTauriRuntime()) {
+      const map = readPreviewMemoryMap();
+      const counts: Record<string, number> = {};
+      for (const [bookId, mem] of Object.entries(map)) {
+        const count = buildPreviewMemoryIndex(bookId, mem).totalMemorized;
+        if (count > 0) counts[bookId] = count;
+      }
+      return counts;
+    }
+    return invoke<Record<string, number>>('ai_get_all_memory_counts');
+  },
+
+  async aiGetBookMemory(bookId: string, maxChapterIndex?: number): Promise<BookAiMemory> {
+    if (!isTauriRuntime()) {
+      const map = readPreviewMemoryMap();
+      const mem = map[bookId] ?? emptyPreviewBookMemory(bookId);
+      return filterPreviewMemoryByChapter(mem, maxChapterIndex);
+    }
+    return invoke<BookAiMemory>(
+      'ai_get_book_memory',
+      maxChapterIndex !== undefined ? { bookId, maxChapterIndex } : { bookId },
+    );
+  },
+
+  async aiSyncBookMemory(
+    bookId: string,
+    chapterIndices: number[],
+    force = false,
+  ): Promise<AiMemorySyncResult> {
+    if (!isTauriRuntime()) {
+      const map = readPreviewMemoryMap();
+      const mem = map[bookId] ?? emptyPreviewBookMemory(bookId);
+      const validIndices = Array.from(
+        new Set(chapterIndices.filter((i) => Number.isInteger(i) && i >= 0)),
+      ).sort((a, b) => a - b);
+      const now = new Date().toISOString();
+      const syncedChapters: number[] = [];
+
+      for (const idx of validIndices) {
+        const key = String(idx);
+        if (!force && mem.chapters[key]) continue;
+        mem.chapters[key] = buildPreviewChapterEntry(idx, now);
+        syncedChapters.push(idx);
+      }
+
+      if (syncedChapters.length > 0) {
+        mem.updatedAt = now;
+        rebuildPreviewEntities(mem);
+        map[bookId] = mem;
+        writePreviewMemoryMap(map);
+      }
+
+      const usage =
+        syncedChapters.length > 0
+          ? recordPreviewUsage(420 * syncedChapters.length, 180 * syncedChapters.length, true)
+          : readPreviewUsage();
+      return {
+        syncedChapters,
+        index: buildPreviewMemoryIndex(bookId, mem),
+        memory: filterPreviewMemoryByChapter(mem),
+        usage,
+      };
+    }
+    return invoke<AiMemorySyncResult>('ai_sync_book_memory', {
+      bookId,
+      chapterIndices,
+      force,
+    });
+  },
+
+  async aiClearBookMemory(bookId: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      const map = readPreviewMemoryMap();
+      if (bookId in map) {
+        delete map[bookId];
+        writePreviewMemoryMap(map);
+      }
+      return;
+    }
+    return invoke('ai_clear_book_memory', { bookId });
+  },
+
+  async aiClearAllCache(): Promise<void> {
+    if (!isTauriRuntime()) {
+      safeRemoveStorage(PREVIEW_AI_MEMORY_KEY);
+      safeWriteStorage(PREVIEW_AI_USAGE_KEY, emptyPreviewUsage());
+      return;
+    }
+    return invoke('ai_clear_all_cache');
+  },
+
+  async aiAskBook(
+    bookId: string,
+    currentChapter: number,
+    question: string,
+    history: AiChatTurn[],
+  ): Promise<AiAskResponse> {
+    if (!isTauriRuntime()) {
+      const cap = Math.max(0, Math.floor(Number.isFinite(currentChapter) ? currentChapter : 0));
+      const map = readPreviewMemoryMap();
+      const mem = map[bookId] ?? emptyPreviewBookMemory(bookId);
+      const usedMemoryChapters = Object.values(mem.chapters).filter(
+        (entry) => entry.chapterIndex <= cap,
+      ).length;
+
+      const citations: RagCitation[] = [];
+      if (cap >= 1) {
+        const primaryIdx = cap;
+        const secondaryIdx = cap - 1;
+        const primary = MOCK_CONTENTS[primaryIdx] ?? MOCK_CONTENTS[0];
+        const secondary = MOCK_CONTENTS[secondaryIdx] ?? MOCK_CONTENTS[0];
+        citations.push({
+          chapterIndex: primaryIdx,
+          chapterTitle: primary.title,
+          snippet: primary.paragraphs[0]?.slice(0, 72) ?? primary.title,
+          score: 0.94,
+        });
+        citations.push({
+          chapterIndex: secondaryIdx,
+          chapterTitle: secondary.title,
+          snippet: secondary.paragraphs[0]?.slice(0, 72) ?? secondary.title,
+          score: 0.87,
+        });
+      } else {
+        const ch0 = MOCK_CONTENTS[0];
+        citations.push({
+          chapterIndex: 0,
+          chapterTitle: ch0.title,
+          snippet: ch0.paragraphs[0]?.slice(0, 72) ?? ch0.title,
+          score: 0.93,
+        });
+        citations.push({
+          chapterIndex: 0,
+          chapterTitle: ch0.title,
+          snippet: (ch0.paragraphs[1] ?? ch0.paragraphs[0])?.slice(0, 72) ?? ch0.title,
+          score: 0.85,
+        });
+      }
+
+      const trimmedQ = question.trim() || '目前章节有哪些重点？';
+      const historyNote = history.length > 0 ? `结合前 ${history.length} 轮追问，` : '';
+      const answer =
+        `（预览模拟 · 严格防剧透至第 ${cap + 1} 章）${historyNote}针对「${trimmedQ}」：` +
+        `目前已知「极客读者」通过「悬浮窗引擎」实现了无边框融入 IDE、按行精准翻页与快捷键操控。` +
+        `所有引用均严格限定在当前阅读进度内，不会提前剧透后续章节。`;
+
+      return {
+        answer,
+        citations,
+        usedMemoryChapters,
+        usage: recordPreviewUsage(640, 220, true),
+      };
+    }
+    return invoke<AiAskResponse>('ai_ask_book', {
+      bookId,
+      currentChapter,
+      question,
+      history,
+    });
+  },
+
+  async aiSummarizeChapter(
+    bookId: string,
+    chapterIndex: number,
+    force = false,
+  ): Promise<AiChapterSummaryResult> {
+    if (!isTauriRuntime()) {
+      const idx = Math.max(0, Math.floor(Number.isFinite(chapterIndex) ? chapterIndex : 0));
+      const map = readPreviewMemoryMap();
+      const mem = map[bookId] ?? emptyPreviewBookMemory(bookId);
+      const cached = mem.chapters[String(idx)];
+      if (cached && !force) {
+        return {
+          chapterIndex: cached.chapterIndex,
+          chapterTitle: cached.chapterTitle,
+          summary: cached.summary,
+          keyEvents: [...cached.keyEvents],
+          fromCache: true,
+          usage: readPreviewUsage(),
+        };
+      }
+      const now = new Date().toISOString();
+      const entry = buildPreviewChapterEntry(idx, now);
+      mem.chapters[String(idx)] = entry;
+      mem.updatedAt = now;
+      rebuildPreviewEntities(mem);
+      map[bookId] = mem;
+      writePreviewMemoryMap(map);
+      return {
+        chapterIndex: entry.chapterIndex,
+        chapterTitle: entry.chapterTitle,
+        summary: entry.summary,
+        keyEvents: [...entry.keyEvents],
+        fromCache: false,
+        usage: recordPreviewUsage(380, 150, true),
+      };
+    }
+    return invoke<AiChapterSummaryResult>('ai_summarize_chapter', {
+      bookId,
+      chapterIndex,
+      force,
+    });
+  },
+
+  async aiRecapRecent(
+    bookId: string,
+    currentChapter: number,
+    count: number,
+  ): Promise<AiTextResult> {
+    if (!isTauriRuntime()) {
+      const cap = Math.max(0, Math.floor(Number.isFinite(currentChapter) ? currentChapter : 0));
+      const span = Math.max(1, Math.floor(Number.isFinite(count) ? count : 3));
+      const start = Math.max(0, cap - span + 1);
+      const map = readPreviewMemoryMap();
+      const mem = map[bookId] ?? emptyPreviewBookMemory(bookId);
+      const lines: string[] = [];
+      for (let i = start; i <= cap; i++) {
+        const entry = mem.chapters[String(i)] ?? buildPreviewChapterEntry(i, '');
+        lines.push(`• ${entry.chapterTitle}：${entry.summary}`);
+      }
+      const content =
+        `前情提要（预览模拟 · 第 ${start + 1}～${cap + 1} 章）：\n` +
+        lines.join('\n') +
+        `\n\n脉络小结：截至目前阅读进度，核心设定围绕「IDE 隐身阵营」与「按行精准翻页算法」展开，可放心继续往后读。`;
+      return {
+        content,
+        fromCache: false,
+        usage: recordPreviewUsage(520, 210, true),
+      };
+    }
+    return invoke<AiTextResult>('ai_recap_recent', { bookId, currentChapter, count });
+  },
+
+  async aiRefineChapter(bookId: string, chapterIndex: number): Promise<AiRefineResult> {
+    if (!isTauriRuntime()) {
+      const idx = Math.max(0, Math.floor(Number.isFinite(chapterIndex) ? chapterIndex : 0));
+      const base = MOCK_CONTENTS[idx] ?? MOCK_CONTENTS[0];
+      const paragraphs = base.paragraphs.map((p) =>
+        p
+          .replace(/[ \t\u3000]{2,}/g, ' ')
+          .replace(/([，。！？；：])\s+/g, '$1')
+          .trim(),
+      );
+      const polished = [
+        '【AI 精校预览】已规范全角标点间距与多余空白字符。',
+        ...paragraphs,
+      ];
+      const rawCharCount = polished.reduce((sum, p) => sum + p.length, 0);
+      return {
+        chapter: {
+          ...base,
+          bookId,
+          chapterIndex: idx,
+          paragraphs: polished,
+          rawCharCount,
+          cleanedAdsCount: base.cleanedAdsCount + 1,
+          fromCache: true,
+        },
+        usage: recordPreviewUsage(460, 260, true),
+      };
+    }
+    return invoke<AiRefineResult>('ai_refine_chapter', { bookId, chapterIndex });
+  },
+
+  async aiGenerateSourceRules(
+    url: string,
+    mode: 'toc' | 'content' | 'search',
+    charset: string,
+  ): Promise<AiGeneratedSourceRules> {
+    if (!isTauriRuntime()) {
+      const safeCharset = charset.trim() || 'utf-8';
+      const explanation =
+        mode === 'toc'
+          ? `（预览模拟）已针对目录页 ${url}（编码 ${safeCharset}）生成章节标题与链接 CSS 选择器，可在实网客户端中点击「测试规则」校验。`
+          : mode === 'content'
+            ? `（预览模拟）已针对正文页 ${url}（编码 ${safeCharset}）优先匹配常见正文容器 #chaptercontent / #content / article。`
+            : `（预览模拟）已针对搜索页 ${url}（编码 ${safeCharset}）生成书名、详情链接与作者选择器模板。`;
+      return {
+        bookNameRule: mode === 'search' ? '.bookbox h4.bookname a' : 'div.info h1, .book h2',
+        bookUrlRule:
+          mode === 'search'
+            ? '.bookbox h4.bookname a::attr(href)'
+            : '.bookbox a::attr(href)',
+        bookAuthorRule: mode === 'search' ? '.bookbox .author' : '.info .author, span.author',
+        chapterTitleRule: '.listmain dl dd a, div.chapter ol li a',
+        chapterUrlRule: '.listmain dl dd a::attr(href), div.chapter ol li a::attr(href)',
+        contentRule: '#chaptercontent, #content, article',
+        explanation,
+        usage: recordPreviewUsage(450, 180, true),
+      };
+    }
+    return invoke<AiGeneratedSourceRules>('ai_generate_source_rules', { url, mode, charset });
+  },
+
+  async aiRecommendBooks(): Promise<AiRecommendResult> {
+    if (!isTauriRuntime()) {
+      return {
+        recommendations: [
+          {
+            title: '诡秘之主',
+            author: '爱潜水的乌贼',
+            reason: '设定严密、伏笔回收克制，非常适合配合防剧透剧情记忆和人物档案阅读。',
+            tags: ['克苏鲁', '奇幻', '群像'],
+          },
+          {
+            title: '道诡异仙',
+            author: '狐尾的笔',
+            reason: '双线叙事与认知反转密集，利用章节摘要与前情提要更容易理清时间线。',
+            tags: ['悬疑', '东方玄幻', '反转'],
+          },
+          {
+            title: '间客',
+            author: '猫腻',
+            reason: '人物弧光扎实、对话张力强，适合在 IDE 空白区碎片化沉浸阅读。',
+            tags: ['科幻', '机甲', '群像'],
+          },
+          {
+            title: '凡人修仙传',
+            author: '忘语',
+            reason: '长线升级与势力关系庞大，配合记忆库追踪宗门和角色状态体验尤佳。',
+            tags: ['仙侠', '经典', '长篇'],
+          },
+          {
+            title: '三体',
+            author: '刘慈欣',
+            reason: '硬核构想层层推进，随时用防剧透问答回顾前文理论设定非常顺手。',
+            tags: ['科幻', '硬核', '经典'],
+          },
+        ],
+        usage: recordPreviewUsage(360, 280, true),
+      };
+    }
+    return invoke<AiRecommendResult>('ai_recommend_books');
   },
 
   // Window helpers (defensive against transient Tauri window rejections)

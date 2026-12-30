@@ -1,17 +1,37 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
+  CheckCircle2,
   Download,
+  Eye,
+  EyeOff,
   Filter,
   Loader2,
   Plus,
+  RefreshCw,
   Shield,
+  Sparkles,
   Timer,
   Trash2,
+  XCircle,
 } from 'lucide-react';
 import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
-import { AutoPageMode, CleanRule, MobilePageTurnMode } from '../../types/reader';
+import {
+  AiModelInfo,
+  AiProviderPreset,
+  AiTestResult,
+  AppSettings,
+  AutoPageMode,
+  CleanRule,
+  MobilePageTurnMode,
+} from '../../types/reader';
+import {
+  AI_PROVIDER_PRESETS,
+  formatTokenCount,
+  isAiConfigured,
+  isLocalAiBaseUrl,
+} from '../../utils/aiHelpers';
 import { computeAutoPageSchedule, describeAutoReadMode } from '../../utils/autoRead';
 import {
   MOBILE_READING_THEMES,
@@ -21,7 +41,46 @@ import {
 
 export interface MobileProfileViewProps {
   isDark: boolean;
+  focusAiSettingsNonce?: number;
 }
+
+function normalizeAiBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return isLocalAiBaseUrl(trimmed) ? `http://${trimmed}` : `https://${trimmed}`;
+}
+
+function validateAiBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const candidate = normalizeAiBaseUrl(trimmed);
+  try {
+    const u = new URL(candidate);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      return '接口地址仅支持 http:// 或 https:// 协议';
+    }
+    if (!u.hostname) {
+      return '接口地址缺少主机名';
+    }
+    return null;
+  } catch {
+    return '接口地址格式无效，例如 https://api.openai.com/v1';
+  }
+}
+
+const AI_BATCH_OPTIONS: ReadonlyArray<{ value: 1 | 3 | 5; label: string; hint: string }> = [
+  { value: 1, label: '每 1 章', hint: '读完即沉淀' },
+  { value: 3, label: '每 3 章', hint: '均衡推荐' },
+  { value: 5, label: '每 5 章', hint: '省 Token' },
+];
+
+const AI_DAILY_LIMIT_PRESETS: ReadonlyArray<{ label: string; value: number }> = [
+  { label: '50', value: 50 },
+  { label: '100', value: 100 },
+  { label: '300', value: 300 },
+  { label: '不限', value: 0 },
+];
 
 function validateProxyUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -66,7 +125,10 @@ const CHAR_SPEED_PRESETS: ReadonlyArray<{ label: string; val: number }> = [
   { label: '900', val: 900 },
 ];
 
-export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) => {
+export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
+  isDark,
+  focusAiSettingsNonce,
+}) => {
   const c = getAppChromeColors(isDark);
   const {
     dataDir,
@@ -75,10 +137,40 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
     sources,
     activeBookId,
     exportingBook,
+    aiUsage,
     updateSettings,
     exportActiveBook,
+    refreshAiUsage,
+    clearAllAiCache,
     notify,
   } = useReaderStore();
+
+  const aiCardRef = useRef<HTMLElement | null>(null);
+
+  // AI settings drafts
+  const [aiBaseUrlDraft, setAiBaseUrlDraft] = useState(settings.aiBaseUrl);
+  const [aiApiKeyDraft, setAiApiKeyDraft] = useState(settings.aiApiKey);
+  const [aiModelDraft, setAiModelDraft] = useState(settings.aiModel);
+  const [aiMemoryModelDraft, setAiMemoryModelDraft] = useState(settings.aiMemoryModel);
+  const [aiDraftsDirty, setAiDraftsDirty] = useState(false);
+  const [aiBaseUrlErr, setAiBaseUrlErr] = useState<string | null>(null);
+  const [showApiKey, setShowApiKey] = useState(false);
+
+  const [aiDailyLimitDraft, setAiDailyLimitDraft] = useState(String(settings.aiDailyCallLimit));
+  const [aiDailyLimitDirty, setAiDailyLimitDirty] = useState(false);
+
+  // AI gateway actions state
+  const [fetchedModels, setFetchedModels] = useState<AiModelInfo[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelsErr, setModelsErr] = useState<string | null>(null);
+
+  const [testingAi, setTestingAi] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<AiTestResult | null>(null);
+  const [aiTestErr, setAiTestErr] = useState<string | null>(null);
+
+  const [refreshingUsage, setRefreshingUsage] = useState(false);
+  const [confirmClearCache, setConfirmClearCache] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
 
   // Custom ad clean rule form
   const [newRuleName, setNewRuleName] = useState('');
@@ -95,6 +187,28 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
   const [chapterRegexErr, setChapterRegexErr] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const aiModelsSeqRef = useRef(0);
+  const aiTestSeqRef = useRef(0);
+  const aiUsageSeqRef = useRef(0);
+  const aiClearSeqRef = useRef(0);
+  const aiFlushRef = useRef({
+    baseUrl: aiBaseUrlDraft,
+    apiKey: aiApiKeyDraft,
+    model: aiModelDraft,
+    memoryModel: aiMemoryModelDraft,
+    dirty: aiDraftsDirty,
+    dailyLimit: aiDailyLimitDraft,
+    dailyLimitDirty: aiDailyLimitDirty,
+  });
+  aiFlushRef.current = {
+    baseUrl: aiBaseUrlDraft,
+    apiKey: aiApiKeyDraft,
+    model: aiModelDraft,
+    memoryModel: aiMemoryModelDraft,
+    dirty: aiDraftsDirty,
+    dailyLimit: aiDailyLimitDraft,
+    dailyLimitDirty: aiDailyLimitDirty,
+  };
   const proxyFlushRef = useRef({ draft: proxyDraft, dirty: proxyDirty });
   proxyFlushRef.current = { draft: proxyDraft, dirty: proxyDirty };
   const chapterRegexFlushRef = useRef({ draft: chapterRegexDraft, dirty: chapterRegexDirty });
@@ -102,9 +216,42 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
 
   useEffect(() => {
     mountedRef.current = true;
+    void refreshAiUsage();
     return () => {
       mountedRef.current = false;
+      aiModelsSeqRef.current += 1;
+      aiTestSeqRef.current += 1;
+      aiUsageSeqRef.current += 1;
+      aiClearSeqRef.current += 1;
       const storeState = useReaderStore.getState();
+
+      const aiSnap = aiFlushRef.current;
+      if (aiSnap.dirty && !validateAiBaseUrl(aiSnap.baseUrl)) {
+        const nextBaseUrl = normalizeAiBaseUrl(aiSnap.baseUrl);
+        const nextApiKey = aiSnap.apiKey.trim();
+        const nextModel = aiSnap.model.trim();
+        const nextMemoryModel = aiSnap.memoryModel.trim();
+        const patch: Partial<AppSettings> = {};
+        if (nextBaseUrl !== storeState.settings.aiBaseUrl) patch.aiBaseUrl = nextBaseUrl;
+        if (nextApiKey !== storeState.settings.aiApiKey) patch.aiApiKey = nextApiKey;
+        if (nextModel !== storeState.settings.aiModel) patch.aiModel = nextModel;
+        if (nextMemoryModel !== storeState.settings.aiMemoryModel) {
+          patch.aiMemoryModel = nextMemoryModel;
+        }
+        if (Object.keys(patch).length > 0) {
+          void storeState.updateSettings(patch);
+        }
+      }
+
+      if (aiSnap.dailyLimitDirty) {
+        const parsed = Math.floor(Number(aiSnap.dailyLimit.trim()));
+        if (Number.isFinite(parsed)) {
+          const clamped = Math.max(0, Math.min(10000, parsed));
+          if (clamped !== storeState.settings.aiDailyCallLimit) {
+            void storeState.updateSettings({ aiDailyCallLimit: clamped });
+          }
+        }
+      }
 
       const proxySnap = proxyFlushRef.current;
       if (proxySnap.dirty) {
@@ -149,7 +296,51 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
     }
   }, [settings.chapterRegex, chapterRegexDirty]);
 
+  useEffect(() => {
+    if (!aiDraftsDirty) {
+      setAiBaseUrlDraft(settings.aiBaseUrl);
+      setAiApiKeyDraft(settings.aiApiKey);
+      setAiModelDraft(settings.aiModel);
+      setAiMemoryModelDraft(settings.aiMemoryModel);
+      setAiBaseUrlErr(null);
+    }
+  }, [
+    settings.aiBaseUrl,
+    settings.aiApiKey,
+    settings.aiModel,
+    settings.aiMemoryModel,
+    aiDraftsDirty,
+  ]);
+
+  useEffect(() => {
+    if (!aiDailyLimitDirty) {
+      setAiDailyLimitDraft(String(settings.aiDailyCallLimit));
+    }
+  }, [settings.aiDailyCallLimit, aiDailyLimitDirty]);
+
+  useEffect(() => {
+    if (focusAiSettingsNonce && focusAiSettingsNonce > 0) {
+      aiCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [focusAiSettingsNonce]);
+
   const currentTheme = getMobileTheme(settings.mobileThemeId);
+  const aiReady = useMemo(() => isAiConfigured(settings), [settings]);
+  const aiDraftIsLocal = useMemo(() => isLocalAiBaseUrl(aiBaseUrlDraft), [aiBaseUrlDraft]);
+  const activePresetId = useMemo(() => {
+    const normalized = normalizeAiBaseUrl(aiBaseUrlDraft).toLowerCase();
+    if (!normalized) return null;
+    return (
+      AI_PROVIDER_PRESETS.find(
+        (p) => p.baseUrl && normalizeAiBaseUrl(p.baseUrl).toLowerCase() === normalized,
+      )?.id ?? null
+    );
+  }, [aiBaseUrlDraft]);
+
+  const todayCalls = aiUsage?.todayCalls ?? 0;
+  const todayTokens = (aiUsage?.todayPromptTokens ?? 0) + (aiUsage?.todayCompletionTokens ?? 0);
+  const totalCalls = aiUsage?.totalCalls ?? 0;
+  const totalTokens = (aiUsage?.totalPromptTokens ?? 0) + (aiUsage?.totalCompletionTokens ?? 0);
   const enabledSourcesCount = useMemo(
     () => sources.filter((s) => s.enabled).length,
     [sources],
@@ -162,6 +353,219 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
     settings.autoPageMode === 'chars' || settings.autoPageMode === 'lines'
       ? settings.autoPageMode
       : 'fixed';
+
+  const handleSelectAiPreset = async (preset: AiProviderPreset) => {
+    aiModelsSeqRef.current += 1;
+    aiTestSeqRef.current += 1;
+    setLoadingModels(false);
+    setTestingAi(false);
+    setFetchedModels([]);
+    setModelsErr(null);
+    setAiTestResult(null);
+    setAiTestErr(null);
+    setAiBaseUrlErr(null);
+
+    const nextBaseUrl = preset.baseUrl;
+    const nextModel = preset.defaultModel || aiModelDraft;
+    const nextMemoryModel = preset.defaultMemoryModel || aiMemoryModelDraft;
+
+    setAiBaseUrlDraft(nextBaseUrl);
+    setAiModelDraft(nextModel);
+    setAiMemoryModelDraft(nextMemoryModel);
+    setAiDraftsDirty(false);
+
+    const ok = await updateSettings({
+      aiBaseUrl: normalizeAiBaseUrl(nextBaseUrl),
+      aiModel: nextModel.trim(),
+      aiMemoryModel: nextMemoryModel.trim(),
+    });
+    if (ok && mountedRef.current) {
+      notify(`已切换至 ${preset.label}`, 'success');
+    }
+  };
+
+  const commitAiSettings = async (options?: { silentIfUnchanged?: boolean; overrides?: Partial<{ baseUrl: string; apiKey: string; model: string; memoryModel: string }> }) => {
+    const rawBase = options?.overrides?.baseUrl ?? aiBaseUrlDraft;
+    const rawKey = options?.overrides?.apiKey ?? aiApiKeyDraft;
+    const rawModel = options?.overrides?.model ?? aiModelDraft;
+    const rawMemoryModel = options?.overrides?.memoryModel ?? aiMemoryModelDraft;
+
+    const err = validateAiBaseUrl(rawBase);
+    setAiBaseUrlErr(err);
+    if (err) {
+      notify(err, 'error');
+      return;
+    }
+
+    const nextBaseUrl = normalizeAiBaseUrl(rawBase);
+    const nextApiKey = rawKey.trim();
+    const nextModel = rawModel.trim();
+    const nextMemoryModel = rawMemoryModel.trim();
+    const current = useReaderStore.getState().settings;
+    const unchanged =
+      nextBaseUrl === current.aiBaseUrl &&
+      nextApiKey === current.aiApiKey &&
+      nextModel === current.aiModel &&
+      nextMemoryModel === current.aiMemoryModel;
+
+    if (unchanged) {
+      setAiBaseUrlDraft(nextBaseUrl);
+      setAiApiKeyDraft(nextApiKey);
+      setAiModelDraft(nextModel);
+      setAiMemoryModelDraft(nextMemoryModel);
+      setAiDraftsDirty(false);
+      if (!options?.silentIfUnchanged) {
+        notify('AI 配置已是最新', 'info');
+      }
+      return;
+    }
+
+    const ok = await updateSettings({
+      aiBaseUrl: nextBaseUrl,
+      aiApiKey: nextApiKey,
+      aiModel: nextModel,
+      aiMemoryModel: nextMemoryModel,
+    });
+    if (ok && mountedRef.current) {
+      setAiBaseUrlDraft(nextBaseUrl);
+      setAiApiKeyDraft(nextApiKey);
+      setAiModelDraft(nextModel);
+      setAiMemoryModelDraft(nextMemoryModel);
+      setAiDraftsDirty(false);
+      notify(nextBaseUrl ? 'AI 配置已保存' : '已清空 AI 接口地址', 'success');
+    }
+  };
+
+  const handleFetchAiModels = async () => {
+    if (loadingModels) return;
+    const err = validateAiBaseUrl(aiBaseUrlDraft);
+    setAiBaseUrlErr(err);
+    if (err) {
+      notify(err, 'error');
+      return;
+    }
+    const baseUrl = normalizeAiBaseUrl(aiBaseUrlDraft);
+    if (!baseUrl) {
+      setAiBaseUrlErr('请先填写 API Base URL');
+      notify('请先填写 API Base URL', 'error');
+      return;
+    }
+    const seq = ++aiModelsSeqRef.current;
+    setLoadingModels(true);
+    setModelsErr(null);
+    try {
+      const list = await api.aiListModels(baseUrl, aiApiKeyDraft.trim());
+      if (!mountedRef.current || seq !== aiModelsSeqRef.current) return;
+      setFetchedModels(list);
+      if (list.length === 0) {
+        setModelsErr('接口未返回可用模型，请手动输入模型 ID');
+      } else {
+        notify(`已拉取 ${list.length} 个可用模型`, 'success');
+      }
+    } catch (e) {
+      if (!mountedRef.current || seq !== aiModelsSeqRef.current) return;
+      const msg = e instanceof Error ? e.message : String(e);
+      setModelsErr(msg);
+      notify(`拉取模型失败：${msg}`, 'error');
+    } finally {
+      if (mountedRef.current && seq === aiModelsSeqRef.current) {
+        setLoadingModels(false);
+      }
+    }
+  };
+
+  const handleTestAiConnection = async () => {
+    if (testingAi) return;
+    const err = validateAiBaseUrl(aiBaseUrlDraft);
+    setAiBaseUrlErr(err);
+    if (err) {
+      notify(err, 'error');
+      return;
+    }
+    const baseUrl = normalizeAiBaseUrl(aiBaseUrlDraft);
+    const model = aiModelDraft.trim();
+    if (!baseUrl) {
+      setAiBaseUrlErr('请先填写 API Base URL');
+      notify('请先填写 API Base URL', 'error');
+      return;
+    }
+    if (!model) {
+      setAiTestErr('请先填写或选择主模型');
+      notify('请先填写或选择主模型', 'error');
+      return;
+    }
+    const seq = ++aiTestSeqRef.current;
+    setTestingAi(true);
+    setAiTestResult(null);
+    setAiTestErr(null);
+    try {
+      const res = await api.aiTestConnection(baseUrl, aiApiKeyDraft.trim(), model);
+      if (!mountedRef.current || seq !== aiTestSeqRef.current) return;
+      setAiTestResult(res);
+      void refreshAiUsage();
+      if (res.ok) {
+        notify(`连接成功 (${res.latencyMs}ms)`, 'success');
+      } else {
+        notify('连接测试未通过', 'error');
+      }
+    } catch (e) {
+      if (!mountedRef.current || seq !== aiTestSeqRef.current) return;
+      const msg = e instanceof Error ? e.message : String(e);
+      setAiTestErr(msg);
+      notify(`测试失败：${msg}`, 'error');
+    } finally {
+      if (mountedRef.current && seq === aiTestSeqRef.current) {
+        setTestingAi(false);
+      }
+    }
+  };
+
+  const commitAiDailyLimit = async (rawOverride?: string) => {
+    const raw = (rawOverride ?? aiDailyLimitDraft).trim();
+    const parsed = raw === '' ? 0 : Math.floor(Number(raw));
+    if (!Number.isFinite(parsed)) {
+      setAiDailyLimitDraft(String(settings.aiDailyCallLimit));
+      setAiDailyLimitDirty(false);
+      return;
+    }
+    const clamped = Math.max(0, Math.min(10000, parsed));
+    setAiDailyLimitDraft(String(clamped));
+    setAiDailyLimitDirty(false);
+    if (clamped === useReaderStore.getState().settings.aiDailyCallLimit) return;
+    const ok = await updateSettings({ aiDailyCallLimit: clamped });
+    if (ok && mountedRef.current) {
+      notify(clamped === 0 ? '已设为不限每日调用次数' : `每日调用上限已设为 ${clamped} 次`, 'success');
+    }
+  };
+
+  const handleRefreshAiUsage = async () => {
+    if (refreshingUsage) return;
+    const seq = ++aiUsageSeqRef.current;
+    setRefreshingUsage(true);
+    try {
+      await refreshAiUsage();
+    } finally {
+      if (mountedRef.current && seq === aiUsageSeqRef.current) {
+        setRefreshingUsage(false);
+      }
+    }
+  };
+
+  const handleClearAllAiCache = async () => {
+    if (clearingCache) return;
+    const seq = ++aiClearSeqRef.current;
+    setClearingCache(true);
+    try {
+      await clearAllAiCache();
+      if (!mountedRef.current || seq !== aiClearSeqRef.current) return;
+      setConfirmClearCache(false);
+      void refreshAiUsage();
+    } finally {
+      if (mountedRef.current && seq === aiClearSeqRef.current) {
+        setClearingCache(false);
+      }
+    }
+  };
 
   const handleAddCleanRule = async () => {
     const pattern = newRulePattern.trim();
@@ -310,6 +714,605 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
               数据目录：{dataDir}
             </div>
           )}
+        </section>
+
+        {/* AI 伴读与网关设置 */}
+        <section
+          id="ai-settings-card"
+          ref={aiCardRef}
+          className="rounded-2xl border p-4 space-y-4 scroll-mt-4"
+          style={{ backgroundColor: c.card, borderColor: c.border }}
+        >
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <Sparkles className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
+              <h2 className="text-[15px] font-bold truncate">AI 伴读与网关设置</h2>
+            </div>
+            <span
+              className="text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap"
+              style={{
+                backgroundColor: aiReady ? 'rgba(16, 185, 129, 0.14)' : c.input,
+                color: aiReady ? '#10B981' : c.muted,
+              }}
+            >
+              {aiReady ? '已就绪' : '未配置'}
+            </span>
+          </div>
+
+          {/* a. Provider Preset Chips */}
+          <div className="space-y-2">
+            <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
+              快速网关预设
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {AI_PROVIDER_PRESETS.map((preset) => {
+                const active = activePresetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onPointerDown={(e) => e.preventDefault()}
+                    onClick={() => void handleSelectAiPreset(preset)}
+                    title={preset.note}
+                    className="min-h-[34px] px-2.5 rounded-xl border text-[12px] font-medium whitespace-nowrap transition-colors active:opacity-80"
+                    style={{
+                      backgroundColor: active ? c.accentSoft : c.input,
+                      borderColor: active ? c.accent : c.border,
+                      color: active ? c.accent : c.secondary,
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* b. Gateway Credentials & Models */}
+          <div className="space-y-3 pt-1 border-t" style={{ borderColor: c.border }}>
+            <div className="space-y-1.5">
+              <label
+                htmlFor="mobile-ai-baseurl-input"
+                className="text-[12px] font-medium block"
+                style={{ color: c.secondary }}
+              >
+                API Base URL
+              </label>
+              <input
+                id="mobile-ai-baseurl-input"
+                type="url"
+                inputMode="url"
+                autoCapitalize="none"
+                autoCorrect="off"
+                autoComplete="off"
+                spellCheck={false}
+                value={aiBaseUrlDraft}
+                onChange={(e) => {
+                  aiModelsSeqRef.current += 1;
+                  aiTestSeqRef.current += 1;
+                  setLoadingModels(false);
+                  setTestingAi(false);
+                  setFetchedModels([]);
+                  setModelsErr(null);
+                  setAiBaseUrlDraft(e.target.value);
+                  setAiDraftsDirty(true);
+                  if (aiBaseUrlErr) setAiBaseUrlErr(null);
+                  setAiTestResult(null);
+                  setAiTestErr(null);
+                }}
+                onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
+                placeholder="https://api.openai.com/v1 或 https://your-gateway.example/v1"
+                className="w-full min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
+                style={{
+                  backgroundColor: c.input,
+                  borderColor: aiBaseUrlErr ? '#EF4444' : c.border,
+                  color: c.text,
+                }}
+              />
+              {aiBaseUrlErr && (
+                <span className="block text-[11px] text-red-500">{aiBaseUrlErr}</span>
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="mobile-ai-apikey-input"
+                  className="text-[12px] font-medium"
+                  style={{ color: c.secondary }}
+                >
+                  API Key
+                </label>
+                {aiDraftIsLocal && (
+                  <span className="text-[11px]" style={{ color: c.muted }}>
+                    本地服务可留空
+                  </span>
+                )}
+              </div>
+              <div
+                className="flex items-center gap-1 pr-1.5 rounded-xl border"
+                style={{ backgroundColor: c.input, borderColor: c.border }}
+              >
+                <input
+                  id="mobile-ai-apikey-input"
+                  type={showApiKey ? 'text' : 'password'}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={aiApiKeyDraft}
+                  onChange={(e) => {
+                    aiModelsSeqRef.current += 1;
+                    aiTestSeqRef.current += 1;
+                    setLoadingModels(false);
+                    setTestingAi(false);
+                    setFetchedModels([]);
+                    setModelsErr(null);
+                    setAiApiKeyDraft(e.target.value);
+                    setAiDraftsDirty(true);
+                    setAiTestResult(null);
+                    setAiTestErr(null);
+                  }}
+                  onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
+                  placeholder={aiDraftIsLocal ? '本地 Ollama 通常无需填写' : '输入 sk-... 或网关密钥'}
+                  className="flex-1 min-w-0 min-h-[42px] px-3 bg-transparent font-mono text-[12.5px] outline-none"
+                  style={{ color: c.text }}
+                />
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => setShowApiKey((v) => !v)}
+                  className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 active:opacity-70"
+                  style={{ color: c.muted }}
+                  aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
+                >
+                  {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            {/* Action Buttons Row */}
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => void commitAiSettings()}
+                className="min-w-0 min-h-[40px] px-1.5 rounded-xl text-[12px] font-semibold whitespace-nowrap overflow-hidden truncate active:opacity-85"
+                style={{
+                  backgroundColor: aiDraftsDirty ? c.accent : c.accentSoft,
+                  color: aiDraftsDirty ? '#FFFFFF' : c.accent,
+                }}
+              >
+                保存配置
+              </button>
+              <button
+                type="button"
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => void handleFetchAiModels()}
+                disabled={loadingModels}
+                className="min-w-0 min-h-[40px] px-1.5 rounded-xl border text-[12px] font-semibold whitespace-nowrap overflow-hidden truncate flex items-center justify-center gap-1 disabled:opacity-55 active:opacity-80"
+                style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+              >
+                {loadingModels && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+                <span className="truncate">{loadingModels ? '拉取中' : '拉取模型'}</span>
+              </button>
+              <button
+                type="button"
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => void handleTestAiConnection()}
+                disabled={testingAi}
+                className="min-w-0 min-h-[40px] px-1.5 rounded-xl border text-[12px] font-semibold whitespace-nowrap overflow-hidden truncate flex items-center justify-center gap-1 disabled:opacity-55 active:opacity-80"
+                style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+              >
+                {testingAi && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+                <span className="truncate">{testingAi ? '测试中' : '测试连接'}</span>
+              </button>
+            </div>
+
+            {modelsErr && (
+              <div
+                className="rounded-xl px-3 py-2 text-[11.5px] flex items-start gap-1.5 break-words"
+                style={{
+                  backgroundColor: 'rgba(239, 68, 68, 0.1)',
+                  color: '#EF4444',
+                }}
+              >
+                <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{modelsErr}</span>
+              </div>
+            )}
+
+            {(aiTestResult || aiTestErr) && (
+              <div
+                className="rounded-xl border px-3 py-2 text-[11.5px] space-y-1 break-words"
+                style={{
+                  backgroundColor: aiTestResult?.ok
+                    ? 'rgba(16, 185, 129, 0.1)'
+                    : 'rgba(239, 68, 68, 0.1)',
+                  borderColor: aiTestResult?.ok
+                    ? 'rgba(16, 185, 129, 0.35)'
+                    : 'rgba(239, 68, 68, 0.35)',
+                  color: aiTestResult?.ok ? '#10B981' : '#EF4444',
+                }}
+              >
+                <div className="flex items-center gap-1.5 font-semibold min-w-0">
+                  {aiTestResult?.ok ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <XCircle className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {aiTestResult
+                      ? aiTestResult.ok
+                        ? `连接成功 · ${aiTestResult.latencyMs}ms · ${aiTestResult.model}`
+                        : `连接失败 · ${aiTestResult.latencyMs}ms`
+                      : aiTestErr}
+                  </span>
+                </div>
+                {aiTestResult?.reply && (
+                  <p className="text-[11px] opacity-90 line-clamp-2" style={{ color: c.text }}>
+                    回复：{aiTestResult.reply}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Main Model */}
+            <div className="space-y-1.5">
+              <label
+                htmlFor="mobile-ai-model-input"
+                className="text-[12px] font-medium block"
+                style={{ color: c.secondary }}
+              >
+                主模型 (aiModel)
+              </label>
+              <input
+                id="mobile-ai-model-input"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                value={aiModelDraft}
+                onChange={(e) => {
+                  setAiModelDraft(e.target.value);
+                  setAiDraftsDirty(true);
+                }}
+                onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
+                placeholder="例如 gpt-4o-mini / deepseek-chat"
+                className="w-full min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
+                style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+              />
+              {fetchedModels.length > 0 && (
+                <div className="space-y-1.5">
+                  <select
+                    value={fetchedModels.some((m) => m.id === aiModelDraft) ? aiModelDraft : ''}
+                    onChange={(e) => {
+                      const chosen = e.target.value;
+                      if (!chosen) return;
+                      setAiModelDraft(chosen);
+                      void commitAiSettings({
+                        silentIfUnchanged: true,
+                        overrides: { model: chosen },
+                      });
+                    }}
+                    className="w-full min-w-0 min-h-[38px] px-2.5 rounded-xl border font-mono text-[12px] outline-none"
+                    style={{ backgroundColor: c.card, borderColor: c.border, color: c.text }}
+                    aria-label="从列表选择主模型"
+                  >
+                    <option value="">从已拉取列表快速选择主模型 ({fetchedModels.length})</option>
+                    {fetchedModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.displayName || m.id}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                    {fetchedModels.slice(0, 12).map((m) => {
+                      const active = aiModelDraft === m.id;
+                      return (
+                        <button
+                          key={`main-${m.id}`}
+                          type="button"
+                          onPointerDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setAiModelDraft(m.id);
+                            void commitAiSettings({
+                              silentIfUnchanged: true,
+                              overrides: { model: m.id },
+                            });
+                          }}
+                          className="min-h-[30px] px-2 rounded-lg border font-mono text-[11px] whitespace-nowrap shrink-0"
+                          style={{
+                            backgroundColor: active ? c.accentSoft : c.input,
+                            borderColor: active ? c.accent : c.border,
+                            color: active ? c.accent : c.secondary,
+                          }}
+                        >
+                          {m.id}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Memory Model */}
+            <div className="space-y-1.5">
+              <label
+                htmlFor="mobile-ai-memory-model-input"
+                className="text-[12px] font-medium block"
+                style={{ color: c.secondary }}
+              >
+                记忆小模型 (aiMemoryModel)
+              </label>
+              <input
+                id="mobile-ai-memory-model-input"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                value={aiMemoryModelDraft}
+                onChange={(e) => {
+                  setAiMemoryModelDraft(e.target.value);
+                  setAiDraftsDirty(true);
+                }}
+                onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
+                placeholder="留空则复用主模型，推荐填便宜快模型"
+                className="w-full min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
+                style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+              />
+              {fetchedModels.length > 0 && (
+                <select
+                  value={
+                    fetchedModels.some((m) => m.id === aiMemoryModelDraft)
+                      ? aiMemoryModelDraft
+                      : ''
+                  }
+                  onChange={(e) => {
+                    const chosen = e.target.value;
+                    setAiMemoryModelDraft(chosen);
+                    void commitAiSettings({
+                      silentIfUnchanged: true,
+                      overrides: { memoryModel: chosen },
+                    });
+                  }}
+                  className="w-full min-w-0 min-h-[38px] px-2.5 rounded-xl border font-mono text-[12px] outline-none"
+                  style={{ backgroundColor: c.card, borderColor: c.border, color: c.text }}
+                  aria-label="从列表选择记忆小模型"
+                >
+                  <option value="">留空（复用主模型）或快速选择…</option>
+                  {fetchedModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.displayName || m.id}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          </div>
+
+          {/* c. Auto-RAG & Token Guardrails */}
+          <div className="space-y-3.5 pt-2 border-t" style={{ borderColor: c.border }}>
+            <MobileToggleRow
+              label="读完章节自动沉淀 RAG 记忆"
+              subtitle="在当前章停留≥8秒翻到下一章时后台静默沉淀"
+              checked={settings.aiAutoMemoryEnabled}
+              isDark={isDark}
+              accent={c.accent}
+              borderColor={c.border}
+              textColor={c.text}
+              subtitleColor={c.muted}
+              onChange={(v) => void updateSettings({ aiAutoMemoryEnabled: v })}
+            />
+
+            <div className="space-y-2">
+              <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
+                自动沉淀频率
+              </span>
+              <div className="grid grid-cols-3 gap-2">
+                {AI_BATCH_OPTIONS.map((opt) => {
+                  const active = settings.aiAutoMemoryBatchSize === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => void updateSettings({ aiAutoMemoryBatchSize: opt.value })}
+                      className="min-h-[48px] px-1.5 py-1.5 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition-colors"
+                      style={{
+                        backgroundColor: active ? c.accentSoft : c.input,
+                        borderColor: active ? c.accent : c.border,
+                        color: active ? c.accent : c.secondary,
+                      }}
+                    >
+                      <span className="text-[12.5px] font-semibold whitespace-nowrap">
+                        {opt.label}
+                      </span>
+                      <span className="text-[10px] opacity-80 whitespace-nowrap">{opt.hint}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] font-medium" style={{ color: c.secondary }}>
+                  每日调用上限
+                </span>
+                <span className="text-[11px] font-mono" style={{ color: c.muted }}>
+                  {settings.aiDailyCallLimit === 0
+                    ? '不限次数'
+                    : `${settings.aiDailyCallLimit} 次/天`}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {AI_DAILY_LIMIT_PRESETS.map((preset) => {
+                  const active = settings.aiDailyCallLimit === preset.value;
+                  return (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      onClick={() => void commitAiDailyLimit(String(preset.value))}
+                      className="min-h-[38px] rounded-xl border text-[12px] font-medium font-mono whitespace-nowrap"
+                      style={{
+                        backgroundColor: active ? c.accentSoft : c.input,
+                        borderColor: active ? c.accent : c.border,
+                        color: active ? c.accent : c.secondary,
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  max={10000}
+                  value={aiDailyLimitDraft}
+                  onChange={(e) => {
+                    setAiDailyLimitDraft(e.target.value);
+                    setAiDailyLimitDirty(true);
+                  }}
+                  onBlur={() => void commitAiDailyLimit()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') e.currentTarget.blur();
+                  }}
+                  placeholder="0..10000（0 表示不限）"
+                  className="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl border font-mono text-[13px] outline-none"
+                  style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+                  aria-label="自定义每日调用上限"
+                />
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => void commitAiDailyLimit()}
+                  disabled={!aiDailyLimitDirty}
+                  className="min-h-[40px] px-3.5 rounded-xl text-[12.5px] font-semibold shrink-0 whitespace-nowrap disabled:opacity-45"
+                  style={{
+                    backgroundColor: aiDailyLimitDirty ? c.accent : c.input,
+                    color: aiDailyLimitDirty ? '#FFFFFF' : c.secondary,
+                  }}
+                >
+                  应用
+                </button>
+              </div>
+            </div>
+
+            <MobileRangeRow
+              label="单次上下文上限"
+              value={settings.aiMaxContextChars}
+              suffix=" 字"
+              min={4000}
+              max={24000}
+              step={1000}
+              accent={c.accent}
+              labelColor={c.secondary}
+              valueColor={c.text}
+              onChange={(v) => void updateSettings({ aiMaxContextChars: v }, { debounce: true })}
+            />
+          </div>
+
+          {/* d. Token 消耗仪表盘 */}
+          <div className="space-y-3 pt-2 border-t" style={{ borderColor: c.border }}>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[12.5px] font-semibold" style={{ color: c.text }}>
+                Token 消耗仪表盘
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleRefreshAiUsage()}
+                disabled={refreshingUsage}
+                className="min-h-[32px] px-2 rounded-lg text-[11px] flex items-center gap-1 active:opacity-70"
+                style={{ color: c.muted }}
+                aria-label="刷新 Token 用量统计"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingUsage ? 'animate-spin' : ''}`} />
+                <span>刷新</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <StatTile
+                label="今日调用"
+                value={`${todayCalls} 次`}
+                bg={c.input}
+                text={c.text}
+                muted={c.muted}
+              />
+              <StatTile
+                label="今日 Token"
+                value={formatTokenCount(todayTokens)}
+                bg={c.input}
+                text={c.accent}
+                muted={c.muted}
+              />
+              <StatTile
+                label="累计调用"
+                value={`${totalCalls} 次`}
+                bg={c.input}
+                text={c.text}
+                muted={c.muted}
+              />
+              <StatTile
+                label="累计 Token"
+                value={formatTokenCount(totalTokens)}
+                bg={c.input}
+                text={c.text}
+                muted={c.muted}
+              />
+            </div>
+
+            {!confirmClearCache ? (
+              <button
+                type="button"
+                onClick={() => setConfirmClearCache(true)}
+                className="w-full min-h-[42px] rounded-xl border text-[13px] font-medium flex items-center justify-center gap-1.5 active:opacity-80"
+                style={{
+                  backgroundColor: 'rgba(239, 68, 68, 0.08)',
+                  borderColor: 'rgba(239, 68, 68, 0.3)',
+                  color: '#EF4444',
+                }}
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>清空全部 AI 缓存</span>
+              </button>
+            ) : (
+              <div
+                className="rounded-xl border p-2.5 space-y-2"
+                style={{
+                  backgroundColor: 'rgba(239, 68, 68, 0.08)',
+                  borderColor: 'rgba(239, 68, 68, 0.35)',
+                }}
+              >
+                <p className="text-[12px] text-center" style={{ color: c.text }}>
+                  确定清空全部书籍的 AI 记忆与对话缓存吗？
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={clearingCache}
+                    onClick={() => setConfirmClearCache(false)}
+                    className="min-h-[38px] rounded-xl border text-[12.5px] font-medium"
+                    style={{ backgroundColor: c.card, borderColor: c.border, color: c.text }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={clearingCache}
+                    onClick={() => void handleClearAllAiCache()}
+                    className="min-h-[38px] rounded-xl text-[12.5px] font-semibold text-white flex items-center justify-center gap-1 disabled:opacity-55"
+                    style={{ backgroundColor: '#EF4444' }}
+                  >
+                    {clearingCache && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>确认清空</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </section>
 
         {/* Grouped Card 1: 阅读默认外观与翻页 */}
@@ -1170,21 +2173,25 @@ const MobileRangeRow: React.FC<MobileRangeRowProps> = ({
 
 interface MobileToggleRowProps {
   label: string;
+  subtitle?: string;
   checked: boolean;
   isDark: boolean;
   accent: string;
   borderColor: string;
   textColor: string;
+  subtitleColor?: string;
   onChange: (checked: boolean) => void;
 }
 
 const MobileToggleRow: React.FC<MobileToggleRowProps> = ({
   label,
+  subtitle,
   checked,
   isDark,
   accent,
   borderColor,
   textColor,
+  subtitleColor,
   onChange,
 }) => (
   <button
@@ -1192,10 +2199,24 @@ const MobileToggleRow: React.FC<MobileToggleRowProps> = ({
     role="switch"
     aria-checked={checked}
     onClick={() => onChange(!checked)}
-    className="w-full min-h-[48px] flex items-center justify-between gap-3 text-left"
+    className={`w-full min-h-[48px] flex items-center justify-between gap-3 text-left ${
+      subtitle ? 'py-2' : ''
+    }`}
     style={{ borderColor, color: textColor }}
   >
-    <span className="text-[14px] min-w-0 truncate">{label}</span>
+    <div className="min-w-0 flex-1">
+      <span className={`text-[14px] block ${subtitle ? 'leading-snug' : 'truncate'}`}>
+        {label}
+      </span>
+      {subtitle && (
+        <span
+          className="text-[11px] block mt-0.5 leading-snug"
+          style={{ color: subtitleColor }}
+        >
+          {subtitle}
+        </span>
+      )}
+    </div>
     <span
       className="relative inline-flex w-11 h-6 rounded-full shrink-0 transition-colors duration-200"
       style={{

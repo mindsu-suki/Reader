@@ -22,6 +22,7 @@ export const MobileApp: React.FC = () => {
   const [screen, setScreen] = useState<'home' | 'reader'>('home');
   const [homeTab, setHomeTab] = useState<HomeTab>('shelf');
   const [discoverSubTab, setDiscoverSubTab] = useState<DiscoverSubTab>('search');
+  const [focusAiSettingsNonce, setFocusAiSettingsNonce] = useState(0);
   const pushedReaderStateRef = useRef(false);
   const readerBackHandlerRef = useRef<(() => boolean) | null>(null);
   const shelfBackHandlerRef = useRef<(() => boolean) | null>(null);
@@ -46,8 +47,12 @@ export const MobileApp: React.FC = () => {
       useReaderStore.getState().flushPendingProgress();
     };
     const onVis = () => {
+      const st = useReaderStore.getState();
       if (document.hidden) {
-        useReaderStore.getState().flushPendingProgress();
+        st.flushPendingProgress();
+        st.pauseAutoMemoryDwell();
+      } else if (screenRef.current === 'reader' && st.activeBookId) {
+        st.armAutoMemoryDwell(st.activeBookId, st.activeChapterIndex);
       }
     };
     window.addEventListener('beforeunload', onUnload);
@@ -69,6 +74,7 @@ export const MobileApp: React.FC = () => {
       pushedReaderStateRef.current = false;
       lastBackExitAtRef.current = 0;
       st.flushPendingProgress();
+      st.pauseAutoMemoryDwell();
       st.setAutoScroll(false);
       setScreen('home');
       return true;
@@ -126,8 +132,10 @@ export const MobileApp: React.FC = () => {
           return;
         }
         pushedReaderStateRef.current = false;
-        useReaderStore.getState().flushPendingProgress();
-        useReaderStore.getState().setAutoScroll(false);
+        const st = useReaderStore.getState();
+        st.flushPendingProgress();
+        st.pauseAutoMemoryDwell();
+        st.setAutoScroll(false);
         setScreen('home');
         return;
       }
@@ -150,10 +158,12 @@ export const MobileApp: React.FC = () => {
       !st.chapterError;
     if (alreadyLoaded) {
       const savedBook = st.books.find((b) => b.id === bookId);
+      const chapterIdx = savedBook?.currentChapter ?? st.activeChapterIndex;
       useReaderStore.setState({
         pendingScrollRatio: savedBook?.scrollRatio ?? 0,
         jumpNonce: st.jumpNonce + 1,
       });
+      st.armAutoMemoryDwell(bookId, chapterIdx);
     } else {
       void st.openBook(bookId);
     }
@@ -169,8 +179,10 @@ export const MobileApp: React.FC = () => {
   }, []);
 
   const exitReaderToHome = useCallback((targetTab: HomeTab = 'shelf') => {
-    useReaderStore.getState().flushPendingProgress();
-    useReaderStore.getState().setAutoScroll(false);
+    const st = useReaderStore.getState();
+    st.flushPendingProgress();
+    st.pauseAutoMemoryDwell();
+    st.setAutoScroll(false);
     setHomeTab(targetTab);
     setScreen('home');
     if (pushedReaderStateRef.current) {
@@ -206,6 +218,10 @@ export const MobileApp: React.FC = () => {
         <MobileReaderView
           onBackToShelf={() => exitReaderToHome('shelf')}
           onOpenSources={() => exitReaderToHome('sources')}
+          onOpenAiSettings={() => {
+            setFocusAiSettingsNonce((n) => n + 1);
+            exitReaderToHome('profile');
+          }}
           backHandlerRef={readerBackHandlerRef}
         />
       ) : (
@@ -230,7 +246,9 @@ export const MobileApp: React.FC = () => {
             {homeTab === 'sources' && (
               <MobileSourcesView isDark={theme.isDark} backHandlerRef={sourcesBackHandlerRef} />
             )}
-            {homeTab === 'profile' && <MobileProfileView isDark={theme.isDark} />}
+            {homeTab === 'profile' && (
+              <MobileProfileView isDark={theme.isDark} focusAiSettingsNonce={focusAiSettingsNonce} />
+            )}
           </div>
 
           <nav

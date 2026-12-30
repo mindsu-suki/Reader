@@ -2,7 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookPlus,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Compass,
   Link2,
   Loader2,
@@ -14,9 +16,10 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { api } from '../../services/api';
+import { api, isTauriRuntime } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
-import { LegadoShelfItem, SearchResultItem } from '../../types/reader';
+import { AiBookRecommendation, LegadoShelfItem, SearchResultItem } from '../../types/reader';
+import { isAiConfigured } from '../../utils/aiHelpers';
 import { BookCover } from '../components/BookCover';
 import { getAppChromeColors } from '../mobileThemes';
 
@@ -85,6 +88,7 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
   const [activeTab, setActiveTab] = useState<DiscoverSubTab>(initialSubTab ?? 'search');
   const mountedRef = useRef(true);
   const searchSeqRef = useRef(0);
+  const aiRecSeqRef = useRef(0);
   const legadoSeqRef = useRef(0);
 
   useEffect(() => {
@@ -92,6 +96,7 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
     return () => {
       mountedRef.current = false;
       searchSeqRef.current += 1;
+      aiRecSeqRef.current += 1;
       legadoSeqRef.current += 1;
     };
   }, []);
@@ -145,6 +150,51 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
         setSearching(false);
       }
     }
+  };
+
+  // --- AI Recommendations state ---
+  const [aiRecs, setAiRecs] = useState<AiBookRecommendation[]>([]);
+  const [aiRecLoading, setAiRecLoading] = useState(false);
+  const [aiRecError, setAiRecError] = useState<string | null>(null);
+  const [aiRecExpandedWithResults, setAiRecExpandedWithResults] = useState(false);
+  const aiReady = useMemo(() => isAiConfigured(settings), [settings]);
+
+  const handleFetchAiRecs = async () => {
+    if (aiRecLoading) return;
+    if (isTauriRuntime() && !aiReady) {
+      setAiRecError('尚未配置 AI 网关，请先前往「我的 → AI 伴读与网关设置」完成配置。');
+      return;
+    }
+    const seq = ++aiRecSeqRef.current;
+    setAiRecLoading(true);
+    setAiRecError(null);
+    setAiRecExpandedWithResults(true);
+    try {
+      const res = await api.aiRecommendBooks();
+      if (!mountedRef.current || seq !== aiRecSeqRef.current) return;
+      setAiRecs(res.recommendations);
+      void useReaderStore.getState().refreshAiUsage();
+      if (res.recommendations.length === 0) {
+        setAiRecError('暂时没有生成合适的推荐，请稍后再试。');
+      }
+    } catch (err) {
+      if (!mountedRef.current || seq !== aiRecSeqRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setAiRecError(msg);
+    } finally {
+      if (mountedRef.current && seq === aiRecSeqRef.current) {
+        setAiRecLoading(false);
+      }
+    }
+  };
+
+  const handleTapRecommendation = (rec: AiBookRecommendation) => {
+    if (searching) return;
+    const title = rec.title.trim();
+    if (!title) return;
+    setKeyword(title);
+    setAiRecExpandedWithResults(false);
+    void runSearch(title, effectiveSourceId);
   };
 
   const handleSearchSubmit = (e: React.FormEvent) => {
@@ -453,6 +503,155 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
                 </button>
               </div>
             )}
+
+            {/* AI 猜我喜欢 */}
+            {(() => {
+              const showCompact = results.length > 0 || searching;
+              const isExpanded = !showCompact || aiRecExpandedWithResults;
+              return (
+                <section
+                  className="rounded-2xl border p-3.5 space-y-3 min-w-0"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
+                >
+                  <div className="flex items-start justify-between gap-2 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (showCompact) setAiRecExpandedWithResults((v) => !v);
+                      }}
+                      className={`min-w-0 flex-1 text-left ${showCompact ? 'cursor-pointer' : 'cursor-default'}`}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Sparkles className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
+                        <h2
+                          className="text-[13.5px] font-semibold truncate"
+                          style={{ color: c.text }}
+                        >
+                          AI 猜我喜欢
+                        </h2>
+                        {showCompact &&
+                          (aiRecExpandedWithResults ? (
+                            <ChevronUp className="w-3.5 h-3.5 shrink-0" style={{ color: c.muted }} />
+                          ) : (
+                            <ChevronDown
+                              className="w-3.5 h-3.5 shrink-0"
+                              style={{ color: c.muted }}
+                            />
+                          ))}
+                      </div>
+                      <p className="text-[11px] mt-0.5 truncate" style={{ color: c.muted }}>
+                        仅基于书架书名偏好推荐（&lt; 500 Token）
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleFetchAiRecs()}
+                      disabled={aiRecLoading}
+                      className="min-h-[34px] px-3 rounded-full text-[12px] font-semibold shrink-0 whitespace-nowrap inline-flex items-center gap-1 active:scale-95 transition-transform disabled:opacity-55"
+                      style={{
+                        backgroundColor: c.accentSoft,
+                        color: c.accent,
+                      }}
+                    >
+                      {aiRecLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span>{aiRecs.length > 0 ? '换一批' : '猜我喜欢'}</span>
+                    </button>
+                  </div>
+
+                  {isExpanded && (
+                    <>
+                      {aiRecError && (
+                        <div
+                          className="rounded-xl px-3 py-2 text-[12px] flex items-start gap-1.5 break-words"
+                          style={{
+                            backgroundColor: 'rgba(239, 68, 68, 0.1)',
+                            color: '#EF4444',
+                          }}
+                        >
+                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                          <span className="min-w-0 flex-1">{aiRecError}</span>
+                        </div>
+                      )}
+
+                      {aiRecLoading && aiRecs.length === 0 && (
+                        <div
+                          className="rounded-xl py-5 px-3 flex items-center justify-center gap-2 text-[12.5px]"
+                          style={{ backgroundColor: c.input, color: c.secondary }}
+                        >
+                          <Loader2
+                            className="w-4 h-4 animate-spin shrink-0"
+                            style={{ color: c.accent }}
+                          />
+                          <span>正在结合你的书架偏好精选书单…</span>
+                        </div>
+                      )}
+
+                      {aiRecs.length > 0 && (
+                        <div className="space-y-2">
+                          {aiRecs.map((rec, idx) => (
+                            <button
+                              key={`${rec.title}-${rec.author}-${idx}`}
+                              type="button"
+                              onClick={() => handleTapRecommendation(rec)}
+                              className="w-full text-left rounded-xl border p-3 space-y-1.5 min-w-0 active:scale-[0.99] transition-transform"
+                              style={{ backgroundColor: c.input, borderColor: c.border }}
+                            >
+                              <div className="flex items-center justify-between gap-2 min-w-0">
+                                <span
+                                  className="text-[13.5px] font-semibold truncate min-w-0"
+                                  style={{ color: c.text }}
+                                >
+                                  {rec.title}
+                                </span>
+                                {rec.author && (
+                                  <span
+                                    className="text-[11.5px] truncate max-w-[96px] shrink-0"
+                                    style={{ color: c.secondary }}
+                                  >
+                                    {rec.author}
+                                  </span>
+                                )}
+                              </div>
+
+                              {rec.tags.length > 0 && (
+                                <div className="flex flex-wrap gap-1">
+                                  {rec.tags.slice(0, 4).map((tag, tagIdx) => (
+                                    <span
+                                      key={`${tag}-${tagIdx}`}
+                                      className="text-[10px] font-medium px-1.5 py-0.5 rounded"
+                                      style={{
+                                        backgroundColor: c.accentSoft,
+                                        color: c.accent,
+                                      }}
+                                    >
+                                      {tag}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+
+                              {rec.reason && (
+                                <p
+                                  className="text-[11.5px] leading-snug line-clamp-2 break-words"
+                                  style={{ color: c.secondary }}
+                                >
+                                  {rec.reason}
+                                </p>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </section>
+              );
+            })()}
 
             {/* Hot Searches (when results empty) */}
             {results.length === 0 && !searching && (

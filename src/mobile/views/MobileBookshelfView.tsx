@@ -8,6 +8,7 @@ import {
   Loader2,
   Plus,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   Wifi,
@@ -55,6 +56,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
 
   const books = useReaderStore((s) => s.books);
   const activeBookId = useReaderStore((s) => s.activeBookId);
+  const memoryCountsByBook = useReaderStore((s) => s.memoryCountsByBook);
   const importLocalBrowserFile = useReaderStore((s) => s.importLocalBrowserFile);
   const deleteBooks = useReaderStore((s) => s.deleteBooks);
 
@@ -207,6 +209,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
   };
 
   const heroProgress = heroBook ? computeBookProgressPct(heroBook) : null;
+  const heroMemoryCount = heroBook ? (memoryCountsByBook[heroBook.id] ?? 0) : 0;
   const heroChapterDisplay =
     heroBook && heroProgress
       ? heroBook.totalChapters > 0
@@ -362,10 +365,23 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
                   </div>
 
                   <div className="mt-2.5 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] truncate" style={{ color: c.muted }}>
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <span className="text-[11px] truncate min-w-0" style={{ color: c.muted }}>
                         {heroChapterDisplay}
                       </span>
+                      {heroMemoryCount > 0 && (
+                        <span
+                          className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded-full shrink-0 whitespace-nowrap"
+                          style={{
+                            backgroundColor: c.accentSoft,
+                            color: c.accent,
+                          }}
+                          title={`已沉淀 ${heroMemoryCount} 章 AI 记忆`}
+                        >
+                          <Sparkles className="w-2.5 h-2.5 shrink-0" />
+                          <span>已记忆 {heroMemoryCount} 章</span>
+                        </span>
+                      )}
                     </div>
                     <div
                       className="w-full h-1.5 rounded-full overflow-hidden"
@@ -412,6 +428,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
         <div className="grid grid-cols-3 gap-x-3 gap-y-4">
           {books.map((book) => {
             const progress = computeBookProgressPct(book);
+            const memoryCount = memoryCountsByBook[book.id] ?? 0;
             const isDemo = book.id === DEMO_BOOK_ID;
             const isSelected = selectedIds.has(book.id);
 
@@ -472,11 +489,20 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
                 >
                   {book.title}
                 </div>
-                <div
-                  className="mt-0.5 text-[11px] truncate"
-                  style={{ color: c.muted }}
-                >
-                  {progress.started ? `已读 ${progress.pct}%` : '未开始'}
+                <div className="mt-0.5 flex items-center justify-between gap-1 min-w-0">
+                  <span className="text-[11px] truncate min-w-0" style={{ color: c.muted }}>
+                    {progress.started ? `已读 ${progress.pct}%` : '未开始'}
+                  </span>
+                  {memoryCount > 0 && (
+                    <span
+                      className="inline-flex items-center gap-0.5 text-[10px] font-medium shrink-0 whitespace-nowrap"
+                      style={{ color: c.accent }}
+                      title={`已沉淀 ${memoryCount} 章 AI 记忆`}
+                    >
+                      <Sparkles className="w-2.5 h-2.5 shrink-0" />
+                      <span>{memoryCount}</span>
+                    </span>
+                  )}
                 </div>
               </button>
             );

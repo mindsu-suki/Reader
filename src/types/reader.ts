@@ -183,6 +183,15 @@ export interface AppSettings {
   proxyUrl: string;
   legadoServerUrl: string;
   activeBookId?: string | null;
+  aiBaseUrl: string;
+  aiApiKey: string;
+  aiModel: string;
+  aiMemoryModel: string;
+  aiAutoMemoryEnabled: boolean;
+  aiAutoMemoryBatchSize: number;
+  aiDailyCallLimit: number;
+  aiMaxContextChars: number;
+  aiTemperature: number;
 }
 
 export interface AppBootstrap {
@@ -190,4 +199,157 @@ export interface AppBootstrap {
   books: BookMeta[];
   sources: BookSource[];
   dataDir: string;
+}
+
+export interface AiProviderPreset {
+  id: string;
+  label: string;
+  baseUrl: string;
+  defaultModel: string;
+  defaultMemoryModel: string;
+  note: string;
+  requiresKey: boolean;
+}
+
+export interface AiUsageStats {
+  date: string;
+  todayCalls: number;
+  todayPromptTokens: number;
+  todayCompletionTokens: number;
+  totalCalls: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+}
+
+export interface AiModelInfo {
+  id: string;
+  displayName: string;
+  ownedBy: string;
+}
+
+export interface AiTestResult {
+  ok: boolean;
+  latencyMs: number;
+  model: string;
+  reply: string;
+  usage: AiUsageStats;
+}
+
+export interface RagCitation {
+  chapterIndex: number;
+  chapterTitle: string;
+  snippet: string;
+  score: number;
+}
+
+export interface ChapterMemoryEntry {
+  chapterIndex: number;
+  chapterTitle: string;
+  summary: string;
+  keyEvents: string[];
+  charactersMentioned: string[];
+  updatedAt: string;
+}
+
+export interface MemoryCharacter {
+  name: string;
+  aliases: string[];
+  role: string;
+  status: string;
+  firstChapter: number;
+  lastChapter: number;
+}
+
+export interface MemoryFaction {
+  name: string;
+  description: string;
+  lastChapter: number;
+}
+
+export interface MemoryClue {
+  title: string;
+  detail: string;
+  status: string;
+  firstChapter: number;
+  lastChapter: number;
+}
+
+export interface BookAiMemory {
+  bookId: string;
+  updatedAt: string;
+  chapters: Record<string, ChapterMemoryEntry>;
+  characters: MemoryCharacter[];
+  factions: MemoryFaction[];
+  clues: MemoryClue[];
+}
+
+export interface BookMemoryIndex {
+  bookId: string;
+  memorizedChapters: number[];
+  totalMemorized: number;
+  charactersCount: number;
+  cluesCount: number;
+  updatedAt: string;
+}
+
+export interface AiMemorySyncResult {
+  syncedChapters: number[];
+  index: BookMemoryIndex;
+  memory: BookAiMemory;
+  usage: AiUsageStats;
+}
+
+export interface AiChatTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AiAskResponse {
+  answer: string;
+  citations: RagCitation[];
+  usedMemoryChapters: number;
+  usage: AiUsageStats;
+}
+
+export interface AiChapterSummaryResult {
+  chapterIndex: number;
+  chapterTitle: string;
+  summary: string;
+  keyEvents: string[];
+  fromCache: boolean;
+  usage: AiUsageStats;
+}
+
+export interface AiTextResult {
+  content: string;
+  fromCache: boolean;
+  usage: AiUsageStats;
+}
+
+export interface AiRefineResult {
+  chapter: ChapterContent;
+  usage: AiUsageStats;
+}
+
+export interface AiGeneratedSourceRules {
+  bookNameRule: string;
+  bookUrlRule: string;
+  bookAuthorRule: string;
+  chapterTitleRule: string;
+  chapterUrlRule: string;
+  contentRule: string;
+  explanation: string;
+  usage: AiUsageStats;
+}
+
+export interface AiBookRecommendation {
+  title: string;
+  author: string;
+  reason: string;
+  tags: string[];
+}
+
+export interface AiRecommendResult {
+  recommendations: AiBookRecommendation[];
+  usage: AiUsageStats;
 }
