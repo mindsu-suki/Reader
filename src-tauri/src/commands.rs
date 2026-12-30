@@ -1,10 +1,13 @@
-use std::fs;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri::menu::MenuItem;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tokio::sync::Semaphore;
 
 use crate::books::epub::parse_epub_file;
 use crate::books::txt::{build_chapter_content, parse_txt_file};
@@ -12,27 +15,61 @@ use crate::crawler::engine::{
     check_source_health, fetch_online_chapter_content, fetch_online_chapters, search_all_sources,
     test_rule_on_url,
 };
-use crate::crawler::http::{build_client, fetch_get};
+use crate::crawler::http::{build_client, fetch_get, validate_public_http_url};
 use crate::crawler::presets::{builtin_presets, parse_import_sources};
 use crate::crawler::smart_extract::smart_extract_toc;
 use crate::legado::{
-    fetch_legado_bookshelf, fetch_legado_chapters, fetch_legado_content, sync_legado_progress,
-    LegadoShelfItem,
+    fetch_legado_bookshelf, fetch_legado_chapters, fetch_legado_content, normalize_server_url,
+    sync_legado_progress, LegadoShelfItem,
 };
 use crate::models::{
     AppBootstrap, AppSettings, BookKind, BookMeta, BookSource, Bookmark, ChapterContent,
     ChapterMeta, RuleTestPreview, SearchResultItem, SourceHealthResult, TextSearchHit,
 };
 use crate::storage::{
-    demo_chapter_content, demo_chapters_meta, pick_disguise_filename, stable_id, Storage,
+    demo_chapter_content, demo_chapters_meta, pick_disguise_filename, stable_id, validate_book_id,
+    write_text_atomic, Storage,
 };
+
+const MAX_HEALTH_CONCURRENCY: usize = 8;
+
+pub fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn sanitize_scroll_ratio(ratio: f64) -> f64 {
+    if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn normalize_local_path_key(path: &str) -> String {
+    if cfg!(windows) {
+        path.trim().replace('\\', "/").to_ascii_lowercase()
+    } else {
+        path.trim().to_string()
+    }
+}
+
+fn format_tray_toggle_label(boss_hotkey: &str) -> String {
+    if boss_hotkey.trim().is_empty() {
+        "显示 / 隐藏悬浮窗".to_string()
+    } else {
+        format!("显示 / 隐藏悬浮窗 ({})", boss_hotkey.trim())
+    }
+}
 
 pub struct AppState {
     pub storage: Storage,
     pub settings: Mutex<AppSettings>,
-    pub books: Mutex<Vec<BookMeta>>,
+    pub books: Arc<Mutex<Vec<BookMeta>>>,
     pub sources: Mutex<Vec<BookSource>>,
     pub boss_shortcut_paused: AtomicBool,
+    pub tray_toggle_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    pub pending_panel_tab: Mutex<Option<String>>,
+    pub legado_sync_seq: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl AppState {
@@ -44,11 +81,26 @@ impl AppState {
         Self {
             storage,
             settings: Mutex::new(settings),
-            books: Mutex::new(books),
+            books: Arc::new(Mutex::new(books)),
             sources: Mutex::new(sources),
             boss_shortcut_paused: AtomicBool::new(false),
+            tray_toggle_item: Mutex::new(None),
+            pending_panel_tab: Mutex::new(None),
+            legado_sync_seq: Arc::new(Mutex::new(HashMap::new())),
         }
     }
+}
+
+pub fn resume_boss_shortcut_if_paused(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if state.boss_shortcut_paused.swap(false, Ordering::SeqCst) {
+        let hotkey = lock_unpoisoned(&state.settings).boss_hotkey.clone();
+        if let Err(err) = register_boss_shortcut(app, &hotkey) {
+            state.boss_shortcut_paused.store(true, Ordering::SeqCst);
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 pub fn toggle_main_window(app: &AppHandle) {
@@ -59,6 +111,7 @@ pub fn toggle_main_window(app: &AppHandle) {
             let _ = app.emit_to("main", "reader:hidden", ());
             let _ = win.hide();
             if let Some(panel) = app.get_webview_window("panel") {
+                let _ = resume_boss_shortcut_if_paused(app);
                 let _ = panel.hide();
             }
         } else {
@@ -70,7 +123,13 @@ pub fn toggle_main_window(app: &AppHandle) {
 }
 
 #[tauri::command]
-pub async fn open_panel_window(app: AppHandle, tab: String) -> Result<(), String> {
+pub async fn open_panel_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tab: String,
+) -> Result<(), String> {
+    *lock_unpoisoned(&state.pending_panel_tab) = Some(tab.clone());
+
     if let Some(panel) = app.get_webview_window("panel") {
         let _ = app.emit_to("panel", "panel:switch-tab", &tab);
         let _ = panel.unminimize();
@@ -101,6 +160,11 @@ pub async fn open_panel_window(app: AppHandle, tab: String) -> Result<(), String
 }
 
 #[tauri::command]
+pub fn consume_pending_panel_tab(state: State<'_, AppState>) -> Option<String> {
+    lock_unpoisoned(&state.pending_panel_tab).take()
+}
+
+#[tauri::command]
 pub fn navigate_main_window(
     app: AppHandle,
     book_id: String,
@@ -110,7 +174,7 @@ pub fn navigate_main_window(
     let payload = serde_json::json!({
         "bookId": book_id,
         "chapterIndex": chapter_index,
-        "scrollRatio": scroll_ratio,
+        "scrollRatio": scroll_ratio.map(sanitize_scroll_ratio),
     });
     let _ = app.emit_to("main", "sync:navigate", payload);
     Ok(())
@@ -134,6 +198,11 @@ pub fn normalize_global_shortcut(raw: &str) -> String {
                 ";" => "Semicolon",
                 "'" => "Quote",
                 "\\" => "Backslash",
+                "NumpadAdd" => "NumpadAdd",
+                "NumpadSubtract" => "NumpadSubtract",
+                "NumpadMultiply" => "NumpadMultiply",
+                "NumpadDivide" => "NumpadDivide",
+                "NumpadDecimal" => "NumpadDecimal",
                 _ => t,
             }
         })
@@ -143,9 +212,15 @@ pub fn normalize_global_shortcut(raw: &str) -> String {
 }
 
 pub fn register_boss_shortcut(app: &AppHandle, hotkey: &str) -> Result<(), String> {
+    let normalized = normalize_global_shortcut(hotkey);
+    if !normalized.is_empty() {
+        // Validate BEFORE unregistering the currently working shortcut
+        Shortcut::from_str(&normalized)
+            .map_err(|e| format!("无效的全局老板键 ({hotkey}): {e}"))?;
+    }
+
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
-    let normalized = normalize_global_shortcut(hotkey);
     if normalized.is_empty() {
         return Ok(());
     }
@@ -167,19 +242,16 @@ pub fn set_boss_shortcut_paused(
         state.boss_shortcut_paused.store(true, Ordering::SeqCst);
         let _ = app.global_shortcut().unregister_all();
         Ok(())
-    } else if state.boss_shortcut_paused.swap(false, Ordering::SeqCst) {
-        let hotkey = state.settings.lock().unwrap().boss_hotkey.clone();
-        register_boss_shortcut(&app, &hotkey)
     } else {
-        Ok(())
+        resume_boss_shortcut_if_paused(&app)
     }
 }
 
 #[tauri::command]
 pub fn bootstrap_app(state: State<'_, AppState>) -> Result<AppBootstrap, String> {
-    let settings = state.settings.lock().unwrap().clone();
-    let books = state.books.lock().unwrap().clone();
-    let sources = state.sources.lock().unwrap().clone();
+    let settings = lock_unpoisoned(&state.settings).clone();
+    let books = lock_unpoisoned(&state.books).clone();
+    let sources = lock_unpoisoned(&state.sources).clone();
     Ok(AppBootstrap {
         settings,
         books,
@@ -191,25 +263,45 @@ pub fn bootstrap_app(state: State<'_, AppState>) -> Result<AppBootstrap, String>
 #[tauri::command]
 pub fn save_settings(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<(), String> {
-    let old_hotkey = state.settings.lock().unwrap().boss_hotkey.clone();
+    let old_hotkey = lock_unpoisoned(&state.settings).boss_hotkey.clone();
     let new_hotkey = settings.boss_hotkey.clone();
+    let hotkey_changed = old_hotkey != new_hotkey;
 
-    if old_hotkey != new_hotkey {
+    if hotkey_changed {
         state.boss_shortcut_paused.store(false, Ordering::SeqCst);
         if let Err(err) = register_boss_shortcut(&app, &new_hotkey) {
             let _ = register_boss_shortcut(&app, &old_hotkey);
-            let current = state.settings.lock().unwrap().clone();
-            let _ = app.emit("sync:settings", &current);
             return Err(err);
         }
     }
 
-    *state.settings.lock().unwrap() = settings.clone();
-    state.storage.save_settings(&settings)?;
-    let _ = app.emit("sync:settings", &settings);
+    // Persist to disk BEFORE committing in-memory state
+    if let Err(err) = state.storage.save_settings(&settings) {
+        if hotkey_changed {
+            let _ = register_boss_shortcut(&app, &old_hotkey);
+        }
+        return Err(err);
+    }
+
+    *lock_unpoisoned(&state.settings) = settings.clone();
+
+    if hotkey_changed {
+        if let Some(item) = lock_unpoisoned(&state.tray_toggle_item).as_ref() {
+            let _ = item.set_text(format_tray_toggle_label(&new_hotkey));
+        }
+    }
+
+    // Emit only to the OTHER window to prevent stale echoes overwriting rapid local adjustments
+    let target = if window.label() == "main" {
+        "panel"
+    } else {
+        "main"
+    };
+    let _ = app.emit_to(target, "sync:settings", &settings);
     Ok(())
 }
 
@@ -233,7 +325,7 @@ pub fn import_local_book(
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
 
-    let settings = state.settings.lock().unwrap().clone();
+    let settings = lock_unpoisoned(&state.settings).clone();
     let (kind, parsed) = match ext.as_str() {
         "txt" => (
             BookKind::Txt,
@@ -255,23 +347,28 @@ pub fn import_local_book(
         _ => return Err(format!("暂不支持的文件格式: .{ext}（支持 .txt / .epub）")),
     };
 
-    let book_id = format!("local-{}", stable_id(&path));
+    let book_id = format!("local-{}", stable_id(&normalize_local_path_key(&path)));
     let total_chapters = parsed.chapters.len();
 
     let mut chapter_metas = Vec::with_capacity(total_chapters);
-    for (meta, paras) in parsed.chapters {
-        let content = build_chapter_content(&book_id, &meta, paras);
+    for ch in parsed.chapters {
+        let meta = ch.meta.clone();
+        let content = build_chapter_content(&book_id, ch);
         state.storage.save_cached_chapter(&content)?;
         chapter_metas.push(meta);
     }
     state.storage.save_chapters_meta(&book_id, &chapter_metas)?;
 
     let now = chrono::Local::now().to_rfc3339();
-    let mut books = state.books.lock().unwrap();
+    let mut books = lock_unpoisoned(&state.books);
     let book_meta = if let Some(existing) = books.iter_mut().find(|b| b.id == book_id) {
         existing.title = parsed.title;
         existing.author = parsed.author;
         existing.total_chapters = total_chapters;
+        existing.current_chapter = existing
+            .current_chapter
+            .min(total_chapters.saturating_sub(1));
+        existing.path_or_url = path;
         existing.last_read_at = now;
         existing.clone()
     } else {
@@ -308,24 +405,28 @@ pub async fn add_online_book(
     author: String,
     book_url: String,
 ) -> Result<BookMeta, String> {
+    validate_public_http_url(&book_url)?;
     let source = {
-        let sources = state.sources.lock().unwrap();
+        let sources = lock_unpoisoned(&state.sources);
         sources
             .iter()
             .find(|s| s.id == source_id)
             .cloned()
             .ok_or_else(|| "未找到对应的书源".to_string())?
     };
-    let proxy = state.settings.lock().unwrap().proxy_url.clone();
+    let proxy = lock_unpoisoned(&state.settings).proxy_url.clone();
 
     let chapters = fetch_online_chapters(&source, &book_url, &proxy).await?;
     let book_id = format!("ol-{}", stable_id(&format!("{}-{}", source.id, book_url)));
     state.storage.save_chapters_meta(&book_id, &chapters)?;
 
     let now = chrono::Local::now().to_rfc3339();
-    let mut books = state.books.lock().unwrap();
+    let mut books = lock_unpoisoned(&state.books);
     let book_meta = if let Some(existing) = books.iter_mut().find(|b| b.id == book_id) {
         existing.total_chapters = chapters.len();
+        existing.current_chapter = existing
+            .current_chapter
+            .min(chapters.len().saturating_sub(1));
         existing.last_read_at = now;
         existing.clone()
     } else {
@@ -359,11 +460,9 @@ pub async fn add_smart_url_book(
     state: State<'_, AppState>,
     toc_url: String,
 ) -> Result<BookMeta, String> {
-    let url = toc_url.trim().to_string();
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err("请输入以 http:// 或 https:// 开头的小说目录页 URL".into());
-    }
-    let proxy = state.settings.lock().unwrap().proxy_url.clone();
+    let parsed_url = validate_public_http_url(&toc_url)?;
+    let url = parsed_url.to_string();
+    let proxy = lock_unpoisoned(&state.settings).proxy_url.clone();
     let client = build_client(&proxy, 15)?;
     let resp = fetch_get(&client, &url, None, "auto").await?;
     let smart = smart_extract_toc(&resp.html, &resp.final_url)?;
@@ -372,9 +471,12 @@ pub async fn add_smart_url_book(
     state.storage.save_chapters_meta(&book_id, &smart.chapters)?;
 
     let now = chrono::Local::now().to_rfc3339();
-    let mut books = state.books.lock().unwrap();
+    let mut books = lock_unpoisoned(&state.books);
     let book_meta = if let Some(existing) = books.iter_mut().find(|b| b.id == book_id) {
         existing.total_chapters = smart.chapters.len();
+        existing.current_chapter = existing
+            .current_chapter
+            .min(smart.chapters.len().saturating_sub(1));
         existing.last_read_at = now;
         existing.clone()
     } else {
@@ -410,6 +512,7 @@ pub fn get_book_chapters(
     if book_id == "demo-guide" {
         return Ok(demo_chapters_meta());
     }
+    validate_book_id(&book_id)?;
     state
         .storage
         .load_chapters_meta(&book_id)
@@ -418,27 +521,28 @@ pub fn get_book_chapters(
 
 #[tauri::command]
 pub async fn refresh_book_chapters(
+    app: AppHandle,
     state: State<'_, AppState>,
     book_id: String,
 ) -> Result<Vec<ChapterMeta>, String> {
+    if book_id != "demo-guide" {
+        validate_book_id(&book_id)?;
+    }
     let book = {
-        let books = state.books.lock().unwrap();
+        let books = lock_unpoisoned(&state.books);
         books
             .iter()
             .find(|b| b.id == book_id)
             .cloned()
             .ok_or_else(|| "书籍不存在".to_string())?
     };
-    let proxy = state.settings.lock().unwrap().proxy_url.clone();
+    let proxy = lock_unpoisoned(&state.settings).proxy_url.clone();
 
     let chapters = match book.kind {
         BookKind::Demo => demo_chapters_meta(),
         BookKind::Online => {
             let sid = book.source_id.clone().unwrap_or_default();
-            let src = state
-                .sources
-                .lock()
-                .unwrap()
+            let src = lock_unpoisoned(&state.sources)
                 .iter()
                 .find(|s| s.id == sid)
                 .cloned()
@@ -446,6 +550,7 @@ pub async fn refresh_book_chapters(
             fetch_online_chapters(&src, &book.path_or_url, &proxy).await?
         }
         BookKind::SmartUrl => {
+            validate_public_http_url(&book.path_or_url)?;
             let client = build_client(&proxy, 15)?;
             let resp = fetch_get(&client, &book.path_or_url, None, "auto").await?;
             smart_extract_toc(&resp.html, &resp.final_url)?.chapters
@@ -454,7 +559,8 @@ pub async fn refresh_book_chapters(
             let server = book
                 .legado_server
                 .clone()
-                .unwrap_or_else(|| state.settings.lock().unwrap().legado_server_url.clone());
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| lock_unpoisoned(&state.settings).legado_server_url.clone());
             fetch_legado_chapters(&server, &book.path_or_url, &proxy).await?
         }
         BookKind::Txt | BookKind::Epub => {
@@ -466,13 +572,16 @@ pub async fn refresh_book_chapters(
     };
 
     state.storage.save_chapters_meta(&book_id, &chapters)?;
-    {
-        let mut books = state.books.lock().unwrap();
+    let snapshot = {
+        let mut books = lock_unpoisoned(&state.books);
         if let Some(b) = books.iter_mut().find(|b| b.id == book_id) {
             b.total_chapters = chapters.len();
+            b.current_chapter = b.current_chapter.min(chapters.len().saturating_sub(1));
         }
         let _ = state.storage.save_books(&books);
-    }
+        books.clone()
+    };
+    let _ = app.emit("sync:books", snapshot);
     Ok(chapters)
 }
 
@@ -484,8 +593,12 @@ pub async fn get_chapter_content(
     force_refresh: Option<bool>,
 ) -> Result<ChapterContent, String> {
     if book_id == "demo-guide" {
+        if chapter_index >= 3 {
+            return Err(format!("章节索引越界: {chapter_index}"));
+        }
         return Ok(demo_chapter_content(chapter_index));
     }
+    validate_book_id(&book_id)?;
 
     let force = force_refresh.unwrap_or(false);
     if !force {
@@ -496,7 +609,7 @@ pub async fn get_chapter_content(
     }
 
     let book = {
-        let books = state.books.lock().unwrap();
+        let books = lock_unpoisoned(&state.books);
         books
             .iter()
             .find(|b| b.id == book_id)
@@ -513,14 +626,11 @@ pub async fn get_chapter_content(
         .cloned()
         .ok_or_else(|| format!("章节索引越界: {chapter_index}"))?;
 
-    let settings = state.settings.lock().unwrap().clone();
+    let settings = lock_unpoisoned(&state.settings).clone();
     let content = match book.kind {
         BookKind::Online => {
             let sid = book.source_id.clone().unwrap_or_default();
-            let src = state
-                .sources
-                .lock()
-                .unwrap()
+            let src = lock_unpoisoned(&state.sources)
                 .iter()
                 .find(|s| s.id == sid)
                 .cloned();
@@ -549,6 +659,7 @@ pub async fn get_chapter_content(
             let server = book
                 .legado_server
                 .clone()
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| settings.legado_server_url.clone());
             fetch_legado_content(
                 &server,
@@ -574,18 +685,21 @@ pub async fn get_chapter_content(
 /// Silently prefetch the next chapter in background for zero-latency turning on Biquge sites.
 fn spawn_prefetch_next(state: &State<'_, AppState>, book_id: &str, current_index: usize) {
     let next_index = current_index + 1;
-    if state.storage.load_cached_chapter(book_id, next_index).is_some() {
+    if state.storage.has_cached_chapter(book_id, next_index) {
         return;
     }
 
     let book = {
-        let books = state.books.lock().unwrap();
+        let books = lock_unpoisoned(&state.books);
         books.iter().find(|b| b.id == book_id).cloned()
     };
     let Some(book) = book else {
         return;
     };
-    if !matches!(book.kind, BookKind::Online | BookKind::SmartUrl | BookKind::Legado) {
+    if !matches!(
+        book.kind,
+        BookKind::Online | BookKind::SmartUrl | BookKind::Legado
+    ) {
         return;
     }
 
@@ -597,12 +711,10 @@ fn spawn_prefetch_next(state: &State<'_, AppState>, book_id: &str, current_index
     };
 
     let storage = state.storage.clone();
-    let settings = state.settings.lock().unwrap().clone();
+    let books_arc = Arc::clone(&state.books);
+    let settings = lock_unpoisoned(&state.settings).clone();
     let source = book.source_id.as_ref().and_then(|sid| {
-        state
-            .sources
-            .lock()
-            .unwrap()
+        lock_unpoisoned(&state.sources)
             .iter()
             .find(|s| &s.id == sid)
             .cloned()
@@ -637,6 +749,7 @@ fn spawn_prefetch_next(state: &State<'_, AppState>, book_id: &str, current_index
                 let server = book
                     .legado_server
                     .clone()
+                    .filter(|s| !s.trim().is_empty())
                     .unwrap_or(settings.legado_server_url);
                 fetch_legado_content(
                     &server,
@@ -652,7 +765,13 @@ fn spawn_prefetch_next(state: &State<'_, AppState>, book_id: &str, current_index
             _ => return,
         };
         if let Ok(content) = res {
-            let _ = storage.save_cached_chapter(&content);
+            // Do not resurrect cache if the user deleted this book while prefetch was in flight
+            let still_exists = lock_unpoisoned(&books_arc)
+                .iter()
+                .any(|b| b.id == book_id_owned);
+            if still_exists {
+                let _ = storage.save_cached_chapter(&content);
+            }
         }
     });
 }
@@ -666,24 +785,31 @@ pub async fn update_book_progress(
     scroll_ratio: f64,
     chapter_title: Option<String>,
 ) -> Result<(), String> {
-    let clamped = scroll_ratio.clamp(0.0, 1.0);
-    let legado_sync_info = {
-        let mut books = state.books.lock().unwrap();
-        let mut sync = None;
-        if let Some(b) = books.iter_mut().find(|b| b.id == book_id) {
-            b.current_chapter = chapter_index;
-            b.scroll_ratio = clamped;
-            b.last_read_at = chrono::Local::now().to_rfc3339();
-            if b.kind == BookKind::Legado {
-                sync = Some((
-                    b.legado_server.clone(),
-                    b.title.clone(),
-                    b.author.clone(),
-                ));
-            }
-        }
+    let clamped = sanitize_scroll_ratio(scroll_ratio);
+    let (resolved_chapter, legado_sync_info) = {
+        let mut books = lock_unpoisoned(&state.books);
+        let Some(b) = books.iter_mut().find(|b| b.id == book_id) else {
+            return Ok(());
+        };
+        let resolved_ch = if b.total_chapters > 0 {
+            chapter_index.min(b.total_chapters - 1)
+        } else {
+            0
+        };
+        b.current_chapter = resolved_ch;
+        b.scroll_ratio = clamped;
+        b.last_read_at = chrono::Local::now().to_rfc3339();
+        let sync = if b.kind == BookKind::Legado {
+            Some((
+                b.legado_server.clone().filter(|s| !s.trim().is_empty()),
+                b.title.clone(),
+                b.author.clone(),
+            ))
+        } else {
+            None
+        };
         state.storage.save_books(&books)?;
-        sync
+        (resolved_ch, sync)
     };
 
     let _ = app.emit_to(
@@ -691,24 +817,38 @@ pub async fn update_book_progress(
         "sync:progress",
         serde_json::json!({
             "bookId": book_id,
-            "chapterIndex": chapter_index,
+            "chapterIndex": resolved_chapter,
             "scrollRatio": clamped,
         }),
     );
 
     if let Some((srv_opt, name, author)) = legado_sync_info {
-        let settings = state.settings.lock().unwrap().clone();
+        let settings = lock_unpoisoned(&state.settings).clone();
         let srv = srv_opt.unwrap_or(settings.legado_server_url);
         let ch_title = chapter_title.unwrap_or_default();
-        let _ = sync_legado_progress(
-            &srv,
-            &name,
-            &author,
-            chapter_index,
-            &ch_title,
-            &settings.proxy_url,
-        )
-        .await;
+        let seq_map = Arc::clone(&state.legado_sync_seq);
+        let my_seq = {
+            let mut map = lock_unpoisoned(&seq_map);
+            let entry = map.entry(book_id.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let bid = book_id.clone();
+        tokio::spawn(async move {
+            // Skip stale sync before issuing HTTP request
+            if lock_unpoisoned(&seq_map).get(&bid).copied() != Some(my_seq) {
+                return;
+            }
+            let _ = sync_legado_progress(
+                &srv,
+                &name,
+                &author,
+                resolved_chapter,
+                &ch_title,
+                &settings.proxy_url,
+            )
+            .await;
+        });
     }
     Ok(())
 }
@@ -719,10 +859,11 @@ pub fn update_book_disguise_name(
     book_id: String,
     disguise_filename: String,
 ) -> Result<(), String> {
-    let mut books = state.books.lock().unwrap();
-    if let Some(b) = books.iter_mut().find(|b| b.id == book_id) {
-        b.disguise_filename = disguise_filename.trim().to_string();
-    }
+    let mut books = lock_unpoisoned(&state.books);
+    let Some(b) = books.iter_mut().find(|b| b.id == book_id) else {
+        return Err("书籍不存在".to_string());
+    };
+    b.disguise_filename = disguise_filename.trim().to_string();
     state.storage.save_books(&books)
 }
 
@@ -741,14 +882,15 @@ pub fn add_bookmark(
         id: stable_id(&format!("{book_id}-{chapter_index}-{now}")),
         chapter_index,
         chapter_title,
-        scroll_ratio,
+        scroll_ratio: sanitize_scroll_ratio(scroll_ratio),
         snippet,
         created_at: now,
     };
-    let mut books = state.books.lock().unwrap();
-    if let Some(b) = books.iter_mut().find(|b| b.id == book_id) {
-        b.bookmarks.insert(0, bm.clone());
-    }
+    let mut books = lock_unpoisoned(&state.books);
+    let Some(b) = books.iter_mut().find(|b| b.id == book_id) else {
+        return Err("书籍不存在".to_string());
+    };
+    b.bookmarks.insert(0, bm.clone());
     state.storage.save_books(&books)?;
     let _ = app.emit("sync:books", books.clone());
     Ok(bm)
@@ -761,9 +903,14 @@ pub fn remove_bookmark(
     book_id: String,
     bookmark_id: String,
 ) -> Result<(), String> {
-    let mut books = state.books.lock().unwrap();
-    if let Some(b) = books.iter_mut().find(|b| b.id == book_id) {
-        b.bookmarks.retain(|m| m.id != bookmark_id);
+    let mut books = lock_unpoisoned(&state.books);
+    let Some(b) = books.iter_mut().find(|b| b.id == book_id) else {
+        return Err("书籍不存在".to_string());
+    };
+    let before = b.bookmarks.len();
+    b.bookmarks.retain(|m| m.id != bookmark_id);
+    if b.bookmarks.len() == before {
+        return Err("书签不存在".to_string());
     }
     state.storage.save_books(&books)?;
     let _ = app.emit("sync:books", books.clone());
@@ -772,8 +919,11 @@ pub fn remove_bookmark(
 
 #[tauri::command]
 pub fn remove_book(app: AppHandle, state: State<'_, AppState>, book_id: String) -> Result<(), String> {
+    if book_id != "demo-guide" {
+        validate_book_id(&book_id)?;
+    }
     let snapshot = {
-        let mut books = state.books.lock().unwrap();
+        let mut books = lock_unpoisoned(&state.books);
         books.retain(|b| b.id != book_id);
         state.storage.save_books(&books)?;
         books.clone()
@@ -789,6 +939,9 @@ pub fn export_book_txt(
     book_id: String,
     target_path: String,
 ) -> Result<usize, String> {
+    if book_id != "demo-guide" {
+        validate_book_id(&book_id)?;
+    }
     let chapters = if book_id == "demo-guide" {
         demo_chapters_meta()
     } else {
@@ -818,7 +971,11 @@ pub fn export_book_txt(
             exported += 1;
         }
     }
-    fs::write(&target_path, out).map_err(|e| format!("写入导出文件失败: {e}"))?;
+    if exported == 0 {
+        return Err("没有可导出的已缓存章节，请先在线阅读缓存部分章节后再导出。".to_string());
+    }
+    write_text_atomic(&PathBuf::from(&target_path), &out)
+        .map_err(|e| format!("写入导出文件失败: {e}"))?;
     Ok(exported)
 }
 
@@ -832,6 +989,10 @@ pub fn search_in_book(
     if kw.is_empty() {
         return Ok(vec![]);
     }
+    if book_id != "demo-guide" {
+        validate_book_id(&book_id)?;
+    }
+    let kw_lower = kw.to_lowercase();
     let chapters = if book_id == "demo-guide" {
         demo_chapters_meta()
     } else {
@@ -849,8 +1010,19 @@ pub fn search_in_book(
             continue;
         };
         for para in &c.paragraphs {
-            if para.contains(kw) {
-                let snippet: String = para.chars().take(80).collect();
+            let para_lower = para.to_lowercase();
+            if let Some(byte_pos) = para_lower.find(&kw_lower) {
+                let match_char = para_lower[..byte_pos].chars().count();
+                let chars: Vec<char> = para.chars().collect();
+                let start = match_char.min(chars.len()).saturating_sub(24);
+                let end = (start + 80).min(chars.len());
+                let mut snippet: String = chars[start..end].iter().collect();
+                if start > 0 {
+                    snippet = format!("…{snippet}");
+                }
+                if end < chars.len() {
+                    snippet.push('…');
+                }
                 hits.push(TextSearchHit {
                     chapter_index: ch.index,
                     chapter_title: ch.title.clone(),
@@ -875,9 +1047,9 @@ pub async fn search_online_books(
     if keyword.trim().is_empty() {
         return Ok(vec![]);
     }
-    let sources = state.sources.lock().unwrap().clone();
-    let proxy = state.settings.lock().unwrap().proxy_url.clone();
-    Ok(search_all_sources(&sources, &keyword, source_id.as_deref(), &proxy).await)
+    let sources = lock_unpoisoned(&state.sources).clone();
+    let proxy = lock_unpoisoned(&state.settings).proxy_url.clone();
+    search_all_sources(&sources, &keyword, source_id.as_deref(), &proxy).await
 }
 
 #[tauri::command]
@@ -886,17 +1058,20 @@ pub fn save_book_sources(
     state: State<'_, AppState>,
     sources: Vec<BookSource>,
 ) -> Result<(), String> {
-    *state.sources.lock().unwrap() = sources.clone();
     state.storage.save_sources(&sources)?;
+    *lock_unpoisoned(&state.sources) = sources.clone();
     let _ = app.emit("sync:sources", &sources);
     Ok(())
 }
 
 #[tauri::command]
-pub fn reset_preset_sources(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<BookSource>, String> {
+pub fn reset_preset_sources(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<BookSource>, String> {
     let presets = builtin_presets();
-    *state.sources.lock().unwrap() = presets.clone();
     state.storage.save_sources(&presets)?;
+    *lock_unpoisoned(&state.sources) = presets.clone();
     let _ = app.emit("sync:sources", &presets);
     Ok(presets)
 }
@@ -908,31 +1083,41 @@ pub fn import_sources_json(
     json_content: String,
 ) -> Result<Vec<BookSource>, String> {
     let imported = parse_import_sources(&json_content)?;
-    let mut sources = state.sources.lock().unwrap();
-    for item in imported {
-        if let Some(existing) = sources.iter_mut().find(|s| s.id == item.id || s.name == item.name)
-        {
-            *existing = item;
-        } else {
-            sources.push(item);
+    let merged = {
+        let mut list = lock_unpoisoned(&state.sources).clone();
+        for item in imported {
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|s| s.id == item.id || s.name == item.name)
+            {
+                *existing = item;
+            } else {
+                list.push(item);
+            }
         }
-    }
-    let cloned = sources.clone();
-    state.storage.save_sources(&cloned)?;
-    let _ = app.emit("sync:sources", &cloned);
-    Ok(cloned)
+        list
+    };
+    state.storage.save_sources(&merged)?;
+    *lock_unpoisoned(&state.sources) = merged.clone();
+    let _ = app.emit("sync:sources", &merged);
+    Ok(merged)
 }
 
 #[tauri::command]
 pub async fn check_all_sources_health(
     state: State<'_, AppState>,
 ) -> Result<Vec<SourceHealthResult>, String> {
-    let sources = state.sources.lock().unwrap().clone();
-    let proxy = state.settings.lock().unwrap().proxy_url.clone();
+    let sources = lock_unpoisoned(&state.sources).clone();
+    let proxy = lock_unpoisoned(&state.settings).proxy_url.clone();
+    let sem = Arc::new(Semaphore::new(MAX_HEALTH_CONCURRENCY));
     let mut handles = Vec::with_capacity(sources.len());
     for s in sources {
         let p = proxy.clone();
-        handles.push(tokio::spawn(async move { check_source_health(s, p).await }));
+        let permit_sem = Arc::clone(&sem);
+        handles.push(tokio::spawn(async move {
+            let _permit = permit_sem.acquire().await.ok();
+            check_source_health(s, p).await
+        }));
     }
     let mut results = Vec::new();
     for h in handles {
@@ -951,7 +1136,8 @@ pub async fn test_book_source_rule(
     rule: String,
     charset: String,
 ) -> Result<RuleTestPreview, String> {
-    let proxy = state.settings.lock().unwrap().proxy_url.clone();
+    validate_public_http_url(&url)?;
+    let proxy = lock_unpoisoned(&state.settings).proxy_url.clone();
     Ok(test_rule_on_url(&url, &mode, &rule, &charset, &proxy).await)
 }
 
@@ -960,8 +1146,9 @@ pub async fn legado_list_shelf(
     state: State<'_, AppState>,
     server_url: String,
 ) -> Result<Vec<LegadoShelfItem>, String> {
-    let proxy = state.settings.lock().unwrap().proxy_url.clone();
-    fetch_legado_bookshelf(&server_url, &proxy).await
+    let normalized = normalize_server_url(&server_url)?;
+    let proxy = lock_unpoisoned(&state.settings).proxy_url.clone();
+    fetch_legado_bookshelf(&normalized, &proxy).await
 }
 
 #[tauri::command]
@@ -971,16 +1158,25 @@ pub async fn legado_add_book(
     server_url: String,
     item: LegadoShelfItem,
 ) -> Result<BookMeta, String> {
-    let proxy = state.settings.lock().unwrap().proxy_url.clone();
-    let chapters = fetch_legado_chapters(&server_url, &item.book_url, &proxy).await?;
-    let book_id = format!("legado-{}", stable_id(&format!("{}-{}", server_url, item.book_url)));
+    let normalized = normalize_server_url(&server_url)?;
+    let proxy = lock_unpoisoned(&state.settings).proxy_url.clone();
+    let chapters = fetch_legado_chapters(&normalized, &item.book_url, &proxy).await?;
+    let book_id = format!(
+        "legado-{}",
+        stable_id(&format!("{}-{}", normalized, item.book_url))
+    );
     state.storage.save_chapters_meta(&book_id, &chapters)?;
 
     let now = chrono::Local::now().to_rfc3339();
-    let mut books = state.books.lock().unwrap();
+    let target_ch = item.dur_chapter_index.min(chapters.len().saturating_sub(1));
+    let mut books = lock_unpoisoned(&state.books);
     let meta = if let Some(existing) = books.iter_mut().find(|b| b.id == book_id) {
         existing.total_chapters = chapters.len();
-        existing.current_chapter = item.dur_chapter_index.min(chapters.len().saturating_sub(1));
+        if existing.current_chapter != target_ch {
+            existing.current_chapter = target_ch;
+            existing.scroll_ratio = 0.0;
+        }
+        existing.legado_server = Some(normalized);
         existing.last_read_at = now;
         existing.clone()
     } else {
@@ -994,11 +1190,11 @@ pub async fn legado_add_book(
             source_name: Some("Legado 同步".into()),
             disguise_filename: pick_disguise_filename(&item.name),
             total_chapters: chapters.len(),
-            current_chapter: item.dur_chapter_index.min(chapters.len().saturating_sub(1)),
+            current_chapter: target_ch,
             scroll_ratio: 0.0,
             last_read_at: now,
             bookmarks: vec![],
-            legado_server: Some(server_url),
+            legado_server: Some(normalized),
         };
         books.insert(0, m.clone());
         m
@@ -1013,7 +1209,7 @@ mod tests {
     use std::str::FromStr;
     use tauri_plugin_global_shortcut::Shortcut;
 
-    use super::normalize_global_shortcut;
+    use super::{normalize_global_shortcut, sanitize_scroll_ratio};
     use crate::models::AppSettings;
 
     #[test]
@@ -1049,5 +1245,14 @@ mod tests {
         assert_eq!(parsed.auto_scroll_hotkey, "Space");
         assert_eq!(parsed.toggle_top_hotkey, "Ctrl+T");
         assert!((parsed.auto_page_interval - 4.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn sanitize_scroll_ratio_handles_non_finite() {
+        assert_eq!(sanitize_scroll_ratio(f64::NAN), 0.0);
+        assert_eq!(sanitize_scroll_ratio(f64::INFINITY), 0.0);
+        assert_eq!(sanitize_scroll_ratio(-0.5), 0.0);
+        assert_eq!(sanitize_scroll_ratio(1.5), 1.0);
+        assert_eq!(sanitize_scroll_ratio(0.42), 0.42);
     }
 }

@@ -1,8 +1,24 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { BookPlus, Loader2, RefreshCw, Wifi, X } from 'lucide-react';
 import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { LegadoShelfItem } from '../../types/reader';
+
+function normalizeLegadoUrl(raw: string): { url?: string; error?: string } {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return { error: '请输入 Legado Web 服务地址' };
+  const candidate = trimmed.includes('://') ? trimmed : `http://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { error: `不支持的协议 ${parsed.protocol}，仅支持 http:// 或 https://` };
+    }
+    if (!parsed.hostname) return { error: '服务地址缺少主机名' };
+    return { url: parsed.toString().replace(/\/+$/, '') };
+  } catch {
+    return { error: '服务地址格式无效，例如 http://192.168.1.100:1122' };
+  }
+}
 
 export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const {
@@ -15,41 +31,73 @@ export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false
   } = useReaderStore();
 
   const [serverUrl, setServerUrl] = useState(settings.legadoServerUrl);
+  const [fetchedServerUrl, setFetchedServerUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [addingUrl, setAddingUrl] = useState<string | null>(null);
+  const [addingUrls, setAddingUrls] = useState<Set<string>>(() => new Set());
   const [items, setItems] = useState<LegadoShelfItem[]>([]);
   const [err, setErr] = useState<string | null>(null);
+
+  const fetchSeqRef = useRef(0);
+  const addingRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    setServerUrl(settings.legadoServerUrl);
+  }, [settings.legadoServerUrl]);
 
   if (!embedded && activeModal !== 'legado') return null;
 
   const handleFetch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!serverUrl.trim()) return;
+    if (loading) return;
+    const { url, error } = normalizeLegadoUrl(serverUrl);
+    if (error || !url) {
+      setErr(error ?? '服务地址无效');
+      setItems([]);
+      setFetchedServerUrl(null);
+      return;
+    }
+
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     setErr(null);
-    await updateSettings({ legadoServerUrl: serverUrl.trim() });
+    setItems([]);
+    setFetchedServerUrl(null);
     try {
-      const shelf = await api.legadoListShelf(serverUrl.trim());
+      const shelf = await api.legadoListShelf(url);
+      if (seq !== fetchSeqRef.current) return;
       setItems(shelf);
+      setFetchedServerUrl(url);
+      setServerUrl(url);
+      // Persist only AFTER verification succeeds
+      if (url !== settings.legadoServerUrl) {
+        void updateSettings({ legadoServerUrl: url });
+      }
       if (shelf.length === 0) setErr('已连接成功，但手机书架为空。');
-    } catch (error) {
-      setErr(String(error));
+    } catch (fetchErr) {
+      if (seq !== fetchSeqRef.current) return;
+      setErr(String(fetchErr));
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   const handleImport = async (item: LegadoShelfItem) => {
-    setAddingUrl(item.bookUrl);
+    if (!fetchedServerUrl || addingRef.current.has(item.bookUrl)) return;
+    addingRef.current.add(item.bookUrl);
+    setAddingUrls(new Set(addingRef.current));
+    setErr(null);
     try {
-      const book = await api.legadoAddBook(serverUrl.trim(), item);
+      const book = await api.legadoAddBook(fetchedServerUrl, item);
       await upsertBookFromExternal(book);
-      setActiveModal(null);
+      if (!embedded) setActiveModal(null);
       notify(`已同步 Legado 书籍：《${book.title}》`, 'success');
     } catch (error) {
       setErr(String(error));
     } finally {
-      setAddingUrl(null);
+      addingRef.current.delete(item.bookUrl);
+      setAddingUrls(new Set(addingRef.current));
     }
   };
 
@@ -85,42 +133,45 @@ export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false
         </div>
       )}
 
-        <div className="p-4 flex-1 overflow-y-auto space-y-3">
-          <form onSubmit={(e) => void handleFetch(e)} className="flex gap-2">
-            <input
-              value={serverUrl}
-              onChange={(e) => setServerUrl(e.target.value)}
-              placeholder="手机 Legado Web 服务地址，如 http://192.168.1.100:1122"
-              className="flex-1 px-3 py-2 rounded border font-mono outline-none"
-              style={{
-                backgroundColor: 'var(--bg-input)',
-                borderColor: 'var(--border-strong)',
-                color: 'var(--fg-primary)',
-              }}
-            />
-            <button
-              type="submit"
-              disabled={loading}
-              className="px-4 py-2 rounded font-medium flex items-center gap-1.5"
-              style={{ backgroundColor: 'var(--accent)', color: '#fff' }}
-            >
-              {loading ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="w-3.5 h-3.5" />
-              )}
-              <span>拉取书架</span>
-            </button>
-          </form>
+      <div className="p-4 flex-1 overflow-y-auto space-y-3">
+        <form onSubmit={(e) => void handleFetch(e)} className="flex gap-2">
+          <input
+            disabled={loading}
+            value={serverUrl}
+            onChange={(e) => setServerUrl(e.target.value)}
+            placeholder="手机 Legado Web 服务地址，如 http://192.168.1.100:1122"
+            className="flex-1 min-w-0 px-3 py-2 rounded border font-mono outline-none disabled:opacity-60"
+            style={{
+              backgroundColor: 'var(--bg-input)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--fg-primary)',
+            }}
+          />
+          <button
+            type="submit"
+            disabled={loading}
+            className="px-4 py-2 rounded font-medium flex items-center gap-1.5 shrink-0 disabled:opacity-60"
+            style={{ backgroundColor: 'var(--accent)', color: '#fff' }}
+          >
+            {loading ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5" />
+            )}
+            <span>拉取书架</span>
+          </button>
+        </form>
 
-          {err && (
-            <div className="p-3 rounded border border-red-500/40 bg-red-500/10 text-red-300 text-[11px]">
-              {err}
-            </div>
-          )}
+        {err && (
+          <div className="p-3 rounded border border-red-500/40 bg-red-500/10 text-red-300 text-[11px]">
+            {err}
+          </div>
+        )}
 
-          <div className="space-y-1.5">
-            {items.map((item, i) => (
+        <div className="space-y-1.5">
+          {items.map((item, i) => {
+            const isAdding = addingUrls.has(item.bookUrl);
+            return (
               <div
                 key={`${item.bookUrl}-${i}`}
                 className="p-2.5 rounded border flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)]"
@@ -134,11 +185,11 @@ export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false
                 </div>
                 <button
                   onClick={() => void handleImport(item)}
-                  disabled={addingUrl === item.bookUrl}
-                  className="px-3 py-1.5 rounded font-medium flex items-center gap-1 shrink-0"
+                  disabled={isAdding || !fetchedServerUrl}
+                  className="px-3 py-1.5 rounded font-medium flex items-center gap-1 shrink-0 disabled:opacity-60"
                   style={{ backgroundColor: 'var(--accent)', color: '#fff' }}
                 >
-                  {addingUrl === item.bookUrl ? (
+                  {isAdding ? (
                     <Loader2 className="w-3 h-3 animate-spin" />
                   ) : (
                     <BookPlus className="w-3 h-3" />
@@ -146,10 +197,11 @@ export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false
                   <span>同步阅读</span>
                 </button>
               </div>
-            ))}
-          </div>
+            );
+          })}
         </div>
       </div>
+    </div>
   );
 
   if (embedded) return body;

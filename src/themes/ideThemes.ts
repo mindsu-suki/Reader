@@ -210,27 +210,55 @@ export function getPresetById(id: string): IdeBlendPreset {
   return IDE_BLEND_PRESETS.find((p) => p.id === id) ?? IDE_BLEND_PRESETS[0];
 }
 
+export function normalizeHexColor(hex: string): string | null {
+  if (typeof hex !== 'string') return null;
+  const raw = hex.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{3}$/.test(raw)) {
+    const expanded = raw
+      .split('')
+      .map((c) => c + c)
+      .join('')
+      .toUpperCase();
+    return `#${expanded}`;
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(raw)) {
+    return `#${raw.toUpperCase()}`;
+  }
+  return null;
+}
+
+export function isValidHexColor(hex: string): boolean {
+  return normalizeHexColor(hex) !== null;
+}
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const raw = (typeof hex === 'string' ? hex : '').trim().replace(/^#/, '');
+  let full = '1E1F22';
+  if (/^[0-9a-fA-F]{3}$/.test(raw)) {
+    full = raw
+      .split('')
+      .map((c) => c + c)
+      .join('');
+  } else if (/^[0-9a-fA-F]{6}$/.test(raw)) {
+    full = raw;
+  } else if (/^[0-9a-fA-F]{8}$/.test(raw)) {
+    full = raw.slice(0, 6);
+  }
+  return [
+    parseInt(full.slice(0, 2), 16),
+    parseInt(full.slice(2, 4), 16),
+    parseInt(full.slice(4, 6), 16),
+  ];
+}
+
 export function hexToRgba(hex: string, alpha: number): string {
-  const clean = hex.replace('#', '').trim();
-  const full =
-    clean.length === 3
-      ? clean
-          .split('')
-          .map((c) => c + c)
-          .join('')
-      : clean.padEnd(6, '0').slice(0, 6);
-  const r = parseInt(full.slice(0, 2), 16) || 0;
-  const g = parseInt(full.slice(2, 4), 16) || 0;
-  const b = parseInt(full.slice(4, 6), 16) || 0;
-  return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alpha))})`;
+  const safeAlpha = Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1;
+  const [r, g, b] = parseHexRgb(hex);
+  return `rgba(${r}, ${g}, ${b}, ${safeAlpha})`;
 }
 
 function isColorDark(hex: string): boolean {
-  const clean = hex.replace('#', '').trim();
-  if (clean.length < 6) return true;
-  const r = parseInt(clean.slice(0, 2), 16) || 0;
-  const g = parseInt(clean.slice(2, 4), 16) || 0;
-  const b = parseInt(clean.slice(4, 6), 16) || 0;
+  const [r, g, b] = parseHexRgb(hex);
   const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
   return lum < 0.55;
 }

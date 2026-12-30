@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   BookOpen,
@@ -50,28 +50,97 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     createBookmark,
     toggleAutoScroll,
     updateSettings,
+    setAutoScroll,
+    flushPendingProgress,
   } = useReaderStore();
 
+  const menuRef = useRef<HTMLDivElement>(null);
+  const presetTriggerRef = useRef<HTMLButtonElement>(null);
+  const subCloseTimerRef = useRef<number | null>(null);
+
   const [showPresets, setShowPresets] = useState(false);
+  const [coords, setCoords] = useState<{ left: number; top: number; maxW: number; maxH: number }>({
+    left: 6,
+    top: 6,
+    maxW: 212,
+    maxH: 520,
+  });
+  const [subCoords, setSubCoords] = useState<{ left: number; top: number; width: number; maxH: number } | null>(null);
 
   useEffect(() => {
     setShowPresets(false);
+    setSubCoords(null);
   }, [pos]);
+
+  useEffect(() => {
+    if (!pos) return;
+    const dismiss = () => onClose();
+    window.addEventListener('resize', dismiss);
+    window.addEventListener('blur', dismiss);
+    return () => {
+      window.removeEventListener('resize', dismiss);
+      window.removeEventListener('blur', dismiss);
+      if (subCloseTimerRef.current !== null) {
+        window.clearTimeout(subCloseTimerRef.current);
+        subCloseTimerRef.current = null;
+      }
+    };
+  }, [pos, onClose]);
+
+  // Measure real rendered menu size so bottom/right edge clamping never clips items
+  useLayoutEffect(() => {
+    if (!pos) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const pad = 4;
+    const maxW = Math.min(220, Math.max(120, vw - pad * 2));
+    const maxH = Math.max(28, vh - pad * 2);
+    const el = menuRef.current;
+    const realW = el ? Math.min(maxW, Math.ceil(el.offsetWidth)) : maxW;
+    const realH = el ? Math.min(maxH, Math.ceil(el.scrollHeight + 2)) : Math.min(520, maxH);
+
+    const left = Math.max(pad, Math.min(pos.x, vw - realW - pad));
+    const top = Math.max(pad, Math.min(pos.y, vh - realH - pad));
+    setCoords({ left, top, maxW, maxH });
+  }, [pos, toolbarVisible, autoScroll, settings.alwaysOnTop]);
+
+  // Position preset submenu as a fixed sibling outside overflow-y-auto so it is NEVER clipped
+  useLayoutEffect(() => {
+    if (!showPresets || !presetTriggerRef.current) {
+      setSubCoords(null);
+      return;
+    }
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const pad = 4;
+    const r = presetTriggerRef.current.getBoundingClientRect();
+    const width = Math.min(196, Math.max(120, vw - pad * 2));
+    const maxH = Math.max(28, Math.min(300, vh - pad * 2));
+    const preferRight = r.right + width + pad <= vw;
+    const left = preferRight
+      ? r.right - 1
+      : Math.max(pad, r.left - width + 1);
+    const top = Math.max(pad, Math.min(r.top, vh - maxH - pad));
+    setSubCoords({ left, top, width, maxH });
+  }, [showPresets, coords]);
 
   if (!pos) return null;
 
   const activeBook = books.find((b) => b.id === activeBookId);
-  // Clamp menu within viewport (supports very short floating windows via vertical scroll)
-  const menuW = 212;
-  const maxMenuH = Math.max(80, window.innerHeight - 12);
-  const estMenuH = Math.min(410, maxMenuH);
-  const left = Math.max(6, Math.min(pos.x, window.innerWidth - menuW - 6));
-  const top = Math.max(6, Math.min(pos.y, window.innerHeight - estMenuH - 6));
-  const subLeft = left + menuW + 195 > window.innerWidth ? -196 : menuW - 2;
-
   const run = (fn: () => void) => {
     onClose();
     fn();
+  };
+
+  const cancelSubClose = () => {
+    if (subCloseTimerRef.current !== null) {
+      window.clearTimeout(subCloseTimerRef.current);
+      subCloseTimerRef.current = null;
+    }
+  };
+  const scheduleSubClose = () => {
+    cancelSubClose();
+    subCloseTimerRef.current = window.setTimeout(() => setShowPresets(false), 120);
   };
 
   return (
@@ -84,13 +153,14 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       }}
     >
       <div
+        ref={menuRef}
         onClick={(e) => e.stopPropagation()}
         className="fixed rounded-md border shadow-2xl py-1 text-xs select-none overflow-y-auto modal-scroll"
         style={{
-          left,
-          top,
-          width: menuW,
-          maxHeight: maxMenuH,
+          left: coords.left,
+          top: coords.top,
+          width: coords.maxW,
+          maxHeight: coords.maxH,
           backgroundColor: 'var(--bg-elevated)',
           borderColor: 'var(--border-strong)',
           color: 'var(--fg-primary)',
@@ -126,57 +196,22 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
         <Divider />
 
-        {/* Submenu: IDE Blend Presets */}
-        <div
-          className="relative"
-          onMouseEnter={() => setShowPresets(true)}
-          onMouseLeave={() => setShowPresets(false)}
+        <button
+          ref={presetTriggerRef}
+          onMouseEnter={() => {
+            cancelSubClose();
+            setShowPresets(true);
+          }}
+          onMouseLeave={scheduleSubClose}
+          onClick={() => setShowPresets(true)}
+          className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[var(--bg-hover)]"
         >
-          <button
-            onClick={() => setShowPresets((v) => !v)}
-            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[var(--bg-hover)]"
-          >
-            <span className="flex items-center gap-2">
-              <Palette className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
-              <span>IDE 融入配色预设</span>
-            </span>
-            <ChevronRight className="w-3.5 h-3.5 opacity-60" />
-          </button>
-
-          {showPresets && (
-            <div
-              className="absolute top-0 w-48 max-h-72 overflow-y-auto modal-scroll rounded-md border shadow-2xl py-1"
-              style={{
-                left: subLeft,
-                backgroundColor: 'var(--bg-elevated)',
-                borderColor: 'var(--border-strong)',
-              }}
-            >
-              {IDE_BLEND_PRESETS.map((p) => (
-                <button
-                  key={p.id}
-                  onClick={() => run(() => void applyPreset(p.id))}
-                  className="w-full px-2.5 py-1.5 text-left text-[11px] flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)]"
-                  style={{
-                    backgroundColor: p.id === settings.themeId ? 'var(--accent-soft)' : undefined,
-                  }}
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <span
-                      className="w-3 h-3 rounded-xs border shrink-0"
-                      style={{
-                        backgroundColor: p.bgOpacity === 0 ? 'transparent' : p.bgColor,
-                        borderColor: 'var(--border-strong)',
-                      }}
-                    />
-                    <span className="truncate">{p.shortName}</span>
-                  </span>
-                  <span className="text-[10px] font-mono opacity-60">{p.fontSize}px</span>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+          <span className="flex items-center gap-2 min-w-0">
+            <Palette className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+            <span className="truncate">IDE 融入配色预设</span>
+          </span>
+          <ChevronRight className="w-3.5 h-3.5 opacity-60 shrink-0" />
+        </button>
 
         <MenuItem
           icon={<Settings className="w-3.5 h-3.5" />}
@@ -207,6 +242,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           icon={<BookmarkPlus className="w-3.5 h-3.5" />}
           label="添加当前书签"
           shortcut="Ctrl+M"
+          disabled={!activeBook}
           onClick={() =>
             run(() => {
               if (activeBook) void createBookmark(activeBook.scrollRatio);
@@ -217,11 +253,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           icon={<RefreshCw className="w-3.5 h-3.5" />}
           label="刷新在线目录"
           shortcut="F5"
+          disabled={!activeBook}
           onClick={() => run(() => void refreshChapters())}
         />
         <MenuItem
           icon={<Download className="w-3.5 h-3.5" />}
           label="导出纯净 TXT"
+          disabled={!activeBook}
           onClick={() => run(() => void exportActiveBook())}
         />
         <MenuItem
@@ -243,14 +281,68 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           icon={<EyeOff className="w-3.5 h-3.5" />}
           label="隐藏到托盘"
           shortcut={formatHotkeyLabel(settings.bossHotkey)}
-          onClick={() => run(() => void api.windowHide())}
+          onClick={() =>
+            run(() => {
+              flushPendingProgress();
+              setAutoScroll(false);
+              void api.windowHide();
+            })
+          }
         />
         <MenuItem
           icon={<X className="w-3.5 h-3.5 text-red-400" />}
           label="退出 Reader"
-          onClick={() => run(() => void api.windowClose())}
+          onClick={() =>
+            run(() => {
+              flushPendingProgress();
+              setAutoScroll(false);
+              void api.windowClose();
+            })
+          }
         />
       </div>
+
+      {/* Sibling fixed submenu — never clipped by main menu's overflow-y-auto */}
+      {showPresets && subCoords && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onMouseEnter={cancelSubClose}
+          onMouseLeave={scheduleSubClose}
+          className="fixed overflow-y-auto modal-scroll rounded-md border shadow-2xl py-1 select-none"
+          style={{
+            left: subCoords.left,
+            top: subCoords.top,
+            width: subCoords.width,
+            maxHeight: subCoords.maxH,
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--fg-primary)',
+          }}
+        >
+          {IDE_BLEND_PRESETS.map((p) => (
+            <button
+              key={p.id}
+              onClick={() => run(() => void applyPreset(p.id))}
+              className="w-full px-2.5 py-1.5 text-left text-[11px] flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)]"
+              style={{
+                backgroundColor: p.id === settings.themeId ? 'var(--accent-soft)' : undefined,
+              }}
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <span
+                  className="w-3 h-3 rounded-xs border shrink-0"
+                  style={{
+                    backgroundColor: p.bgOpacity === 0 ? 'transparent' : p.bgColor,
+                    borderColor: 'var(--border-strong)',
+                  }}
+                />
+                <span className="truncate">{p.shortName}</span>
+              </span>
+              <span className="text-[10px] font-mono opacity-60 shrink-0">{p.fontSize}px</span>
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 };
@@ -259,11 +351,13 @@ const MenuItem: React.FC<{
   icon: React.ReactNode;
   label: string;
   shortcut?: string;
+  disabled?: boolean;
   onClick: () => void;
-}> = ({ icon, label, shortcut, onClick }) => (
+}> = ({ icon, label, shortcut, disabled, onClick }) => (
   <button
     onClick={onClick}
-    className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] text-left"
+    disabled={disabled}
+    className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:pointer-events-none text-left"
   >
     <span className="flex items-center gap-2 min-w-0">
       <span className="shrink-0 opacity-85">{icon}</span>

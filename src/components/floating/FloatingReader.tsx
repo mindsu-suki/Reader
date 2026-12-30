@@ -9,7 +9,7 @@ import {
   computeContainerSnapToLine,
 } from '../../utils/linePagination';
 
-export type PageTurnStatus = 'scrolled' | 'loading' | 'at-end' | 'at-start' | 'noop';
+export type PageTurnStatus = 'scrolled' | 'loading' | 'error' | 'at-end' | 'at-start' | 'noop';
 
 export interface FloatingReaderHandle {
   pageDown: (fromAuto?: boolean) => PageTurnStatus;
@@ -49,6 +49,7 @@ export const FloatingReader: React.FC<{
     loadingPrev,
     chapterError,
     streamNextError,
+    activeModal,
     autoScroll,
     setAutoScroll,
     notify,
@@ -58,6 +59,7 @@ export const FloatingReader: React.FC<{
     clearPendingScrollRatio,
     refreshChapters,
     reportVisibleProgress,
+    flushPendingProgress,
     setActiveModal,
   } = useReaderStore();
 
@@ -69,7 +71,11 @@ export const FloatingReader: React.FC<{
   const wheelAccumRef = useRef<number>(0);
   const wheelLastTimeRef = useRef<number>(0);
   const wheelCooldownUntilRef = useRef<number>(0);
-  const prependAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
+  const prependAnchorRef = useRef<{
+    prevHeight: number;
+    prevTop: number;
+    prevFirstIdx: number;
+  } | null>(null);
   const pendingPageAfterLoadRef = useRef<'up' | 'down' | null>(null);
   const clipRafRef = useRef<number>(0);
   const pageDownRef = useRef<(fromAuto?: boolean) => PageTurnStatus>(() => 'noop');
@@ -145,17 +151,21 @@ export const FloatingReader: React.FC<{
     prependAnchorRef.current = {
       prevHeight: el.scrollHeight,
       prevTop: el.scrollTop,
+      prevFirstIdx: firstLoadedIdx,
     };
     void loadPrevInStream();
-  }, [loadingPrev, loadingChapter, hasMorePrev, loadPrevInStream]);
+  }, [loadingPrev, loadingChapter, hasMorePrev, firstLoadedIdx, loadPrevInStream]);
 
   const pageDown = useCallback(
     (fromAuto = false): PageTurnStatus => {
       const el = scrollRef.current;
       if (!el || loadedChapters.length === 0) return 'noop';
 
-      if (!fromAuto && autoScroll) {
-        setAutoPageResetNonce((n) => n + 1);
+      if (!fromAuto) {
+        pendingPageAfterLoadRef.current = null;
+        if (autoScroll) {
+          setAutoPageResetNonce((n) => n + 1);
+        }
       }
 
       const result = computeContainerPageDown(el, lineBoxHeight, hasMoreNext);
@@ -171,13 +181,16 @@ export const FloatingReader: React.FC<{
         return 'scrolled';
       }
       if (result.kind === 'need-next-chapter') {
-        if (!loadingNext && !streamNextError) {
+        if (streamNextError) {
+          return 'error';
+        }
+        if (!loadingNext) {
           pendingPageAfterLoadRef.current = 'down';
           void loadNextInStream();
         }
         return 'loading';
       }
-      return hasMoreNext ? 'loading' : 'at-end';
+      return hasMoreNext ? (streamNextError ? 'error' : 'loading') : 'at-end';
     },
     [
       loadedChapters.length,
@@ -295,16 +308,17 @@ export const FloatingReader: React.FC<{
     return () => target.removeEventListener('wheel', onWheel);
   }, [pageDown, pageUp]);
 
-  // Clear pending drag state on global mouseup / window blur
+  // Clear pending drag / button hold flags on global mouseup / window blur
   useEffect(() => {
-    const clearDrag = () => {
+    const clearInteraction = () => {
       dragOriginRef.current = null;
+      buttonsHeld.current = 0;
     };
-    window.addEventListener('mouseup', clearDrag);
-    window.addEventListener('blur', clearDrag);
+    window.addEventListener('mouseup', clearInteraction);
+    window.addEventListener('blur', clearInteraction);
     return () => {
-      window.removeEventListener('mouseup', clearDrag);
-      window.removeEventListener('blur', clearDrag);
+      window.removeEventListener('mouseup', clearInteraction);
+      window.removeEventListener('blur', clearInteraction);
     };
   }, []);
 
@@ -313,9 +327,16 @@ export const FloatingReader: React.FC<{
     const el = scrollRef.current;
     if (!el || loadedChapters.length === 0) return;
     pendingPageAfterLoadRef.current = null;
+    prependAnchorRef.current = null;
     if (pendingScrollRatio !== null) {
       const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-      const rawTop = Math.round(maxScroll * pendingScrollRatio);
+      const targetSec = el.querySelector<HTMLElement>(
+        `section[data-chapter-index="${activeChapterIndex}"]`,
+      );
+      // Match save formula: offsetInSec / secHeight
+      const rawTop = targetSec
+        ? Math.min(maxScroll, Math.round(targetSec.offsetTop + targetSec.offsetHeight * pendingScrollRatio))
+        : Math.round(maxScroll * pendingScrollRatio);
       el.scrollTop = rawTop;
       if (rawTop > 1) {
         el.scrollTop = computeContainerSnapToLine(el, lineBoxHeight);
@@ -328,28 +349,38 @@ export const FloatingReader: React.FC<{
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jumpNonce]);
 
-  // Preserve exact viewport scroll position when a previous chapter is prepended above,
-  // and complete any deferred cross-chapter page turn.
+  // Preserve exact viewport scroll position when a previous chapter is actually prepended above,
+  // and complete any deferred cross-chapter page turn without retrying infinitely on failure.
   useLayoutEffect(() => {
     const anchor = prependAnchorRef.current;
     const el = scrollRef.current;
     if (anchor && el) {
-      const delta = el.scrollHeight - anchor.prevHeight;
-      if (delta > 0) {
-        el.scrollTop = anchor.prevTop + delta;
+      if (firstLoadedIdx < anchor.prevFirstIdx) {
+        const delta = el.scrollHeight - anchor.prevHeight;
+        if (delta > 0) {
+          el.scrollTop = anchor.prevTop + delta;
+        }
+        prependAnchorRef.current = null;
+        if (pendingPageAfterLoadRef.current === 'up') {
+          pendingPageAfterLoadRef.current = null;
+          pageUp();
+          return;
+        }
+      } else if (!loadingPrev && firstLoadedIdx === anchor.prevFirstIdx) {
+        // Fetch failed or was cancelled — discard anchor and stop deferred pageUp
+        prependAnchorRef.current = null;
+        if (pendingPageAfterLoadRef.current === 'up') {
+          pendingPageAfterLoadRef.current = null;
+        }
       }
-      prependAnchorRef.current = null;
     }
 
-    if (pendingPageAfterLoadRef.current === 'up' && !loadingPrev) {
-      pendingPageAfterLoadRef.current = null;
-      pageUp();
-      return;
-    }
     if (pendingPageAfterLoadRef.current === 'down' && !loadingNext) {
       pendingPageAfterLoadRef.current = null;
-      pageDown(true);
-      return;
+      if (!streamNextError) {
+        pageDown(true);
+        return;
+      }
     }
     updateBottomClipNow();
   }, [
@@ -358,6 +389,7 @@ export const FloatingReader: React.FC<{
     loadedChapters.length,
     loadingPrev,
     loadingNext,
+    streamNextError,
     pageUp,
     pageDown,
     updateBottomClipNow,
@@ -383,12 +415,26 @@ export const FloatingReader: React.FC<{
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
-      scheduleBottomClipUpdate();
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
+    if (!el) return;
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        scheduleBottomClipUpdate();
+      });
+      ro.observe(el);
+    }
+    let alive = true;
+    const onFonts = () => {
+      if (alive) scheduleBottomClipUpdate();
+    };
+    const fonts = typeof document !== 'undefined' ? document.fonts : undefined;
+    fonts?.addEventListener('loadingdone', onFonts);
+    void fonts?.ready.then(onFonts);
+    return () => {
+      alive = false;
+      ro?.disconnect();
+      fonts?.removeEventListener('loadingdone', onFonts);
+    };
   }, [scheduleBottomClipUpdate]);
 
   // Automatically pre-fill next chapter whenever remaining scrollable space is short
@@ -410,20 +456,23 @@ export const FloatingReader: React.FC<{
     loadNextInStream,
   ]);
 
-  // Timed line-exact auto page-turn (replaces broken subpixel continuous scroll; zero half-sliced lines!)
+  // Timed line-exact auto page-turn (pauses when hidden or modal is open; stops on end or error)
   useEffect(() => {
     if (!autoScroll) return;
     const intervalMs = Math.max(500, Math.round((settings.autoPageInterval || 4) * 1000));
     const timer = window.setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || useReaderStore.getState().activeModal) return;
       const status = pageDownRef.current(true);
       if (status === 'at-end') {
         setAutoScroll(false);
         notify('已读至最后一页，自动翻页已停止', 'info');
+      } else if (status === 'error') {
+        setAutoScroll(false);
+        notify('下一章加载失败，自动翻页已暂停', 'error');
       }
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [autoScroll, settings.autoPageInterval, autoPageResetNonce, setAutoScroll, notify]);
+  }, [autoScroll, activeModal, settings.autoPageInterval, autoPageResetNonce, setAutoScroll, notify]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -447,7 +496,9 @@ export const FloatingReader: React.FC<{
     }
     if (settings.enableMouseLrHide && (e.buttons & 3) === 3) {
       dragOriginRef.current = null;
+      buttonsHeld.current = 0;
       e.preventDefault();
+      flushPendingProgress();
       setAutoScroll(false);
       void api.windowHide();
       return;
@@ -479,7 +530,8 @@ export const FloatingReader: React.FC<{
     }
   };
 
-  const handleMouseUp = () => {
+  const handleMouseUp = (e: React.MouseEvent) => {
+    buttonsHeld.current = e.buttons;
     dragOriginRef.current = null;
   };
 
@@ -512,6 +564,7 @@ export const FloatingReader: React.FC<{
     e.preventDefault();
     dragOriginRef.current = null;
     if (settings.enableMouseLrHide && (buttonsHeld.current & 3) === 3) {
+      buttonsHeld.current = 0;
       return;
     }
     onOpenContextMenu({ x: e.clientX, y: e.clientY });
@@ -529,19 +582,29 @@ export const FloatingReader: React.FC<{
   return (
     <div
       ref={wrapperRef}
-      className="w-full h-full relative overflow-hidden select-none"
-      style={{ backgroundColor: 'var(--canvas-bg)', userSelect: 'none' }}
+      onMouseDown={handleMouseDown}
+      onMouseMove={handleMouseMove}
+      onMouseUp={handleMouseUp}
+      onMouseLeave={handleMouseLeave}
+      onClick={handleClick}
+      onContextMenu={handleContextMenu}
+      onDragStart={(e) => e.preventDefault()}
+      className="w-full h-full relative overflow-hidden select-none cursor-default"
+      style={{ backgroundColor: 'var(--canvas-bg)', userSelect: 'none', WebkitUserSelect: 'none' }}
     >
+      {loadingPrev && (
+        <div
+          className="absolute top-1 left-2 z-20 flex items-center gap-1.5 text-[11px] px-1.5 py-0.5 rounded opacity-80 pointer-events-none select-none"
+          style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--canvas-title)' }}
+        >
+          <Loader2 className="w-3 h-3 animate-spin" />
+          <span>正在衔接上一章...</span>
+        </div>
+      )}
+
       <main
         ref={scrollRef}
         onScroll={handleScroll}
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
-        onMouseLeave={handleMouseLeave}
-        onClick={handleClick}
-        onContextMenu={handleContextMenu}
-        onDragStart={(e) => e.preventDefault()}
         className="w-full h-full overflow-y-hidden overflow-x-hidden select-none relative cursor-default"
         style={{
           backgroundColor: 'transparent',
@@ -557,15 +620,6 @@ export const FloatingReader: React.FC<{
           clipPath: bottomClip > 0 ? `inset(0px 0px ${bottomClip}px 0px)` : undefined,
         }}
       >
-        {loadingPrev && (
-          <div
-            className="flex items-center gap-1.5 text-[0.85em] mb-2 opacity-60 select-none"
-            style={{ color: 'var(--canvas-title)' }}
-          >
-            <Loader2 className="w-3 h-3 animate-spin" />
-            <span>正在衔接上一章...</span>
-          </div>
-        )}
 
         {loadingChapter && loadedChapters.length === 0 && (
           <div

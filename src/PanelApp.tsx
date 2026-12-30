@@ -14,7 +14,7 @@ import { LegadoModal } from './components/modals/LegadoModal';
 import { OnlineSearchModal } from './components/modals/OnlineSearchModal';
 import { SettingsModal } from './components/modals/SettingsModal';
 import { ShelfAndTocModal } from './components/modals/ShelfAndTocModal';
-import { isTauriRuntime } from './services/api';
+import { api, isTauriRuntime } from './services/api';
 import { ModalKind, useReaderStore } from './store/useReaderStore';
 import { AppSettings, BookMeta, BookSource } from './types/reader';
 
@@ -81,41 +81,60 @@ export const PanelApp: React.FC<{ initialTab: string | null }> = ({ initialTab }
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    let cancelled = false;
     const unsubs: (() => void)[] = [];
+    const sub = <T,>(ev: string, cb: Parameters<typeof listen<T>>[1]) => {
+      void listen<T>(ev, cb).then((fn) => {
+        if (cancelled) fn();
+        else unsubs.push(fn);
+      });
+    };
 
-    void listen<string>('panel:switch-tab', (e) => {
+    // Recover tab requested before the hidden panel WebView finished mounting
+    void api.consumePendingPanelTab().then((pending) => {
+      if (!cancelled && pending) {
+        const next = normalizeTab(pending);
+        setTab(next);
+        if (next === 'toc') setFocusNonce((n) => n + 1);
+      }
+    });
+
+    sub<string>('panel:switch-tab', (e) => {
       const next = normalizeTab(e.payload);
       setTab(next);
-      void useReaderStore
-        .getState()
-        .init(false)
-        .then(() => {
-          setFocusNonce((n) => n + 1);
+      const st = useReaderStore.getState();
+      if (!st.initialized) {
+        void st.init(false).then(() => {
+          if (!cancelled && next === 'toc') setFocusNonce((n) => n + 1);
         });
-    }).then((fn) => unsubs.push(fn));
+      } else if (next === 'toc') {
+        setFocusNonce((n) => n + 1);
+      }
+    });
 
-    void listen<AppSettings>('sync:settings', (e) => {
+    sub<AppSettings>('sync:settings', (e) => {
       useReaderStore.getState().syncExternalSettings(e.payload);
-    }).then((fn) => unsubs.push(fn));
+    });
 
-    void listen<BookMeta[]>('sync:books', (e) => {
+    sub<BookMeta[]>('sync:books', (e) => {
       useReaderStore.getState().syncExternalBooks(e.payload);
-    }).then((fn) => unsubs.push(fn));
+    });
 
-    void listen<BookSource[]>('sync:sources', (e) => {
+    sub<BookSource[]>('sync:sources', (e) => {
       useReaderStore.getState().syncExternalSources(e.payload);
-    }).then((fn) => unsubs.push(fn));
+    });
 
-    void listen<{ bookId: string; chapterIndex: number; scrollRatio: number }>(
+    sub<{ bookId: string; chapterIndex: number; scrollRatio: number }>(
       'sync:progress',
       (e) => {
         useReaderStore
           .getState()
           .syncExternalProgress(e.payload.bookId, e.payload.chapterIndex, e.payload.scrollRatio);
       },
-    ).then((fn) => unsubs.push(fn));
+    );
 
     return () => {
+      cancelled = true;
       for (const fn of unsubs) fn();
     };
   }, []);

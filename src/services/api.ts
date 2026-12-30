@@ -226,6 +226,9 @@ export const api = {
   },
 
   async importLocalBook(path: string): Promise<BookMeta> {
+    if (!isTauriRuntime()) {
+      throw new Error('浏览器预览模式不支持导入本地文件，请在桌面端使用。');
+    }
     return invoke<BookMeta>('import_local_book', { path });
   },
 
@@ -235,10 +238,16 @@ export const api = {
     author: string;
     bookUrl: string;
   }): Promise<BookMeta> {
+    if (!isTauriRuntime()) {
+      throw new Error('浏览器预览模式不支持抓取在线书籍，请在桌面端使用。');
+    }
     return invoke<BookMeta>('add_online_book', payload);
   },
 
   async addSmartUrlBook(tocUrl: string): Promise<BookMeta> {
+    if (!isTauriRuntime()) {
+      throw new Error('浏览器预览模式不支持 URL 智能直连抓取，请在桌面端使用。');
+    }
     return invoke<BookMeta>('add_smart_url_book', { tocUrl });
   },
 
@@ -306,6 +315,9 @@ export const api = {
   },
 
   async exportBookTxt(bookId: string, targetPath: string): Promise<number> {
+    if (!isTauriRuntime()) {
+      throw new Error('浏览器预览模式不支持导出 TXT，请在桌面端使用。');
+    }
     return invoke<number>('export_book_txt', { bookId, targetPath });
   },
 
@@ -370,20 +382,41 @@ export const api = {
     rule: string;
     charset: string;
   }): Promise<RuleTestPreview> {
+    if (!isTauriRuntime()) {
+      return {
+        ok: false,
+        title: '预览模式不支持实网调试',
+        itemsCount: 0,
+        sampleItems: [],
+        sampleText: '',
+        error: '浏览器预览模式不支持发起爬虫请求，请在桌面端使用。',
+      };
+    }
     return invoke<RuleTestPreview>('test_book_source_rule', payload);
   },
 
   async legadoListShelf(serverUrl: string): Promise<LegadoShelfItem[]> {
+    if (!isTauriRuntime()) {
+      throw new Error('浏览器预览模式不支持连接局域网 Legado，请在桌面端使用。');
+    }
     return invoke<LegadoShelfItem[]>('legado_list_shelf', { serverUrl });
   },
 
   async legadoAddBook(serverUrl: string, item: LegadoShelfItem): Promise<BookMeta> {
+    if (!isTauriRuntime()) {
+      throw new Error('浏览器预览模式不支持同步 Legado 书籍，请在桌面端使用。');
+    }
     return invoke<BookMeta>('legado_add_book', { serverUrl, item });
   },
 
   async openPanelWindow(tab: string): Promise<void> {
     if (!isTauriRuntime()) return;
     return invoke('open_panel_window', { tab });
+  },
+
+  async consumePendingPanelTab(): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<string | null>('consume_pending_panel_tab');
   },
 
   async navigateMainWindow(
@@ -400,23 +433,53 @@ export const api = {
     return invoke('set_boss_shortcut_paused', { paused });
   },
 
-  // Window helpers
+  // Window helpers (defensive against transient Tauri window rejections)
   async windowStartDrag() {
-    if (isTauriRuntime()) await getCurrentWindow().startDragging();
+    if (!isTauriRuntime()) return;
+    try {
+      await getCurrentWindow().startDragging();
+    } catch {
+      // ignore if drag cancelled
+    }
   },
   async windowStartResize(direction: ResizeDir) {
-    if (isTauriRuntime()) await getCurrentWindow().startResizeDragging(direction);
+    if (!isTauriRuntime()) return;
+    try {
+      await getCurrentWindow().startResizeDragging(direction);
+    } catch {
+      // ignore if resize cancelled
+    }
   },
   async windowHide() {
-    if (isTauriRuntime()) await getCurrentWindow().hide();
+    if (!isTauriRuntime()) return;
+    try {
+      await getCurrentWindow().hide();
+    } catch {
+      // ignore
+    }
   },
   async windowClose() {
-    if (isTauriRuntime()) await getCurrentWindow().close();
+    if (!isTauriRuntime()) return;
+    try {
+      await getCurrentWindow().close();
+    } catch {
+      // ignore
+    }
   },
   async windowSetAlwaysOnTop(val: boolean) {
-    if (isTauriRuntime()) await getCurrentWindow().setAlwaysOnTop(val);
+    if (!isTauriRuntime()) return;
+    try {
+      await getCurrentWindow().setAlwaysOnTop(val);
+    } catch {
+      // ignore
+    }
   },
   async windowSetSkipTaskbar(val: boolean) {
-    if (isTauriRuntime()) await getCurrentWindow().setSkipTaskbar(val);
+    if (!isTauriRuntime()) return;
+    try {
+      await getCurrentWindow().setSkipTaskbar(val);
+    } catch {
+      // ignore
+    }
   },
 };

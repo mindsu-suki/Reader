@@ -2,8 +2,6 @@ use crate::models::{BookSource, LegacyBookSource};
 use crate::storage::stable_id;
 
 /// Built-in preset book sources (including classic Biquge-style templates & migrated rules).
-/// Note: Mirror domains for third-party novel websites change frequently; users can test health,
-/// edit the host domain with 1 click, or import any legacy `bs.json` rule set.
 pub fn builtin_presets() -> Vec<BookSource> {
     vec![
         BookSource {
@@ -23,8 +21,11 @@ pub fn builtin_presets() -> Vec<BookSource> {
             chapter_title_rule: "div.chapter.container ol li a".into(),
             chapter_url_rule: "div.chapter.container ol li a::attr(href)".into(),
             chapter_next_url_rule: String::new(),
+            chapter_next_keyword_rule: String::new(),
+            chapter_next_keyword: String::new(),
             content_rule: "#article".into(),
             content_next_url_rule: String::new(),
+            content_next_keyword_rule: String::new(),
             content_next_keyword: String::new(),
             content_filter_regex: String::new(),
         },
@@ -45,8 +46,11 @@ pub fn builtin_presets() -> Vec<BookSource> {
             chapter_title_rule: ".listmain dl dd a".into(),
             chapter_url_rule: ".listmain dl dd a::attr(href)".into(),
             chapter_next_url_rule: String::new(),
+            chapter_next_keyword_rule: String::new(),
+            chapter_next_keyword: String::new(),
             content_rule: "#chaptercontent, #content".into(),
             content_next_url_rule: String::new(),
+            content_next_keyword_rule: String::new(),
             content_next_keyword: String::new(),
             content_filter_regex: String::new(),
         },
@@ -67,8 +71,11 @@ pub fn builtin_presets() -> Vec<BookSource> {
             chapter_title_rule: ".listmain dl dd a".into(),
             chapter_url_rule: ".listmain dl dd a::attr(href)".into(),
             chapter_next_url_rule: String::new(),
+            chapter_next_keyword_rule: String::new(),
+            chapter_next_keyword: String::new(),
             content_rule: "#chaptercontent, #content".into(),
             content_next_url_rule: String::new(),
+            content_next_keyword_rule: String::new(),
             content_next_keyword: String::new(),
             content_filter_regex: String::new(),
         },
@@ -83,14 +90,17 @@ pub fn builtin_presets() -> Vec<BookSource> {
             search_params: String::new(),
             charset: "utf-8".into(),
             book_name_rule: ".result-game-item-title-link, .bookname a".into(),
-            book_url_rule: ".result-game-item-title-link::attr(href) | .bookname a::attr(href)".into(),
+            book_url_rule: ".result-game-item-title-link::attr(href), .bookname a::attr(href)".into(),
             book_author_rule: ".result-game-item-info-tag:nth-of-type(1) span:nth-of-type(2), .author".into(),
             chapter_page_rule: String::new(),
             chapter_title_rule: "#list dl dd a, .listmain dl dd a".into(),
-            chapter_url_rule: "#list dl dd a::attr(href) | .listmain dl dd a::attr(href)".into(),
+            chapter_url_rule: "#list dl dd a::attr(href), .listmain dl dd a::attr(href)".into(),
             chapter_next_url_rule: String::new(),
+            chapter_next_keyword_rule: String::new(),
+            chapter_next_keyword: String::new(),
             content_rule: "#content, #chaptercontent, #booktxt".into(),
             content_next_url_rule: String::new(),
+            content_next_keyword_rule: String::new(),
             content_next_keyword: "下一页".into(),
             content_filter_regex: String::new(),
         },
@@ -111,15 +121,18 @@ pub fn builtin_presets() -> Vec<BookSource> {
             chapter_title_rule: "//span[@itemprop=\"headline\"]/div[1]".into(),
             chapter_url_rule: "//span[@itemprop=\"headline\"]/div[1]/a[1]/@href | //span[@itemprop=\"headline\"]/div[1]/a[1]/@rel".into(),
             chapter_next_url_rule: String::new(),
+            chapter_next_keyword_rule: String::new(),
+            chapter_next_keyword: String::new(),
             content_rule: "//*[@id=\"paragraph_comment_content\"] | div.novelbody".into(),
             content_next_url_rule: String::new(),
+            content_next_keyword_rule: String::new(),
             content_next_keyword: String::new(),
             content_filter_regex: String::new(),
         },
         BookSource {
             id: "preset-tangsan".into(),
             name: "唐三中文".into(),
-            host: "http://www.xtangsanshu.com".into(),
+            host: "http://www.xtangsanshu.info".into(),
             group: "笔趣阁系列".into(),
             enabled: true,
             search_url: "http://www.xtangsanshu.info/s.php?ie=utf-8&s=&q=%s".into(),
@@ -133,8 +146,11 @@ pub fn builtin_presets() -> Vec<BookSource> {
             chapter_title_rule: "//div[@class='listmain']/dl/dd[position()>12]/a".into(),
             chapter_url_rule: "//div[@class='listmain']/dl/dd[position()>12]/a/@href".into(),
             chapter_next_url_rule: String::new(),
+            chapter_next_keyword_rule: String::new(),
+            chapter_next_keyword: String::new(),
             content_rule: "#content".into(),
             content_next_url_rule: String::new(),
+            content_next_keyword_rule: String::new(),
             content_next_keyword: String::new(),
             content_filter_regex: String::new(),
         },
@@ -155,8 +171,11 @@ pub fn builtin_presets() -> Vec<BookSource> {
             chapter_title_rule: "//*[@id=\"allChapter\"]/ul/li/a".into(),
             chapter_url_rule: "//*[@id=\"allChapter\"]/ul/li/a/@href".into(),
             chapter_next_url_rule: String::new(),
+            chapter_next_keyword_rule: String::new(),
+            chapter_next_keyword: String::new(),
             content_rule: "#BookText".into(),
             content_next_url_rule: String::new(),
+            content_next_keyword_rule: String::new(),
             content_next_keyword: String::new(),
             content_filter_regex: String::new(),
         },
@@ -177,12 +196,28 @@ pub fn builtin_presets() -> Vec<BookSource> {
             chapter_title_rule: "//div[@class='book_list clearfix']/ul/li/a".into(),
             chapter_url_rule: "//div[@class='book_list clearfix']/ul/li/a/@href".into(),
             chapter_next_url_rule: String::new(),
+            chapter_next_keyword_rule: String::new(),
+            chapter_next_keyword: String::new(),
             content_rule: "//div[@class='read_chapterDetail']/p".into(),
             content_next_url_rule: String::new(),
+            content_next_keyword_rule: String::new(),
             content_next_keyword: String::new(),
             content_filter_regex: String::new(),
         },
     ]
+}
+
+fn is_unsupported_legacy_api(item: &LegacyBookSource) -> bool {
+    let combined = format!(
+        "{}\n{}\n{}\n{}",
+        item.book_name_xpath,
+        item.book_mainpage_xpath,
+        item.chapter_title_xpath,
+        item.chapter_url_xpath
+    );
+    combined.contains("concat(")
+        || combined.contains("/data/")
+        || item.title.to_ascii_lowercase().contains("[api]")
 }
 
 /// Convert legacy binbyu/Reader `misc/bs.json` array into v4 BookSource items.
@@ -215,13 +250,21 @@ pub fn parse_import_sources(json_str: &str) -> Result<Vec<BookSource>, String> {
         } else {
             String::new()
         };
+        let unsupported_api = is_unsupported_legacy_api(&item);
 
         out.push(BookSource {
-            id: format!("legacy-{}", stable_id(&format!("{}-{}", item.title, item.host))),
+            id: format!(
+                "legacy-{}",
+                stable_id(&format!("{}-{}", item.title, item.host))
+            ),
             name: item.title,
             host: item.host,
-            group: "导入书源".into(),
-            enabled: true,
+            group: if unsupported_api {
+                "导入书源 (暂不支持API)".into()
+            } else {
+                "导入书源".into()
+            },
+            enabled: !unsupported_api,
             search_url: item.query_url,
             search_method: if item.query_method == 1 {
                 "POST".into()
@@ -245,13 +288,32 @@ pub fn parse_import_sources(json_str: &str) -> Result<Vec<BookSource>, String> {
             } else {
                 String::new()
             },
+            chapter_next_keyword_rule: if item.enable_chapter_next {
+                item.chapter_next_keyword_xpath
+            } else {
+                String::new()
+            },
+            chapter_next_keyword: if item.enable_chapter_next {
+                item.chapter_next_keyword
+            } else {
+                String::new()
+            },
             content_rule: item.content_xpath,
             content_next_url_rule: if item.enable_content_next {
                 item.content_next_url_xpath
             } else {
                 String::new()
             },
-            content_next_keyword: item.content_next_keyword,
+            content_next_keyword_rule: if item.enable_content_next {
+                item.content_next_keyword_xpath
+            } else {
+                String::new()
+            },
+            content_next_keyword: if item.enable_content_next {
+                item.content_next_keyword
+            } else {
+                String::new()
+            },
             content_filter_regex: filter,
         });
     }

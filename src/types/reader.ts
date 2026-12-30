@@ -70,8 +70,11 @@ export interface BookSource {
   chapterTitleRule: string;
   chapterUrlRule: string;
   chapterNextUrlRule: string;
+  chapterNextKeywordRule?: string;
+  chapterNextKeyword?: string;
   contentRule: string;
   contentNextUrlRule: string;
+  contentNextKeywordRule?: string;
   contentNextKeyword: string;
   contentFilterRegex: string;
 }

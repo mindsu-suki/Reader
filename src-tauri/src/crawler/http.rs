@@ -1,7 +1,11 @@
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use chardetng::EncodingDetector;
 use encoding_rs::{Encoding, GB18030, UTF_8};
+use once_cell::sync::Lazy;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, REFERER, USER_AGENT};
@@ -9,8 +13,29 @@ use reqwest::Client;
 use url::Url;
 
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MAX_HTML_BYTES: usize = 16 * 1024 * 1024;
+
+static CLIENT_CACHE: Lazy<Mutex<HashMap<(String, u64), Client>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+static CONTENT_TYPE_CHARSET_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"(?i)(?:^|[;\s])charset\s*=\s*["']?([a-z0-9_-]+)"#).unwrap());
+
+static HTML_META_CHARSET_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"(?i)<meta\b[^>]*charset\s*=\s*["']?([a-z0-9_-]+)"#).unwrap());
 
 pub fn build_client(proxy_url: &str, timeout_secs: u64) -> Result<Client, String> {
+    let p = proxy_url.trim().to_string();
+    let key = (p.clone(), timeout_secs);
+    if let Some(existing) = CLIENT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(existing);
+    }
+
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_UA));
     headers.insert(
@@ -29,13 +54,58 @@ pub fn build_client(proxy_url: &str, timeout_secs: u64) -> Result<Client, String
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(timeout_secs.min(10)));
 
-    let p = proxy_url.trim();
     if !p.is_empty() {
-        let proxy = reqwest::Proxy::all(p).map_err(|e| format!("代理配置无效: {e}"))?;
+        let proxy = reqwest::Proxy::all(&p).map_err(|e| format!("代理配置无效: {e}"))?;
         builder = builder.proxy(proxy);
     }
 
-    builder.build().map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
+    let client = builder
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+    CLIENT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, client.clone());
+    Ok(client)
+}
+
+/// Validate external HTTP/HTTPS URLs and reject loopback / link-local / cloud metadata SSRF targets.
+pub fn validate_public_http_url(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL 不能为空".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("URL 格式无效: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("仅支持 http:// 或 https:// 协议的链接".to_string());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("URL 缺少主机名".to_string());
+    };
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+    {
+        return Err("出于安全考虑，不允许直接访问本机地址".to_string());
+    }
+    let bare = lower_host.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        let blocked = match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if blocked {
+            return Err("出于安全考虑，不允许访问回环或链路本地地址".to_string());
+        }
+    }
+    Ok(parsed)
 }
 
 /// Encode search keyword according to site charset ("utf-8", "gbk", or "auto" -> utf-8).
@@ -58,59 +128,68 @@ pub fn encode_keyword(keyword: &str, charset: &str) -> String {
     }
 }
 
-pub fn resolve_url(base_url: &str, href: &str) -> String {
-    let trimmed = href.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return trimmed.to_string();
-    }
-    if trimmed.starts_with("//") {
-        if let Ok(base) = Url::parse(base_url) {
-            return format!("{}:{trimmed}", base.scheme());
-        }
-        return format!("https:{trimmed}");
-    }
-    if let Ok(base) = Url::parse(base_url) {
-        if let Ok(joined) = base.join(trimmed) {
-            return joined.to_string();
-        }
-    }
-    trimmed.to_string()
+pub fn normalize_url_key(url: &str) -> String {
+    let no_frag = url.split('#').next().unwrap_or(url);
+    no_frag.trim_end_matches('/').to_string()
 }
 
-/// Decode HTTP response bytes using explicit charset hint -> HTTP Content-Type -> HTML <meta> -> chardetng.
+/// Resolve `href` against `base_url`, allowing ONLY `http://` or `https://` URLs and stripping fragments.
+pub fn resolve_url(base_url: &str, href: &str) -> String {
+    let trimmed = href.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return String::new();
+    }
+
+    let resolved = if trimmed.starts_with("//") {
+        let scheme = Url::parse(base_url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.scheme().to_string())
+            .unwrap_or_else(|| "https".to_string());
+        Url::parse(&format!("{scheme}:{trimmed}")).ok()
+    } else if let Ok(abs) = Url::parse(trimmed) {
+        Some(abs)
+    } else if let Ok(base) = Url::parse(base_url) {
+        base.join(trimmed).ok()
+    } else {
+        None
+    };
+
+    let Some(mut url) = resolved else {
+        return String::new();
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return String::new();
+    }
+    url.set_fragment(None);
+    url.to_string()
+}
+
+fn is_gb_label(label: &str) -> bool {
+    matches!(label, "gbk" | "gb2312" | "gb18030" | "gb_2312-80" | "cp936")
+}
+
+/// Decode HTTP response bytes using explicit charset hint -> BOM -> HTTP Content-Type -> HTML <meta> -> chardetng.
 pub fn decode_html_bytes(bytes: &[u8], content_type: Option<&str>, charset_hint: &str) -> String {
     let hint = charset_hint.trim().to_ascii_lowercase();
     if !hint.is_empty() && hint != "auto" {
+        if is_gb_label(&hint) {
+            return GB18030.decode(bytes).0.into_owned();
+        }
         if let Some(enc) = Encoding::for_label(hint.as_bytes()) {
             return enc.decode(bytes).0.into_owned();
         }
     }
 
-    if let Some(ct) = content_type {
-        let lower = ct.to_ascii_lowercase();
-        if let Some(idx) = lower.find("charset=") {
-            let label = lower[idx + 8..]
-                .split([';', ' ', '"', '\''])
-                .next()
-                .unwrap_or("")
-                .trim();
-            if let Some(enc) = Encoding::for_label(label.as_bytes()) {
-                return enc.decode(bytes).0.into_owned();
-            }
-        }
+    if let Some((enc, bom_len)) = Encoding::for_bom(bytes) {
+        return enc.decode(&bytes[bom_len..]).0.into_owned();
     }
 
-    // Inspect head bytes for <meta charset="..."> or content="...charset=..."
-    let head_len = bytes.len().min(4096);
-    let head_ascii = String::from_utf8_lossy(&bytes[..head_len]).to_ascii_lowercase();
-    if let Ok(re) = Regex::new(r#"charset\s*=\s*["']?([a-z0-9_-]+)"#) {
-        if let Some(cap) = re.captures(&head_ascii) {
+    if let Some(ct) = content_type {
+        if let Some(cap) = CONTENT_TYPE_CHARSET_RE.captures(ct) {
             if let Some(m) = cap.get(1) {
-                let label = m.as_str();
-                if label.contains("gb") {
+                let label = m.as_str().to_ascii_lowercase();
+                if is_gb_label(&label) {
                     return GB18030.decode(bytes).0.into_owned();
                 }
                 if let Some(enc) = Encoding::for_label(label.as_bytes()) {
@@ -120,16 +199,32 @@ pub fn decode_html_bytes(bytes: &[u8], content_type: Option<&str>, charset_hint:
         }
     }
 
+    // Inspect anchored <meta ... charset=...> tags in the first 8KB
+    let head_len = bytes.len().min(8192);
+    let head_ascii = String::from_utf8_lossy(&bytes[..head_len]);
+    if let Some(cap) = HTML_META_CHARSET_RE.captures(&head_ascii) {
+        if let Some(m) = cap.get(1) {
+            let label = m.as_str().to_ascii_lowercase();
+            if is_gb_label(&label) {
+                return GB18030.decode(bytes).0.into_owned();
+            }
+            if let Some(enc) = Encoding::for_label(label.as_bytes()) {
+                return enc.decode(bytes).0.into_owned();
+            }
+        }
+    }
+
     if let Ok(utf8) = std::str::from_utf8(bytes) {
         return utf8.to_string();
     }
 
     let mut detector = EncodingDetector::new();
-    detector.feed(&bytes[..bytes.len().min(32 * 1024)], true);
+    let sample_len = bytes.len().min(32 * 1024);
+    detector.feed(&bytes[..sample_len], bytes.len() <= sample_len);
     let enc = detector.guess(None, true);
     if enc == UTF_8 {
         UTF_8.decode(bytes).0.into_owned()
-    } else if enc.name().to_ascii_lowercase().contains("gb") {
+    } else if enc.name().eq_ignore_ascii_case("gbk") {
         GB18030.decode(bytes).0.into_owned()
     } else {
         enc.decode(bytes).0.into_owned()
@@ -140,6 +235,50 @@ pub struct FetchResponse {
     pub final_url: String,
     pub status: u16,
     pub html: String,
+}
+
+async fn read_response_capped(
+    mut resp: reqwest::Response,
+    url: &str,
+    charset_hint: &str,
+    label: &str,
+) -> Result<FetchResponse, String> {
+    let status = resp.status().as_u16();
+    let final_url = resp.url().to_string();
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status} ({final_url})"));
+    }
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_HTML_BYTES {
+            return Err(format!("{label}响应体过大 ({len} bytes): {final_url}"));
+        }
+    }
+    let ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取{label}响应失败 ({url}): {e}"))?
+    {
+        if buf.len() + chunk.len() > MAX_HTML_BYTES {
+            return Err(format!(
+                "{label}响应体超过上限 ({MAX_HTML_BYTES} bytes): {final_url}"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    let html = decode_html_bytes(&buf, ct.as_deref(), charset_hint);
+    Ok(FetchResponse {
+        final_url,
+        status,
+        html,
+    })
 }
 
 pub async fn fetch_get(
@@ -158,23 +297,7 @@ pub async fn fetch_get(
         .send()
         .await
         .map_err(|e| format!("请求失败 ({url}): {e}"))?;
-    let status = resp.status().as_u16();
-    let final_url = resp.url().to_string();
-    let ct = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("读取响应体失败 ({url}): {e}"))?;
-    let html = decode_html_bytes(&bytes, ct.as_deref(), charset_hint);
-    Ok(FetchResponse {
-        final_url,
-        status,
-        html,
-    })
+    read_response_capped(resp, url, charset_hint, "").await
 }
 
 pub async fn fetch_post_form(
@@ -202,21 +325,46 @@ pub async fn fetch_post_form(
         .send()
         .await
         .map_err(|e| format!("POST 请求失败 ({url}): {e}"))?;
-    let status = resp.status().as_u16();
-    let final_url = resp.url().to_string();
-    let ct = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("读取 POST 响应失败 ({url}): {e}"))?;
-    let html = decode_html_bytes(&bytes, ct.as_deref(), charset_hint);
-    Ok(FetchResponse {
-        final_url,
-        status,
-        html,
-    })
+    read_response_capped(resp, url, charset_hint, "POST ").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_url_blocks_non_http_and_strips_fragment() {
+        assert_eq!(
+            resolve_url("https://example.com/book/1/", "javascript:void(0)"),
+            ""
+        );
+        assert_eq!(
+            resolve_url("https://example.com/book/1/", "JAVASCRIPT:alert(1)"),
+            ""
+        );
+        assert_eq!(
+            resolve_url("https://example.com/book/1/", "mailto:a@b.com"),
+            ""
+        );
+        assert_eq!(resolve_url("https://example.com/book/1/", "#top"), "");
+        assert_eq!(
+            resolve_url("https://example.com/book/1/", "ch2.html#list"),
+            "https://example.com/book/1/ch2.html"
+        );
+    }
+
+    #[test]
+    fn decode_html_bytes_parses_quoted_and_spaced_charset() {
+        let (gbk_bytes, _, _) = GB18030.encode("<html><body>你好世界</body></html>");
+        assert!(decode_html_bytes(&gbk_bytes, Some("text/html; charset = \"gbk\""), "auto")
+            .contains("你好世界"));
+    }
+
+    #[test]
+    fn validate_public_http_url_blocks_loopback_and_schemes() {
+        assert!(validate_public_http_url("https://example.com/book/1").is_ok());
+        assert!(validate_public_http_url("http://127.0.0.1:8080/a").is_err());
+        assert!(validate_public_http_url("http://169.254.169.254/latest").is_err());
+        assert!(validate_public_http_url("javascript:alert(1)").is_err());
+    }
 }

@@ -238,10 +238,21 @@ export function resolvePageDown(params: {
       targetIdx = lines.length;
     } else {
       const cur = lines[curIdx];
-      const curH = cur.bottom - cur.top;
-      // If the line fits inside clientHeight once aligned to top (e.g. pushed down by paddingY), align it first
-      if (cur.top > viewTop + 3 && curH <= clientHeight - BOTTOM_INSET) {
-        targetIdx = curIdx;
+      // If the line is pushed down from viewTop (e.g. by paddingY), align it first so ultra-tiny
+      // windows (< glyph height) never skip line 0 on the very first page down.
+      if (cur.top > viewTop + 3) {
+        const alignDesired = computeScrollTopForLine(
+          lines,
+          curIdx,
+          lineBoxHeight,
+          clientHeight,
+          startsAtDocBeginning && curIdx === 0,
+        );
+        if (alignDesired > scrollTop + 0.5) {
+          targetIdx = curIdx;
+        } else {
+          targetIdx = curIdx + 1;
+        }
       } else {
         targetIdx = curIdx + 1;
       }
@@ -251,6 +262,13 @@ export function resolvePageDown(params: {
   if (targetIdx >= lines.length) {
     if (reachesDocEnd && hasMoreNext) {
       return { kind: 'need-next-chapter' };
+    }
+    if (!reachesDocEnd) {
+      // Large blank gap beyond the current scan window: advance one viewport instead of jumping to maxScroll
+      const step = Math.min(maxScroll, Math.max(scrollTop + clientHeight, scrollTop + lineBoxHeight));
+      if (step > scrollTop + 0.5) {
+        return { kind: 'scroll', scrollTop: step };
+      }
     }
     if (scrollTop < maxScroll - 1) {
       return { kind: 'scroll', scrollTop: maxScroll };
@@ -340,6 +358,10 @@ export function resolvePageUp(params: {
   if (targetLastIdx < 0) {
     if (startsAtDocBeginning && hasMorePrev && scrollTop <= lineBoxHeight * 1.5) {
       return { kind: 'need-prev-chapter' };
+    }
+    if (!startsAtDocBeginning) {
+      // Large blank gap above scan window: step upward one viewport instead of jumping to top (0)
+      return { kind: 'scroll', scrollTop: Math.max(0, scrollTop - Math.max(clientHeight, lineBoxHeight)) };
     }
     return { kind: 'scroll', scrollTop: 0 };
   }

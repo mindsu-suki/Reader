@@ -1,10 +1,16 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use crate::crawler::presets::builtin_presets;
 use crate::models::{AppSettings, BookKind, BookMeta, BookSource, ChapterContent, ChapterMeta};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const DISGUISE_POOL: &[&str] = &[
     "SessionManager.java",
@@ -21,13 +27,24 @@ const DISGUISE_POOL: &[&str] = &[
     "IndexBuilder.cpp",
 ];
 
+pub fn validate_book_id(book_id: &str) -> Result<(), String> {
+    if book_id.is_empty()
+        || !book_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("无效的 book_id".to_string());
+    }
+    Ok(())
+}
+
 pub fn stable_id(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(16);
     for b in &digest[..8] {
-        use std::fmt::Write;
+        use std::fmt::Write as _;
         let _ = write!(&mut hex, "{:02x}", b);
     }
     hex
@@ -41,9 +58,69 @@ pub fn pick_disguise_filename(seed: &str) -> String {
     DISGUISE_POOL[idx].to_string()
 }
 
+fn backup_corrupt_file(path: &Path) {
+    let ts = chrono::Local::now().format("%Y%m%d%H%M%S").to_string();
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "data.json".to_string());
+    let bak = path.with_file_name(format!("{fname}.corrupt.{ts}.bak"));
+    let _ = fs::copy(path, bak);
+}
+
+pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create dir: {e}"))?;
+    }
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "data".to_string());
+    let tmp = path.with_file_name(format!("{fname}.{pid}.{seq}.tmp"));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = File::create(&tmp).map_err(|e| format!("Failed to create temp file: {e}"))?;
+        f.write_all(data)
+            .map_err(|e| format!("Failed to write temp file: {e}"))?;
+        let _ = f.sync_all();
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "Failed to replace target file: {}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+pub fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
+    write_bytes_atomic(path, content.as_bytes())
+}
+
 #[derive(Debug, Clone)]
 pub struct Storage {
     root: PathBuf,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl Storage {
@@ -64,7 +141,10 @@ impl Storage {
         };
 
         let _ = fs::create_dir_all(root.join("cache"));
-        Self { root }
+        Self {
+            root,
+            write_lock: Arc::new(Mutex::new(())),
+        }
     }
 
     fn is_writable_dir(dir: &Path) -> bool {
@@ -96,30 +176,37 @@ impl Storage {
         self.root.join("sources.json")
     }
 
-    fn book_cache_dir(&self, book_id: &str) -> PathBuf {
-        self.root.join("cache").join(book_id)
+    fn book_cache_dir(&self, book_id: &str) -> Result<PathBuf, String> {
+        validate_book_id(book_id)?;
+        Ok(self.root.join("cache").join(book_id))
+    }
+
+    fn chapter_cache_path(&self, book_id: &str, chapter_index: usize) -> Result<PathBuf, String> {
+        Ok(self
+            .book_cache_dir(book_id)?
+            .join(format!("ch_{chapter_index:05}.json")))
     }
 
     fn write_json_atomic<T: serde::Serialize>(&self, path: &Path, value: &T) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Failed to create dir: {e}"))?;
-        }
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let data = serde_json::to_string_pretty(value)
             .map_err(|e| format!("Failed to serialize json: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, data).map_err(|e| format!("Failed to write temp file: {e}"))?;
-        fs::rename(&tmp, path).or_else(|_| {
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp, path)
-        }).map_err(|e| format!("Failed to replace target file: {e}"))?;
-        Ok(())
+        write_bytes_atomic(path, data.as_bytes())
     }
 
     pub fn load_settings(&self) -> AppSettings {
-        fs::read_to_string(self.settings_path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
-            .unwrap_or_default()
+        let path = self.settings_path();
+        match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(settings) => settings,
+                Err(_) => {
+                    backup_corrupt_file(&path);
+                    AppSettings::default()
+                }
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => AppSettings::default(),
+            Err(_) => AppSettings::default(),
+        }
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
@@ -127,16 +214,28 @@ impl Storage {
     }
 
     pub fn load_books(&self) -> Vec<BookMeta> {
-        let mut books: Vec<BookMeta> = fs::read_to_string(self.books_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-
-        if books.is_empty() {
-            books.push(demo_book_meta());
-            let _ = self.save_books(&books);
+        let path = self.books_path();
+        match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<Vec<BookMeta>>(&raw) {
+                Ok(mut books) => {
+                    if books.is_empty() {
+                        books.push(demo_book_meta());
+                    }
+                    books
+                }
+                Err(_) => {
+                    // Never overwrite a corrupt books.json silently!
+                    backup_corrupt_file(&path);
+                    vec![demo_book_meta()]
+                }
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let books = vec![demo_book_meta()];
+                let _ = self.save_books(&books);
+                books
+            }
+            Err(_) => vec![demo_book_meta()],
         }
-        books
     }
 
     pub fn save_books(&self, books: &[BookMeta]) -> Result<(), String> {
@@ -144,17 +243,22 @@ impl Storage {
     }
 
     pub fn load_sources(&self) -> Vec<BookSource> {
-        let existing: Option<Vec<BookSource>> = fs::read_to_string(self.sources_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok());
-
-        match existing {
-            Some(list) if !list.is_empty() => list,
-            _ => {
+        let path = self.sources_path();
+        match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<Vec<BookSource>>(&raw) {
+                Ok(list) => list,
+                Err(_) => {
+                    // Never overwrite a corrupt sources.json silently!
+                    backup_corrupt_file(&path);
+                    builtin_presets()
+                }
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => {
                 let presets = builtin_presets();
                 let _ = self.save_sources(&presets);
                 presets
             }
+            Err(_) => builtin_presets(),
         }
     }
 
@@ -163,27 +267,28 @@ impl Storage {
     }
 
     pub fn load_chapters_meta(&self, book_id: &str) -> Option<Vec<ChapterMeta>> {
-        let path = self.book_cache_dir(book_id).join("chapters.json");
+        let path = self.book_cache_dir(book_id).ok()?.join("chapters.json");
         let raw = fs::read_to_string(path).ok()?;
         let mut list: Vec<ChapterMeta> = serde_json::from_str(&raw).ok()?;
         for ch in &mut list {
-            ch.cached = self.chapter_cache_path(book_id, ch.index).exists();
+            ch.cached = self.has_cached_chapter(book_id, ch.index);
         }
         Some(list)
     }
 
     pub fn save_chapters_meta(&self, book_id: &str, chapters: &[ChapterMeta]) -> Result<(), String> {
-        let path = self.book_cache_dir(book_id).join("chapters.json");
+        let path = self.book_cache_dir(book_id)?.join("chapters.json");
         self.write_json_atomic(&path, &chapters)
     }
 
-    fn chapter_cache_path(&self, book_id: &str, chapter_index: usize) -> PathBuf {
-        self.book_cache_dir(book_id)
-            .join(format!("ch_{chapter_index:05}.json"))
+    pub fn has_cached_chapter(&self, book_id: &str, chapter_index: usize) -> bool {
+        self.chapter_cache_path(book_id, chapter_index)
+            .map(|p| p.exists())
+            .unwrap_or(false)
     }
 
     pub fn load_cached_chapter(&self, book_id: &str, chapter_index: usize) -> Option<ChapterContent> {
-        let path = self.chapter_cache_path(book_id, chapter_index);
+        let path = self.chapter_cache_path(book_id, chapter_index).ok()?;
         let raw = fs::read_to_string(path).ok()?;
         let mut content: ChapterContent = serde_json::from_str(&raw).ok()?;
         content.from_cache = true;
@@ -191,12 +296,12 @@ impl Storage {
     }
 
     pub fn save_cached_chapter(&self, content: &ChapterContent) -> Result<(), String> {
-        let path = self.chapter_cache_path(&content.book_id, content.chapter_index);
+        let path = self.chapter_cache_path(&content.book_id, content.chapter_index)?;
         self.write_json_atomic(&path, content)
     }
 
     pub fn clear_book_cache(&self, book_id: &str) -> Result<(), String> {
-        let dir = self.book_cache_dir(book_id);
+        let dir = self.book_cache_dir(book_id)?;
         if dir.exists() {
             fs::remove_dir_all(&dir).map_err(|e| format!("Failed to clear cache: {e}"))?;
         }
@@ -230,18 +335,21 @@ pub fn demo_chapters_meta() -> Vec<ChapterMeta> {
             title: "第1章 悬浮窗融入 IDE 指南".to_string(),
             url: String::new(),
             cached: true,
+            remote_index: None,
         },
         ChapterMeta {
             index: 1,
             title: "第2章 笔趣阁与无广告书源抓取".to_string(),
             url: String::new(),
             cached: true,
+            remote_index: None,
         },
         ChapterMeta {
             index: 2,
             title: "第3章 快捷键与隐身操控".to_string(),
             url: String::new(),
             cached: true,
+            remote_index: None,
         },
     ]
 }
@@ -287,5 +395,22 @@ pub fn demo_chapter_content(chapter_index: usize) -> ChapterContent {
         raw_char_count,
         cleaned_ads_count: 0,
         from_cache: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_book_id_blocks_traversal() {
+        assert!(validate_book_id("demo-guide").is_ok());
+        assert!(validate_book_id("local-a1b2c3d4").is_ok());
+        assert!(validate_book_id("ol_123").is_ok());
+        assert!(validate_book_id("").is_err());
+        assert!(validate_book_id("..").is_err());
+        assert!(validate_book_id("../secret").is_err());
+        assert!(validate_book_id("C:\\Windows").is_err());
+        assert!(validate_book_id("a/b").is_err());
     }
 }

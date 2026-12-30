@@ -3,7 +3,7 @@ export interface ParsedHotkey {
   alt: boolean;
   shift: boolean;
   meta: boolean;
-  key: string; // Canonical key name: A-Z, 0-9, F1-F24, Space, ArrowLeft, PageUp, [, ], etc.
+  key: string; // Canonical key name: A-Z, 0-9, F1-F24, Space, ArrowLeft, NumpadAdd, etc.
 }
 
 const MODIFIER_KEYS = new Set([
@@ -43,6 +43,21 @@ const CODE_TO_KEY: Record<string, string> = {
   Equal: '=',
   Backquote: '`',
   Backslash: '\\',
+  Numpad0: 'Numpad0',
+  Numpad1: 'Numpad1',
+  Numpad2: 'Numpad2',
+  Numpad3: 'Numpad3',
+  Numpad4: 'Numpad4',
+  Numpad5: 'Numpad5',
+  Numpad6: 'Numpad6',
+  Numpad7: 'Numpad7',
+  Numpad8: 'Numpad8',
+  Numpad9: 'Numpad9',
+  NumpadAdd: 'NumpadAdd',
+  NumpadSubtract: 'NumpadSubtract',
+  NumpadMultiply: 'NumpadMultiply',
+  NumpadDivide: 'NumpadDivide',
+  NumpadDecimal: 'NumpadDecimal',
 };
 
 const KEY_ALIASES: Record<string, string> = {
@@ -73,7 +88,12 @@ const KEY_ALIASES: Record<string, string> = {
   backspace: 'Backspace',
   home: 'Home',
   end: 'End',
-  plus: '=',
+  plus: 'NumpadAdd',
+  numpadadd: 'NumpadAdd',
+  numpadsubtract: 'NumpadSubtract',
+  numpadmultiply: 'NumpadMultiply',
+  numpaddivide: 'NumpadDivide',
+  numpaddecimal: 'NumpadDecimal',
   comma: ',',
   period: '.',
   bracketleft: '[',
@@ -87,12 +107,59 @@ const KEY_ALIASES: Record<string, string> = {
   backslash: '\\',
 };
 
+const SUPPORTED_GLOBAL_KEYS = new Set([
+  'Space',
+  'Enter',
+  'Tab',
+  'Backspace',
+  'Delete',
+  'Insert',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Escape',
+  '[',
+  ']',
+  ',',
+  '.',
+  '/',
+  ';',
+  "'",
+  '-',
+  '=',
+  '`',
+  '\\',
+  'Numpad0',
+  'Numpad1',
+  'Numpad2',
+  'Numpad3',
+  'Numpad4',
+  'Numpad5',
+  'Numpad6',
+  'Numpad7',
+  'Numpad8',
+  'Numpad9',
+  'NumpadAdd',
+  'NumpadSubtract',
+  'NumpadMultiply',
+  'NumpadDivide',
+  'NumpadDecimal',
+]);
+
 export function normalizeKeyToken(raw: string): string {
+  // Handle single space BEFORE trimming so ' ' alias isn't discarded as empty
+  if (raw === ' ') return 'Space';
   const trimmed = raw.trim();
   if (!trimmed) return '';
   if (/^[a-zA-Z]$/.test(trimmed)) return trimmed.toUpperCase();
   if (/^[0-9]$/.test(trimmed)) return trimmed;
   if (/^[fF]([1-9]|1[0-9]|2[0-4])$/.test(trimmed)) return trimmed.toUpperCase();
+  if (/^numpad[0-9]$/i.test(trimmed)) return `Numpad${trimmed.slice(6)}`;
   const alias = KEY_ALIASES[trimmed.toLowerCase()];
   if (alias) return alias;
   return trimmed;
@@ -100,14 +167,31 @@ export function normalizeKeyToken(raw: string): string {
 
 export function parseHotkey(spec: string | null | undefined): ParsedHotkey | null {
   if (!spec) return null;
+  if (spec === ' ') {
+    return { ctrl: false, alt: false, shift: false, meta: false, key: 'Space' };
+  }
   const trimmed = spec.trim();
   if (!trimmed) return null;
 
-  // Handle standalone '+' or combos ending with '+'
-  const parts = trimmed
+  // Handle standalone '+' or combos ending with '++' (e.g. 'Ctrl++')
+  let working = trimmed;
+  let trailingPlus = false;
+  if (working === '+') {
+    return { ctrl: false, alt: false, shift: false, meta: false, key: 'NumpadAdd' };
+  }
+  if (working.endsWith('++')) {
+    working = working.slice(0, -2);
+    trailingPlus = true;
+  }
+
+  const parts = working
     .split('+')
     .map((p) => p.trim())
     .filter(Boolean);
+
+  if (trailingPlus) {
+    parts.push('NumpadAdd');
+  }
 
   if (parts.length === 0) return null;
 
@@ -125,7 +209,13 @@ export function parseHotkey(spec: string | null | undefined): ParsedHotkey | nul
       alt = true;
     } else if (lower === 'shift') {
       shift = true;
-    } else if (lower === 'meta' || lower === 'super' || lower === 'win' || lower === 'cmd' || lower === 'command') {
+    } else if (
+      lower === 'meta' ||
+      lower === 'super' ||
+      lower === 'win' ||
+      lower === 'cmd' ||
+      lower === 'command'
+    ) {
       meta = true;
     } else {
       key = normalizeKeyToken(part);
@@ -153,7 +243,7 @@ export function normalizeHotkeyString(spec: string | null | undefined): string {
 
 /**
  * Extract canonical main key from a KeyboardEvent.
- * Prefers physical `e.code` for letters/digits/F-keys so Chinese IME (`e.key === 'Process'`)
+ * Prefers physical `e.code` for letters/digits/numpad/F-keys so Chinese IME (`e.key === 'Process'`)
  * and CapsLock never break single-key shortcuts like W / S / F11.
  */
 export function eventToCanonicalKey(e: Pick<KeyboardEvent, 'key' | 'code'>): string | null {
@@ -222,16 +312,20 @@ export function matchesHotkey(
 }
 
 /**
- * Validate whether a shortcut string is safe to register as a system-wide global hotkey.
- * Requires at least one modifier (Ctrl/Alt/Shift/Super) OR a function key (F1-F24)
- * so normal typing in other apps (IDEA / VS Code) is never hijacked.
+ * Validate whether a shortcut string is safe and supported as a system-wide global hotkey.
+ * Requires at least one modifier (Ctrl/Alt/Shift/Super) OR a function key (F1-F24),
+ * and rejects unsupported symbols (like raw `*` / `?`).
  */
 export function isValidGlobalHotkey(spec: string): boolean {
   const parsed = parseHotkey(spec);
   if (!parsed) return false;
   const hasModifier = parsed.ctrl || parsed.alt || parsed.shift || parsed.meta;
   const isFunctionKey = /^F([1-9]|1[0-9]|2[0-4])$/i.test(parsed.key);
-  return hasModifier || isFunctionKey;
+  const isSupportedKey =
+    /^[A-Z0-9]$/.test(parsed.key) ||
+    isFunctionKey ||
+    SUPPORTED_GLOBAL_KEYS.has(parsed.key);
+  return isSupportedKey && (hasModifier || isFunctionKey);
 }
 
 /**
@@ -250,6 +344,11 @@ export function formatHotkeyLabel(spec: string | null | undefined): string {
     PageDown: 'PgDn',
     Space: 'Space',
     Escape: 'Esc',
+    NumpadAdd: 'Num+',
+    NumpadSubtract: 'Num-',
+    NumpadMultiply: 'Num*',
+    NumpadDivide: 'Num/',
+    NumpadDecimal: 'Num.',
   };
 
   const parts: string[] = [];

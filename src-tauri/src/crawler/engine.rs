@@ -1,16 +1,31 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Instant;
 
+use once_cell::sync::Lazy;
+use regex::Regex;
 use scraper::Html;
+use tokio::sync::Semaphore;
+use url::Url;
 
-use crate::cleaner::clean_novel_text;
-use crate::crawler::http::{build_client, encode_keyword, fetch_get, fetch_post_form, resolve_url};
-use crate::crawler::selector::select_values;
+use crate::cleaner::clean_novel_text_with_options;
+use crate::crawler::http::{
+    build_client, encode_keyword, fetch_get, fetch_post_form, normalize_url_key, resolve_url,
+};
+use crate::crawler::selector::{select_values, select_values_aligned};
 use crate::crawler::smart_extract::{smart_extract_content, smart_extract_toc};
 use crate::models::{
     BookSource, ChapterContent, ChapterMeta, CleanRule, RuleTestPreview, SearchResultItem,
     SourceHealthResult,
 };
+
+const MAX_SEARCH_CONCURRENCY: usize = 8;
+const MAX_TOC_PAGES: usize = 150;
+const MAX_CONTENT_SUBPAGES: usize = 20;
+
+static TRAILING_PAGE_SUFFIX_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[_-]\d+$").unwrap());
+static TITLE_TAIL_PAGE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^[（(\[\s第0-9/页章回节：:.\-—_!！?？]*$").unwrap());
 
 pub async fn search_single_source(
     source: &BookSource,
@@ -33,29 +48,33 @@ pub async fn search_single_source(
     };
 
     let doc = Html::parse_document(&resp.html);
-    let names = select_values(&doc, &source.book_name_rule, false);
-    let urls = select_values(&doc, &source.book_url_rule, false);
+    let names = select_values_aligned(&doc, &source.book_name_rule, false);
+    let urls = select_values_aligned(&doc, &source.book_url_rule, false);
     let authors = if source.book_author_rule.trim().is_empty() {
         vec![]
     } else {
-        select_values(&doc, &source.book_author_rule, false)
+        select_values_aligned(&doc, &source.book_author_rule, false)
     };
 
     let count = names.len().min(urls.len()).min(30);
     let mut items = Vec::with_capacity(count);
     for i in 0..count {
-        let full_url = resolve_url(&resp.final_url, &urls[i]);
+        let (Some(name), Some(raw_url)) = (&names[i], &urls[i]) else {
+            continue;
+        };
+        let full_url = resolve_url(&resp.final_url, raw_url);
         if full_url.is_empty() {
             continue;
         }
+        let author = authors
+            .get(i)
+            .and_then(|o| o.clone())
+            .unwrap_or_else(|| "未知作者".to_string());
         items.push(SearchResultItem {
             source_id: source.id.clone(),
             source_name: source.name.clone(),
-            title: names[i].clone(),
-            author: authors
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| "未知作者".to_string()),
+            title: name.clone(),
+            author,
             book_url: full_url,
         });
     }
@@ -67,7 +86,10 @@ pub async fn search_all_sources(
     keyword: &str,
     source_id: Option<&str>,
     proxy_url: &str,
-) -> Vec<SearchResultItem> {
+) -> Result<Vec<SearchResultItem>, String> {
+    // Fail fast on invalid proxy configuration instead of silently returning empty search results
+    let _ = build_client(proxy_url, 12)?;
+
     let targets: Vec<BookSource> = sources
         .iter()
         .filter(|s| {
@@ -80,22 +102,46 @@ pub async fn search_all_sources(
         .cloned()
         .collect();
 
+    if targets.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let sem = Arc::new(Semaphore::new(MAX_SEARCH_CONCURRENCY));
     let mut handles = Vec::with_capacity(targets.len());
     for src in targets {
         let kw = keyword.to_string();
         let proxy = proxy_url.to_string();
+        let permit_sem = Arc::clone(&sem);
         handles.push(tokio::spawn(async move {
-            search_single_source(&src, &kw, &proxy).await.unwrap_or_default()
+            let _permit = permit_sem.acquire().await.ok();
+            search_single_source(&src, &kw, &proxy).await
         }));
     }
 
     let mut merged = Vec::new();
+    let mut first_err: Option<String> = None;
+    let mut succeeded = 0usize;
     for h in handles {
-        if let Ok(mut list) = h.await {
-            merged.append(&mut list);
+        match h.await {
+            Ok(Ok(mut list)) => {
+                succeeded += 1;
+                merged.append(&mut list);
+            }
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(_) => {}
         }
     }
-    merged
+
+    if succeeded == 0 {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    }
+    Ok(merged)
 }
 
 pub async fn check_source_health(source: BookSource, proxy_url: String) -> SourceHealthResult {
@@ -118,7 +164,7 @@ pub async fn check_source_health(source: BookSource, proxy_url: String) -> Sourc
     match client.get(&source.host).send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            let ok = (200..400).contains(&status);
+            let ok = (200..300).contains(&status);
             SourceHealthResult {
                 source_id: source.id,
                 source_name: source.name,
@@ -145,13 +191,62 @@ pub async fn check_source_health(source: BookSource, proxy_url: String) -> Sourc
     }
 }
 
+fn pick_next_url_with_keyword(
+    doc: &Html,
+    final_url: &str,
+    url_rule: &str,
+    keyword_rule: &str,
+    keyword: &str,
+) -> Option<String> {
+    if url_rule.trim().is_empty() {
+        return None;
+    }
+    let url_candidates = select_values_aligned(doc, url_rule, false);
+    if url_candidates.is_empty() {
+        return None;
+    }
+
+    let kw = keyword.trim();
+    if !kw.is_empty() && !keyword_rule.trim().is_empty() {
+        let kw_candidates = select_values_aligned(doc, keyword_rule, false);
+        for (idx, maybe_txt) in kw_candidates.iter().enumerate() {
+            if let Some(txt) = maybe_txt {
+                if txt.contains(kw) {
+                    if let Some(Some(href)) = url_candidates.get(idx) {
+                        let resolved = resolve_url(final_url, href);
+                        if !resolved.is_empty() {
+                            return Some(resolved);
+                        }
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    url_candidates
+        .into_iter()
+        .flatten()
+        .find_map(|href| {
+            let resolved = resolve_url(final_url, &href);
+            if resolved.is_empty() {
+                None
+            } else {
+                Some(resolved)
+            }
+        })
+}
+
 pub async fn fetch_online_chapters(
     source: &BookSource,
     book_url: &str,
     proxy_url: &str,
 ) -> Result<Vec<ChapterMeta>, String> {
     let client = build_client(proxy_url, 15)?;
-    let mut toc_url = book_url.to_string();
+    let mut toc_url = resolve_url(&source.host, book_url);
+    if toc_url.is_empty() {
+        toc_url = book_url.to_string();
+    }
 
     // Optional intermediate detail page -> chapter list page
     if !source.chapter_page_rule.trim().is_empty() {
@@ -169,18 +264,28 @@ pub async fn fetch_online_chapters(
     let mut seen_urls = HashSet::new();
     let mut visited_pages = HashSet::new();
 
-    for _page_guard in 0..30 {
-        if !visited_pages.insert(toc_url.clone()) {
+    for _page_guard in 0..MAX_TOC_PAGES {
+        let req_key = normalize_url_key(&toc_url);
+        if req_key.is_empty() || !visited_pages.insert(req_key) {
             break;
         }
-        let resp = fetch_get(&client, &toc_url, Some(&source.host), &source.charset).await?;
-        let doc = Html::parse_document(&resp.html);
+        let resp = match fetch_get(&client, &toc_url, Some(&source.host), &source.charset).await {
+            Ok(r) => r,
+            Err(e) => {
+                // Never discard chapters already collected from earlier pages
+                if chapters.is_empty() {
+                    return Err(e);
+                }
+                break;
+            }
+        };
+        visited_pages.insert(normalize_url_key(&resp.final_url));
 
-        let titles = select_values(&doc, &source.chapter_title_rule, false);
-        let urls = select_values(&doc, &source.chapter_url_rule, false);
+        let doc = Html::parse_document(&resp.html);
+        let titles = select_values_aligned(&doc, &source.chapter_title_rule, false);
+        let urls = select_values_aligned(&doc, &source.chapter_url_rule, false);
 
         if titles.is_empty() || urls.is_empty() {
-            // Automatic fallback to smart TOC extractor if site template shifted slightly
             if chapters.is_empty() {
                 if let Ok(smart) = smart_extract_toc(&resp.html, &resp.final_url) {
                     return Ok(smart.chapters);
@@ -191,27 +296,34 @@ pub async fn fetch_online_chapters(
 
         let n = titles.len().min(urls.len());
         for i in 0..n {
-            let ch_url = resolve_url(&resp.final_url, &urls[i]);
-            if ch_url.is_empty() || !seen_urls.insert(ch_url.clone()) {
+            let (Some(title), Some(raw_url)) = (&titles[i], &urls[i]) else {
+                continue;
+            };
+            let ch_url = resolve_url(&resp.final_url, raw_url);
+            let ch_key = normalize_url_key(&ch_url);
+            if ch_url.is_empty() || !seen_urls.insert(ch_key) {
                 continue;
             }
             chapters.push(ChapterMeta {
                 index: chapters.len(),
-                title: titles[i].clone(),
+                title: title.clone(),
                 url: ch_url,
                 cached: false,
+                remote_index: None,
             });
         }
 
-        if source.chapter_next_url_rule.trim().is_empty() {
-            break;
-        }
-        let next_candidates = select_values(&doc, &source.chapter_next_url_rule, false);
-        let Some(next_href) = next_candidates.first() else {
+        let next_opt = pick_next_url_with_keyword(
+            &doc,
+            &resp.final_url,
+            &source.chapter_next_url_rule,
+            &source.chapter_next_keyword_rule,
+            &source.chapter_next_keyword,
+        );
+        let Some(next_url) = next_opt else {
             break;
         };
-        let next_url = resolve_url(&resp.final_url, next_href);
-        if next_url.is_empty() || next_url == toc_url {
+        if visited_pages.contains(&normalize_url_key(&next_url)) {
             break;
         }
         toc_url = next_url;
@@ -239,12 +351,21 @@ pub async fn fetch_online_chapter_content(
     let mut visited = HashSet::new();
     let mut combined_raw = String::new();
 
-    // Support up to 8 paginated sub-pages per chapter (common on Biquge mobile/web mirrors)
-    for _ in 0..8 {
-        if !visited.insert(page_url.clone()) {
+    for _ in 0..MAX_CONTENT_SUBPAGES {
+        let req_key = normalize_url_key(&page_url);
+        if req_key.is_empty() || !visited.insert(req_key) {
             break;
         }
-        let resp = fetch_get(&client, &page_url, referer, charset).await?;
+        let resp = match fetch_get(&client, &page_url, referer, charset).await {
+            Ok(r) => r,
+            Err(e) => {
+                if combined_raw.is_empty() {
+                    return Err(e);
+                }
+                break;
+            }
+        };
+        visited.insert(normalize_url_key(&resp.final_url));
 
         let (part_text, next_url) = if let Some(src) = source {
             let doc = Html::parse_document(&resp.html);
@@ -260,13 +381,14 @@ pub async fn fetch_online_chapter_content(
                     text = smart.raw_text;
                     next = smart.next_page_url;
                 }
-            } else if !src.content_next_url_rule.trim().is_empty() {
-                if let Some(href) = select_values(&doc, &src.content_next_url_rule, false).first() {
-                    let resolved = resolve_url(&resp.final_url, href);
-                    if !resolved.is_empty() && resolved != resp.final_url {
-                        next = Some(resolved);
-                    }
-                }
+            } else {
+                next = pick_next_url_with_keyword(
+                    &doc,
+                    &resp.final_url,
+                    &src.content_next_url_rule,
+                    &src.content_next_keyword_rule,
+                    &src.content_next_keyword,
+                );
             }
             (text, next)
         } else {
@@ -282,7 +404,10 @@ pub async fn fetch_online_chapter_content(
         }
 
         match next_url {
-            Some(next) if is_same_chapter_subpage(&chapter.url, &next) => {
+            Some(next)
+                if !visited.contains(&normalize_url_key(&next))
+                    && is_same_chapter_subpage(&chapter.url, &next) =>
+            {
                 page_url = next;
             }
             _ => break,
@@ -293,22 +418,36 @@ pub async fn fetch_online_chapter_content(
         .map(|s| s.content_filter_regex.as_str())
         .filter(|s| !s.trim().is_empty());
 
-    let cleaned = clean_novel_text(
+    // `scraper` already decoded HTML entities, so avoid double-decoding.
+    let cleaned = clean_novel_text_with_options(
         &combined_raw,
         enable_builtin_clean,
         custom_clean_rules,
         extra_regex,
+        false,
     );
 
-    // Strip redundant first paragraph if it duplicates the chapter title (common on Biquge pages)
+    // Strip redundant first paragraph only on exact match or pure page-marker suffix
     let mut paragraphs = cleaned.paragraphs;
     if let Some(first) = paragraphs.first() {
         let norm_first: String = first.chars().filter(|c| !c.is_whitespace()).collect();
-        let norm_title: String = chapter.title.chars().filter(|c| !c.is_whitespace()).collect();
-        if !norm_title.is_empty()
-            && (norm_first == norm_title || norm_first.starts_with(&norm_title) && norm_first.chars().count() <= norm_title.chars().count() + 8)
-        {
-            paragraphs.remove(0);
+        let norm_title: String = chapter
+            .title
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if !norm_title.is_empty() {
+            let is_dup = norm_first == norm_title
+                || norm_first
+                    .strip_prefix(&norm_title)
+                    .map(|tail| {
+                        tail.chars().count() <= 8
+                            && TITLE_TAIL_PAGE_RE.is_match(tail)
+                    })
+                    .unwrap_or(false);
+            if is_dup {
+                paragraphs.remove(0);
+            }
         }
     }
 
@@ -327,31 +466,73 @@ pub async fn fetch_online_chapter_content(
     })
 }
 
-/// Guard against accidentally concatenating the *next chapter* when looking for "下一页" pagination.
-fn is_same_chapter_subpage(base_chapter_url: &str, candidate_url: &str) -> bool {
-    let base_trimmed = base_chapter_url.trim_end_matches('/');
-    let cand_trimmed = candidate_url.trim_end_matches('/');
-    let stem_a = base_trimmed
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .split('.')
-        .next()
-        .unwrap_or("");
-    let stem_b = cand_trimmed
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .split('.')
-        .next()
-        .unwrap_or("");
-    if stem_a.is_empty() || stem_b.is_empty() {
+/// Strictly verify `candidate_url` is a continuation sub-page of `base_chapter_url` (never the next chapter).
+pub fn is_same_chapter_subpage(base_chapter_url: &str, candidate_url: &str) -> bool {
+    let Ok(base) = Url::parse(base_chapter_url) else {
+        return false;
+    };
+    let Ok(cand) = Url::parse(candidate_url) else {
+        return false;
+    };
+    if !matches!(cand.scheme(), "http" | "https") {
         return false;
     }
-    stem_b.starts_with(&format!("{stem_a}_"))
-        || stem_b.starts_with(&format!("{stem_a}-"))
-        || cand_trimmed.starts_with(&format!("{base_trimmed}/"))
-        || candidate_url.contains("page=")
+    if base.scheme() != cand.scheme()
+        || base.host_str() != cand.host_str()
+        || base.port_or_known_default() != cand.port_or_known_default()
+    {
+        return false;
+    }
+
+    // Query-string pagination: require identical path and identical non-`page` query parameters
+    let mut base_params: Vec<(String, String)> = base
+        .query_pairs()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("page"))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mut cand_params: Vec<(String, String)> = cand
+        .query_pairs()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("page"))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let cand_has_page = cand
+        .query_pairs()
+        .any(|(k, _)| k.eq_ignore_ascii_case("page"));
+    if cand_has_page {
+        base_params.sort();
+        cand_params.sort();
+        return base.path() == cand.path() && base_params == cand_params;
+    }
+
+    let base_path = base.path().trim_end_matches('/');
+    let cand_path = cand.path().trim_end_matches('/');
+    let (base_dir, base_file) = base_path.rsplit_once('/').unwrap_or(("", base_path));
+    let (cand_dir, cand_file) = cand_path.rsplit_once('/').unwrap_or(("", cand_path));
+
+    let raw_stem_a = base_file.split('.').next().unwrap_or("");
+    let raw_stem_b = cand_file.split('.').next().unwrap_or("");
+    if raw_stem_a.is_empty() || raw_stem_b.is_empty() {
+        return false;
+    }
+
+    // Support `100.html` -> `100/2.html`
+    if cand_path.starts_with(&format!("{base_dir}/{raw_stem_a}/")) {
+        return true;
+    }
+
+    if base_dir != cand_dir {
+        return false;
+    }
+
+    // Normalize trailing `_1` / `-1` on page 1 so `100-1.html` -> `100-2.html` matches
+    let norm_a = TRAILING_PAGE_SUFFIX_RE.replace(raw_stem_a, "");
+    let norm_b = TRAILING_PAGE_SUFFIX_RE.replace(raw_stem_b, "");
+    if raw_stem_a != norm_a.as_ref() && norm_a == norm_b && raw_stem_b != raw_stem_a {
+        return true;
+    }
+
+    raw_stem_b.starts_with(&format!("{raw_stem_a}_"))
+        || raw_stem_b.starts_with(&format!("{raw_stem_a}-"))
 }
 
 pub async fn test_rule_on_url(
@@ -446,7 +627,7 @@ pub async fn test_rule_on_url(
             select_values(&doc, rule, true).join("\n")
         };
 
-        let cleaned = clean_novel_text(&raw, true, &[], None);
+        let cleaned = clean_novel_text_with_options(&raw, true, &[], None, false);
         let preview = cleaned
             .paragraphs
             .iter()
@@ -470,5 +651,34 @@ pub async fn test_rule_on_url(
                 None
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subpage_check_blocks_next_chapter_and_allows_dash_series() {
+        assert!(is_same_chapter_subpage(
+            "https://site.com/book/100.html",
+            "https://site.com/book/100_2.html"
+        ));
+        assert!(is_same_chapter_subpage(
+            "https://site.com/book/100-1.html",
+            "https://site.com/book/100-2.html"
+        ));
+        assert!(is_same_chapter_subpage(
+            "https://site.com/read.php?id=100&page=1",
+            "https://site.com/read.php?id=100&page=2"
+        ));
+        assert!(!is_same_chapter_subpage(
+            "https://site.com/read.php?id=100&page=1",
+            "https://site.com/read.php?id=101&page=1"
+        ));
+        assert!(!is_same_chapter_subpage(
+            "https://site.com/book1/100.html",
+            "https://other.com/book2/100_2.html"
+        ));
     }
 }

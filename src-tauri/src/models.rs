@@ -31,6 +31,9 @@ pub struct ChapterMeta {
     pub url: String,
     #[serde(default)]
     pub cached: bool,
+    /// Original remote chapter index (e.g. Legado 1-based / non-contiguous index).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,12 +130,18 @@ pub struct BookSource {
     pub chapter_url_rule: String,
     #[serde(default)]
     pub chapter_next_url_rule: String,
+    #[serde(default)]
+    pub chapter_next_keyword_rule: String,
+    #[serde(default)]
+    pub chapter_next_keyword: String,
 
     // Chapter content selectors
     #[serde(default)]
     pub content_rule: String,
     #[serde(default)]
     pub content_next_url_rule: String,
+    #[serde(default)]
+    pub content_next_keyword_rule: String,
     #[serde(default)]
     pub content_next_keyword: String,
 
@@ -328,11 +337,17 @@ pub struct LegacyBookSource {
     #[serde(default)]
     pub chapter_next_url_xpath: String,
     #[serde(default)]
+    pub chapter_next_keyword_xpath: String,
+    #[serde(default)]
+    pub chapter_next_keyword: String,
+    #[serde(default)]
     pub content_xpath: String,
     #[serde(default)]
     pub enable_content_next: bool,
     #[serde(default)]
     pub content_next_url_xpath: String,
+    #[serde(default)]
+    pub content_next_keyword_xpath: String,
     #[serde(default)]
     pub content_next_keyword: String,
     #[serde(default)]

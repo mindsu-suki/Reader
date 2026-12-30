@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { api, DEFAULT_SETTINGS } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
-import { IDE_BLEND_PRESETS, hexToRgba } from '../../themes/ideThemes';
+import { IDE_BLEND_PRESETS, hexToRgba, normalizeHexColor } from '../../themes/ideThemes';
 import { AppSettings, CleanRule, PrefixStyle } from '../../types/reader';
 import {
   eventToHotkeyString,
@@ -105,6 +105,51 @@ const LOCAL_HOTKEYS: HotkeyMeta[] = [
 
 const ALL_HOTKEYS: HotkeyMeta[] = [...GLOBAL_HOTKEYS, ...LOCAL_HOTKEYS];
 
+const RESERVED_SHORTCUTS = new Set([
+  'Escape',
+  'ArrowUp',
+  'ArrowDown',
+  'PageUp',
+  'PageDown',
+  'F5',
+  'Ctrl+F5',
+  'Ctrl+O',
+  'Ctrl+,',
+  'Ctrl+F',
+  'Ctrl+M',
+  'Ctrl+=',
+  'Ctrl+-',
+]);
+
+function validateRegexPattern(raw: string): string | null {
+  try {
+    const re = new RegExp(raw);
+    if (re.test('')) {
+      return '正则不能匹配空字符串（如 .* / ^ / a*）';
+    }
+    return null;
+  } catch (err) {
+    return `正则表达式语法无效: ${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+function validateProxyUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed);
+    if (!['http:', 'https:', 'socks4:', 'socks5:', 'socks5h:'].includes(u.protocol)) {
+      return '代理仅支持 http://、https:// 或 socks5:// 协议';
+    }
+    if (!u.hostname) {
+      return '代理地址缺少主机名';
+    }
+    return null;
+  } catch {
+    return '代理地址格式无效，例如 http://127.0.0.1:7890';
+  }
+}
+
 export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const {
     activeModal,
@@ -120,28 +165,96 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
   const [newRuleName, setNewRuleName] = useState('');
   const [newRulePattern, setNewRulePattern] = useState('');
   const [newRuleRegex, setNewRuleRegex] = useState(false);
+  const [newRuleErr, setNewRuleErr] = useState<string | null>(null);
+
+  const [proxyDraft, setProxyDraft] = useState(settings.proxyUrl);
+  const [proxyErr, setProxyErr] = useState<string | null>(null);
+  const [chapterRegexDraft, setChapterRegexDraft] = useState(settings.chapterRegex);
+  const [chapterRegexErr, setChapterRegexErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    setProxyDraft(settings.proxyUrl);
+    setProxyErr(null);
+  }, [settings.proxyUrl]);
+
+  useEffect(() => {
+    setChapterRegexDraft(settings.chapterRegex);
+    setChapterRegexErr(null);
+  }, [settings.chapterRegex]);
 
   if (!embedded && activeModal !== 'settings') return null;
 
   const handleAddCleanRule = async () => {
-    if (!newRulePattern.trim()) return;
+    const pat = newRulePattern.trim();
+    if (!pat) {
+      setNewRuleErr('请输入关键字或正则表达式');
+      return;
+    }
+    if (newRuleRegex) {
+      const err = validateRegexPattern(pat);
+      if (err) {
+        setNewRuleErr(err);
+        notify(err, 'error');
+        return;
+      }
+    }
+    setNewRuleErr(null);
     const rule: CleanRule = {
       id: `cr-${Date.now()}`,
       name: newRuleName.trim() || '自定义过滤',
-      pattern: newRulePattern.trim(),
+      pattern: pat,
       isRegex: newRuleRegex,
       enabled: true,
     };
-    await updateSettings({ customCleanRules: [...settings.customCleanRules, rule] });
-    setNewRuleName('');
-    setNewRulePattern('');
+    const ok = await updateSettings({ customCleanRules: [...settings.customCleanRules, rule] });
+    if (ok) {
+      setNewRuleName('');
+      setNewRulePattern('');
+      notify('已添加净化规则', 'success');
+    }
+  };
+
+  const commitProxyUrl = async () => {
+    const trimmed = proxyDraft.trim();
+    const err = validateProxyUrl(trimmed);
+    setProxyErr(err);
+    if (err) {
+      notify(err, 'error');
+      return;
+    }
+    if (trimmed !== settings.proxyUrl) {
+      const ok = await updateSettings({ proxyUrl: trimmed });
+      if (ok) notify(trimmed ? '代理地址已保存' : '已清除代理地址', 'success');
+    }
+  };
+
+  const commitChapterRegex = async () => {
+    const trimmed = chapterRegexDraft.trim();
+    const err = trimmed ? validateRegexPattern(trimmed) : null;
+    setChapterRegexErr(err);
+    if (err) {
+      notify(err, 'error');
+      return;
+    }
+    if (trimmed !== settings.chapterRegex) {
+      const ok = await updateSettings({ chapterRegex: trimmed });
+      if (ok) notify(trimmed ? '自定义章节正则已保存' : '已恢复默认章节识别', 'success');
+    }
   };
 
   const handleAssignHotkey = async (meta: HotkeyMeta, value: string) => {
+    if (value && !normalizeHotkeyString(value)) {
+      notify(`无法识别按键组合：${value}`, 'error');
+      return;
+    }
     const normalized = value ? normalizeHotkeyString(value) : '';
     if (normalized) {
       if (meta.isGlobal && !isValidGlobalHotkey(normalized)) {
-        notify('全局老板键需包含修饰键（如 Alt+H / Ctrl+Shift+H）或 F1-F12', 'error');
+        notify('全局老板键需包含修饰键（如 Alt+H / Ctrl+Shift+H）或 F1-F12，且仅支持常见按键', 'error');
+        return;
+      }
+      if (!meta.isGlobal && RESERVED_SHORTCUTS.has(normalized)) {
+        notify(`快捷键 ${formatHotkeyLabel(normalized)} 已被内置操作占用，请换一个按键`, 'error');
         return;
       }
       const conflict = ALL_HOTKEYS.find(
@@ -154,7 +267,8 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
         return;
       }
     }
-    await updateSettings({ [meta.field]: normalized } as Partial<AppSettings>);
+    const ok = await updateSettings({ [meta.field]: normalized } as Partial<AppSettings>);
+    if (!ok) return;
     notify(
       normalized
         ? `已将「${meta.label}」设为 ${formatHotkeyLabel(normalized)}`
@@ -164,7 +278,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
   };
 
   const handleResetHotkeys = async () => {
-    await updateSettings({
+    const ok = await updateSettings({
       bossHotkey: DEFAULT_SETTINGS.bossHotkey,
       pageUpHotkey: DEFAULT_SETTINGS.pageUpHotkey,
       pageDownHotkey: DEFAULT_SETTINGS.pageDownHotkey,
@@ -174,6 +288,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
       autoScrollHotkey: DEFAULT_SETTINGS.autoScrollHotkey,
       toggleTopHotkey: DEFAULT_SETTINGS.toggleTopHotkey,
     });
+    if (!ok) return;
     notify('已恢复全部默认快捷键（W/S 翻页 · F11 菜单栏 · Alt+H 全局老板键）', 'success');
   };
 
@@ -335,7 +450,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                   suffix="%"
                   min={0}
                   max={100}
-                  step={2}
+                  step={1}
                   onChange={(v) => void updateSettings({ bgOpacity: v / 100 })}
                 />
                 <RangeRow
@@ -610,22 +725,31 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                   />
                   <input
                     value={newRulePattern}
-                    onChange={(e) => setNewRulePattern(e.target.value)}
+                    onChange={(e) => {
+                      setNewRulePattern(e.target.value);
+                      if (newRuleErr) setNewRuleErr(null);
+                    }}
                     placeholder="要过滤的关键字或正则表达式..."
                     className="col-span-2 px-2 py-1.5 rounded border font-mono outline-none"
                     style={{
                       backgroundColor: 'var(--bg-input)',
-                      borderColor: 'var(--border-strong)',
+                      borderColor: newRuleErr ? '#E06C75' : 'var(--border-strong)',
                       color: 'var(--fg-primary)',
                     }}
                   />
                 </div>
+                {newRuleErr && (
+                  <div className="text-[11px] text-red-400">{newRuleErr}</div>
+                )}
                 <div className="flex items-center justify-between">
                   <label className="flex items-center gap-1.5 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={newRuleRegex}
-                      onChange={(e) => setNewRuleRegex(e.target.checked)}
+                      onChange={(e) => {
+                        setNewRuleRegex(e.target.checked);
+                        if (newRuleErr) setNewRuleErr(null);
+                      }}
                     />
                     <span>正则表达式</span>
                   </label>
@@ -732,33 +856,52 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
               />
 
               <label className="block space-y-1">
-                <span className="font-medium">HTTP 代理地址（可选）</span>
+                <span className="font-medium">HTTP / SOCKS5 代理地址（可选，失焦或按回车保存）</span>
                 <input
-                  value={settings.proxyUrl}
-                  onChange={(e) => void updateSettings({ proxyUrl: e.target.value })}
-                  placeholder="例如 http://127.0.0.1:7890"
+                  value={proxyDraft}
+                  onChange={(e) => {
+                    setProxyDraft(e.target.value);
+                    if (proxyErr) setProxyErr(validateProxyUrl(e.target.value));
+                  }}
+                  onBlur={() => void commitProxyUrl()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void commitProxyUrl();
+                  }}
+                  placeholder="例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
                   className="w-full px-2.5 py-1.5 rounded border font-mono outline-none"
                   style={{
                     backgroundColor: 'var(--bg-input)',
-                    borderColor: 'var(--border-strong)',
+                    borderColor: proxyErr ? '#E06C75' : 'var(--border-strong)',
                     color: 'var(--fg-primary)',
                   }}
                 />
+                {proxyErr && <div className="text-[11px] text-red-400">{proxyErr}</div>}
               </label>
 
               <label className="block space-y-1">
-                <span className="font-medium">本地 TXT 自定义章节正则（留空用智能默认）</span>
+                <span className="font-medium">本地 TXT 自定义章节正则（留空用智能默认，失焦或按回车保存）</span>
                 <input
-                  value={settings.chapterRegex}
-                  onChange={(e) => void updateSettings({ chapterRegex: e.target.value })}
+                  value={chapterRegexDraft}
+                  onChange={(e) => {
+                    setChapterRegexDraft(e.target.value);
+                    const t = e.target.value.trim();
+                    if (chapterRegexErr) setChapterRegexErr(t ? validateRegexPattern(t) : null);
+                  }}
+                  onBlur={() => void commitChapterRegex()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void commitChapterRegex();
+                  }}
                   placeholder="^第[0-9一二三四五六七八九十百千万]+[章回节].*"
                   className="w-full px-2.5 py-1.5 rounded border font-mono outline-none"
                   style={{
                     backgroundColor: 'var(--bg-input)',
-                    borderColor: 'var(--border-strong)',
+                    borderColor: chapterRegexErr ? '#E06C75' : 'var(--border-strong)',
                     color: 'var(--fg-primary)',
                   }}
                 />
+                {chapterRegexErr && (
+                  <div className="text-[11px] text-red-400">{chapterRegexErr}</div>
+                )}
               </label>
 
               <div className="text-[11px] font-mono break-all" style={{ color: 'var(--fg-muted)' }}>
@@ -792,17 +935,35 @@ const HotkeyRow: React.FC<{
   const [previewMods, setPreviewMods] = useState('');
   const btnRef = useRef<HTMLButtonElement>(null);
 
+  const notify = useReaderStore((s) => s.notify);
+
   useEffect(() => {
     if (!recording) return;
     if (meta.isGlobal) {
-      void api.setBossShortcutPaused(true);
+      void api.setBossShortcutPaused(true).catch(() => {});
     }
-    return () => {
-      if (meta.isGlobal) {
-        void api.setBossShortcutPaused(false);
+    const cancelOnBlur = () => {
+      setRecording(false);
+      setPreviewMods('');
+    };
+    const cancelOnHidden = () => {
+      if (document.hidden) {
+        setRecording(false);
+        setPreviewMods('');
       }
     };
-  }, [recording, meta.isGlobal]);
+    window.addEventListener('blur', cancelOnBlur);
+    document.addEventListener('visibilitychange', cancelOnHidden);
+    return () => {
+      window.removeEventListener('blur', cancelOnBlur);
+      document.removeEventListener('visibilitychange', cancelOnHidden);
+      if (meta.isGlobal) {
+        void api.setBossShortcutPaused(false).catch((err) => {
+          notify(`恢复全局老板键失败: ${String(err)}`, 'error');
+        });
+      }
+    };
+  }, [recording, meta.isGlobal, notify]);
 
   const stopRecording = () => {
     setRecording(false);
@@ -894,28 +1055,69 @@ const ColorField: React.FC<{
   label: string;
   value: string;
   onChange: (v: string) => void;
-}> = ({ label, value, onChange }) => (
-  <label className="block space-y-1">
-    <span style={{ color: 'var(--fg-secondary)' }}>{label}</span>
-    <div
-      className="flex items-center gap-1.5 px-1.5 py-1 rounded border"
-      style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-strong)' }}
-    >
-      <input
-        type="color"
-        value={/^#[0-9a-fA-F]{6}$/.test(value) ? value : '#1E1F22'}
-        onChange={(e) => onChange(e.target.value.toUpperCase())}
-        className="w-5 h-5 border-0 bg-transparent cursor-pointer shrink-0 p-0"
-      />
-      <input
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="w-full bg-transparent font-mono text-[11px] outline-none"
-        style={{ color: 'var(--fg-primary)' }}
-      />
-    </div>
-  </label>
-);
+}> = ({ label, value, onChange }) => {
+  const [draft, setDraft] = useState(value);
+  const [invalid, setInvalid] = useState(false);
+
+  useEffect(() => {
+    setDraft(value);
+    setInvalid(false);
+  }, [value]);
+
+  const handleTextChange = (raw: string) => {
+    setDraft(raw);
+    const norm = normalizeHexColor(raw);
+    if (norm) {
+      setInvalid(false);
+      if (norm !== value.toUpperCase()) onChange(norm);
+    } else {
+      setInvalid(true);
+    }
+  };
+
+  const handleBlur = () => {
+    const norm = normalizeHexColor(draft);
+    if (norm) {
+      setDraft(norm);
+      setInvalid(false);
+      if (norm !== value.toUpperCase()) onChange(norm);
+    } else {
+      setDraft(value);
+      setInvalid(false);
+    }
+  };
+
+  const pickerVal = normalizeHexColor(value) ?? '#1E1F22';
+
+  return (
+    <label className="block space-y-1">
+      <span style={{ color: 'var(--fg-secondary)' }}>{label}</span>
+      <div
+        className="flex items-center gap-1.5 px-1.5 py-1 rounded border"
+        style={{
+          backgroundColor: 'var(--bg-input)',
+          borderColor: invalid ? '#E06C75' : 'var(--border-strong)',
+        }}
+      >
+        <input
+          type="color"
+          value={pickerVal}
+          onChange={(e) => onChange(e.target.value.toUpperCase())}
+          className="w-5 h-5 border-0 bg-transparent cursor-pointer shrink-0 p-0"
+        />
+        <input
+          value={draft}
+          onChange={(e) => handleTextChange(e.target.value)}
+          onBlur={handleBlur}
+          placeholder="#1E1F22"
+          className="w-full bg-transparent font-mono text-[11px] outline-none"
+          style={{ color: 'var(--fg-primary)' }}
+        />
+      </div>
+      {invalid && <div className="text-[10px] text-red-400">请输入合法 HEX 色值（如 #1E1F22）</div>}
+    </label>
+  );
+};
 
 const ToggleRow: React.FC<{
   label: string;

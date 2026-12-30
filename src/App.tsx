@@ -39,55 +39,75 @@ export const App: React.FC = () => {
 
   // Listen to tray events, native file drop, and real-time sync from independent Panel window
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    const onBeforeUnload = () => {
+      useReaderStore.getState().flushPendingProgress();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+
+    if (!isTauriRuntime()) {
+      return () => {
+        window.removeEventListener('beforeunload', onBeforeUnload);
+      };
+    }
+
+    let cancelled = false;
     const unsubs: (() => void)[] = [];
+    const sub = <T,>(ev: string, cb: Parameters<typeof listen<T>>[1]) => {
+      void listen<T>(ev, cb).then((fn) => {
+        if (cancelled) fn();
+        else unsubs.push(fn);
+      });
+    };
 
-    void listen('reader:reset-opacity', () => {
+    sub('reader:reset-opacity', () => {
       void useReaderStore.getState().updateSettings({ bgOpacity: 1.0, textOpacity: 0.95 });
-    }).then((fn) => unsubs.push(fn));
+    });
 
-    void listen('reader:hidden', () => {
+    sub('reader:hidden', () => {
       useReaderStore.getState().setAutoScroll(false);
-    }).then((fn) => unsubs.push(fn));
+    });
 
-    void listen<{ paths?: string[] }>('tauri://drag-drop', (event) => {
+    sub<{ paths?: string[] }>('tauri://drag-drop', (event) => {
       const first = event.payload?.paths?.[0];
       if (first) {
         void useReaderStore.getState().importLocalPath(first);
       }
-    }).then((fn) => unsubs.push(fn));
+    });
 
-    void listen<AppSettings>('sync:settings', (e) => {
+    sub<AppSettings>('sync:settings', (e) => {
       useReaderStore.getState().syncExternalSettings(e.payload);
-    }).then((fn) => unsubs.push(fn));
+    });
 
-    void listen<BookMeta[]>('sync:books', (e) => {
+    sub<BookMeta[]>('sync:books', (e) => {
       useReaderStore.getState().syncExternalBooks(e.payload);
-    }).then((fn) => unsubs.push(fn));
+    });
 
-    void listen<BookSource[]>('sync:sources', (e) => {
+    sub<BookSource[]>('sync:sources', (e) => {
       useReaderStore.getState().syncExternalSources(e.payload);
-    }).then((fn) => unsubs.push(fn));
+    });
 
-    void listen<{
+    sub<{
       bookId: string;
       chapterIndex?: number | null;
       scrollRatio?: number | null;
     }>('sync:navigate', (e) => {
       const { bookId, chapterIndex, scrollRatio } = e.payload;
       const st = useReaderStore.getState();
-      if (bookId === st.activeBookId && chapterIndex !== undefined && chapterIndex !== null) {
+      if (
+        bookId === st.activeBookId &&
+        bookId === st.chaptersBookId &&
+        chapterIndex !== undefined &&
+        chapterIndex !== null
+      ) {
         void st.loadChapter(chapterIndex, false, scrollRatio ?? 0);
       } else {
-        void st.openBook(
-          bookId,
-          chapterIndex ?? undefined,
-          scrollRatio ?? undefined,
-        );
+        void st.openBook(bookId, chapterIndex ?? undefined, scrollRatio ?? undefined);
       }
-    }).then((fn) => unsubs.push(fn));
+    });
 
     return () => {
+      cancelled = true;
+      window.removeEventListener('beforeunload', onBeforeUnload);
       for (const fn of unsubs) fn();
     };
   }, []);
@@ -104,15 +124,21 @@ export const App: React.FC = () => {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
+      if (e.isComposing) return;
+
       if (e.key === 'Escape') {
         if (ctxPos) {
           setCtxPos(null);
+          return;
+        }
+        if (inInput) {
           return;
         }
         if (useReaderStore.getState().activeModal) {
           setActiveModal(null);
           return;
         }
+        useReaderStore.getState().flushPendingProgress();
         useReaderStore.getState().setAutoScroll(false);
         void api.windowHide();
         return;
@@ -245,8 +271,9 @@ export const App: React.FC = () => {
   ]);
 
   const handleMouseLeave = (e: React.MouseEvent) => {
-    if ((e.buttons & 1) !== 0) return;
+    if ((e.buttons & 3) !== 0) return;
     if (settings.hideOnMouseLeave && !activeModal && !ctxPos) {
+      useReaderStore.getState().flushPendingProgress();
       useReaderStore.getState().setAutoScroll(false);
       void api.windowHide();
     }

@@ -34,6 +34,8 @@ export const ShelfAndTocModal: React.FC<Props> = ({
     activeBookId,
     chapters,
     activeChapterIndex,
+    refreshingChapters,
+    exportingBook,
     setActiveModal,
     openBook,
     loadChapter,
@@ -48,14 +50,27 @@ export const ShelfAndTocModal: React.FC<Props> = ({
   const [reverseOrder, setReverseOrder] = useState(false);
   const [searchKw, setSearchKw] = useState('');
   const [hits, setHits] = useState<TextSearchHit[]>([]);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [searchErr, setSearchErr] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
 
+  const searchSeqRef = useRef(0);
   const activeChapterRef = useRef<HTMLButtonElement | null>(null);
   const currentTab = embedded ? embeddedTab : activeModal;
   const isVisible =
     currentTab === 'shelf' || currentTab === 'toc' || currentTab === 'search';
 
   const activeBook = books.find((b) => b.id === activeBookId) ?? null;
+
+  // Clear book-scoped search & filter state whenever the active book changes
+  useEffect(() => {
+    searchSeqRef.current += 1;
+    setHits([]);
+    setHasSearched(false);
+    setSearchErr(null);
+    setSearching(false);
+    setTocFilter('');
+  }, [activeBookId]);
 
   const filteredChapters = useMemo(() => {
     const q = tocFilter.trim().toLowerCase();
@@ -74,7 +89,6 @@ export const ShelfAndTocModal: React.FC<Props> = ({
     });
   }, []);
 
-  // Automatically locate & center the currently reading chapter whenever TOC opens or chapter changes
   useEffect(() => {
     if (currentTab === 'toc' && !tocFilter.trim() && chapters.length > 0) {
       const id = window.setTimeout(scrollToCurrentChapter, 45);
@@ -101,13 +115,30 @@ export const ShelfAndTocModal: React.FC<Props> = ({
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeBookId || !searchKw.trim()) return;
+    const kw = searchKw.trim();
+    if (!activeBookId || !kw || searching) return;
+    const seq = ++searchSeqRef.current;
+    const targetBookId = activeBookId;
     setSearching(true);
+    setSearchErr(null);
+    setHasSearched(true);
     try {
-      const res = await api.searchInBook(activeBookId, searchKw.trim());
+      const res = await api.searchInBook(targetBookId, kw);
+      if (
+        seq !== searchSeqRef.current ||
+        useReaderStore.getState().activeBookId !== targetBookId
+      ) {
+        return;
+      }
       setHits(res);
+    } catch (err) {
+      if (seq !== searchSeqRef.current) return;
+      setHits([]);
+      setSearchErr(String(err));
     } finally {
-      setSearching(false);
+      if (seq === searchSeqRef.current) {
+        setSearching(false);
+      }
     }
   };
 
@@ -181,20 +212,25 @@ export const ShelfAndTocModal: React.FC<Props> = ({
             </button>
             <button
               onClick={() => void exportActiveBook()}
-              className="px-3 py-1.5 rounded border hover:bg-[var(--bg-hover)] flex items-center gap-1.5 ml-auto"
+              disabled={!activeBook || exportingBook}
+              className="px-3 py-1.5 rounded border hover:bg-[var(--bg-hover)] disabled:opacity-45 flex items-center gap-1.5 ml-auto"
               style={{ borderColor: 'var(--border-strong)' }}
             >
               <Download className="w-3.5 h-3.5" />
-              <span>导出当前书 TXT</span>
+              <span>{exportingBook ? '导出中...' : '导出当前书 TXT'}</span>
             </button>
           </div>
 
           <div className="space-y-1.5">
             {books.map((book) => {
               const isActive = book.id === activeBookId;
+              const safeCh =
+                book.totalChapters > 0
+                  ? Math.min(book.currentChapter + 1, book.totalChapters)
+                  : 0;
               const pct =
                 book.totalChapters > 0
-                  ? Math.round(((book.currentChapter + 1) / book.totalChapters) * 100)
+                  ? Math.min(100, Math.round((safeCh / book.totalChapters) * 100))
                   : 0;
               return (
                 <div
@@ -212,8 +248,8 @@ export const ShelfAndTocModal: React.FC<Props> = ({
                   <div className="min-w-0 flex-1">
                     <div className="font-medium truncate">{book.title}</div>
                     <div className="text-[11px] mt-0.5 truncate" style={{ color: 'var(--fg-muted)' }}>
-                      {book.author || '未知'} · {book.sourceName || book.kind} · 第{' '}
-                      {book.currentChapter + 1}/{book.totalChapters} 章 ({pct}%)
+                      {book.author || '未知'} · {book.sourceName || book.kind} · 第 {safeCh}/
+                      {book.totalChapters} 章 ({pct}%)
                     </div>
                   </div>
                   {book.id !== 'demo-guide' && (
@@ -273,15 +309,19 @@ export const ShelfAndTocModal: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Tab 2: Table of Contents (auto-scrolls & centers current reading chapter!) */}
+      {/* Tab 2: Table of Contents */}
       {currentTab === 'toc' && (
         <div className="flex-1 flex flex-col overflow-hidden">
           <div className="p-2.5 border-b flex items-center gap-2 shrink-0" style={{ borderColor: 'var(--border)' }}>
             <input
               value={tocFilter}
               onChange={(e) => setTocFilter(e.target.value)}
-              placeholder={`搜索目录（共 ${chapters.length} 章，当前第 ${activeChapterIndex + 1} 章）...`}
-              className="flex-1 px-2.5 py-1.5 rounded border outline-none"
+              placeholder={
+                chapters.length > 0
+                  ? `搜索目录（共 ${chapters.length} 章，当前第 ${Math.min(activeChapterIndex + 1, chapters.length)} 章）...`
+                  : '暂无章节目录'
+              }
+              className="flex-1 min-w-0 px-2.5 py-1.5 rounded border outline-none"
               style={{
                 backgroundColor: 'var(--bg-input)',
                 borderColor: 'var(--border-strong)',
@@ -314,11 +354,12 @@ export const ShelfAndTocModal: React.FC<Props> = ({
             </button>
             <button
               onClick={() => void refreshChapters()}
-              className="px-2.5 py-1.5 rounded border hover:bg-[var(--bg-hover)] flex items-center gap-1 shrink-0"
+              disabled={refreshingChapters || !activeBook}
+              className="px-2.5 py-1.5 rounded border hover:bg-[var(--bg-hover)] disabled:opacity-45 flex items-center gap-1 shrink-0"
               style={{ borderColor: 'var(--border-strong)' }}
               title="刷新在线最新章节 (F5)"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshingChapters ? 'animate-spin' : ''}`} />
               <span>刷新</span>
             </button>
           </div>
@@ -384,7 +425,7 @@ export const ShelfAndTocModal: React.FC<Props> = ({
               value={searchKw}
               onChange={(e) => setSearchKw(e.target.value)}
               placeholder="输入关键字搜索当前书已缓存章节..."
-              className="flex-1 px-2.5 py-1.5 rounded border outline-none"
+              className="flex-1 min-w-0 px-2.5 py-1.5 rounded border outline-none"
               style={{
                 backgroundColor: 'var(--bg-input)',
                 borderColor: 'var(--border-strong)',
@@ -393,14 +434,19 @@ export const ShelfAndTocModal: React.FC<Props> = ({
             />
             <button
               type="submit"
-              disabled={searching}
-              className="px-3 py-1.5 rounded font-medium"
+              disabled={searching || !activeBookId || !searchKw.trim()}
+              className="px-3 py-1.5 rounded font-medium disabled:opacity-50 shrink-0"
               style={{ backgroundColor: 'var(--accent)', color: '#fff' }}
             >
               {searching ? '检索中...' : '搜索'}
             </button>
           </form>
           <div className="flex-1 overflow-y-auto modal-scroll py-1">
+            {searchErr && (
+              <div className="m-3 p-2.5 rounded border border-red-500/40 bg-red-500/10 text-red-300 text-[11px]">
+                搜索失败：{searchErr}
+              </div>
+            )}
             {hits.map((h, i) => (
               <button
                 key={`${h.chapterIndex}-${i}`}
@@ -419,9 +465,9 @@ export const ShelfAndTocModal: React.FC<Props> = ({
                 </div>
               </button>
             ))}
-            {hits.length === 0 && (
+            {!searchErr && !searching && hits.length === 0 && (
               <div className="p-6 text-center" style={{ color: 'var(--fg-muted)' }}>
-                输入关键词后按回车检索
+                {hasSearched ? '未找到匹配内容' : '输入关键词后按回车检索'}
               </div>
             )}
           </div>

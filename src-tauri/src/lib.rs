@@ -7,13 +7,15 @@ pub mod models;
 pub mod storage;
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager};
 
-use crate::commands::{register_boss_shortcut, toggle_main_window, AppState};
+use crate::commands::{
+    lock_unpoisoned, register_boss_shortcut, resume_boss_shortcut_if_paused, toggle_main_window,
+    AppState,
+};
 
 fn fallback_app_data_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
@@ -34,7 +36,7 @@ pub fn run() {
         .setup(|app| {
             let state = app.state::<AppState>();
             let (boss_hotkey, always_on_top, skip_taskbar) = {
-                let s = state.settings.lock().unwrap();
+                let s = lock_unpoisoned(&state.settings);
                 (s.boss_hotkey.clone(), s.always_on_top, s.skip_taskbar)
             };
 
@@ -53,6 +55,7 @@ pub fn run() {
                 format!("显示 / 隐藏悬浮窗 ({})", boss_hotkey.trim())
             };
             let show_item = MenuItem::with_id(app, "toggle", toggle_label, true, None::<&str>)?;
+            *lock_unpoisoned(&state.tray_toggle_item) = Some(show_item.clone());
             let center_item = MenuItem::with_id(app, "center", "重置窗口居中并恢复不透明", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 Reader", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &center_item, &quit_item])?;
@@ -98,11 +101,7 @@ pub fn run() {
                     // Hide instead of destroying so reopening is instant and never deadlocks WebView2
                     api.prevent_close();
                     let app_handle = window.app_handle();
-                    let state = app_handle.state::<AppState>();
-                    if state.boss_shortcut_paused.swap(false, Ordering::SeqCst) {
-                        let hotkey = state.settings.lock().unwrap().boss_hotkey.clone();
-                        let _ = register_boss_shortcut(app_handle, &hotkey);
-                    }
+                    let _ = resume_boss_shortcut_if_paused(app_handle);
                     let _ = window.hide();
                 }
             }
@@ -119,6 +118,7 @@ pub fn run() {
             commands::set_boss_shortcut_paused,
             commands::toggle_window_visibility,
             commands::open_panel_window,
+            commands::consume_pending_panel_tab,
             commands::navigate_main_window,
             commands::import_local_book,
             commands::add_online_book,

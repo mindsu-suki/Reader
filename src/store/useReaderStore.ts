@@ -52,6 +52,13 @@ interface ToastMessage {
   kind: 'info' | 'success' | 'error';
 }
 
+interface PendingProgressPayload {
+  bookId: string;
+  chapterIndex: number;
+  scrollRatio: number;
+  chapterTitle?: string;
+}
+
 interface ReaderStore {
   initialized: boolean;
   dataDir: string;
@@ -60,6 +67,7 @@ interface ReaderStore {
   sources: BookSource[];
 
   activeBookId: string | null;
+  chaptersBookId: string | null;
   chapters: ChapterMeta[];
   loadedChapters: ChapterContent[];
   activeChapterIndex: number;
@@ -69,6 +77,8 @@ interface ReaderStore {
   loadingChapter: boolean;
   loadingNext: boolean;
   loadingPrev: boolean;
+  refreshingChapters: boolean;
+  exportingBook: boolean;
   chapterError: string | null;
   streamNextError: string | null;
 
@@ -78,7 +88,7 @@ interface ReaderStore {
 
   init: (loadContent?: boolean) => Promise<void>;
   notify: (text: string, kind?: 'info' | 'success' | 'error') => void;
-  updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  updateSettings: (patch: Partial<AppSettings>) => Promise<boolean>;
   applyPreset: (presetId: string) => Promise<void>;
 
   // Dual-window silent sync handlers (from Rust events)
@@ -99,6 +109,7 @@ interface ReaderStore {
   clearPendingScrollRatio: () => void;
   refreshChapters: () => Promise<void>;
   reportVisibleProgress: (chapterIndex: number, scrollRatio: number) => void;
+  flushPendingProgress: () => void;
 
   importLocalFile: () => Promise<void>;
   importLocalPath: (path: string) => Promise<void>;
@@ -116,13 +127,44 @@ interface ReaderStore {
   createBookmark: (scrollRatio: number) => Promise<void>;
   deleteBookmark: (bookmarkId: string) => Promise<void>;
 
-  setSources: (sources: BookSource[]) => Promise<void>;
+  setSources: (sources: BookSource[]) => Promise<boolean>;
   resetSources: () => Promise<void>;
   importSources: (json: string) => Promise<number>;
 }
 
 let progressTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingProgress: PendingProgressPayload | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let initInFlight: Promise<void> | null = null;
+
+// Monotonic request sequence guards to eliminate cross-book / cross-chapter async races
+let bookOpenSeq = 0;
+let chapterLoadSeq = 0;
+let chaptersRefreshSeq = 0;
+let streamNextSeq = 0;
+let streamPrevSeq = 0;
+
+function cancelPendingProgress(bookId?: string) {
+  if (!pendingProgress) return;
+  if (!bookId || pendingProgress.bookId === bookId) {
+    if (progressTimer) {
+      clearTimeout(progressTimer);
+      progressTimer = null;
+    }
+    pendingProgress = null;
+  }
+}
+
+function flushProgressInternal() {
+  if (progressTimer) {
+    clearTimeout(progressTimer);
+    progressTimer = null;
+  }
+  if (!pendingProgress) return;
+  const p = pendingProgress;
+  pendingProgress = null;
+  void api.updateBookProgress(p.bookId, p.chapterIndex, p.scrollRatio, p.chapterTitle);
+}
 
 export const useReaderStore = create<ReaderStore>((set, get) => ({
   initialized: false,
@@ -132,6 +174,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   sources: [],
 
   activeBookId: null,
+  chaptersBookId: null,
   chapters: [],
   loadedChapters: [],
   activeChapterIndex: 0,
@@ -141,6 +184,8 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   loadingChapter: false,
   loadingNext: false,
   loadingPrev: false,
+  refreshingChapters: false,
+  exportingBook: false,
   chapterError: null,
   streamNextError: null,
 
@@ -158,43 +203,49 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   async init(loadContent = true) {
-    let lastErr: unknown = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const boot = await api.bootstrap();
-        const merged: AppSettings = { ...DEFAULT_SETTINGS, ...boot.settings };
-        applyBlendTheme(merged);
+    if (initInFlight) return initInFlight;
+    initInFlight = (async () => {
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const boot = await api.bootstrap();
+          const merged: AppSettings = { ...DEFAULT_SETTINGS, ...boot.settings };
+          applyBlendTheme(merged);
 
-        const firstBook =
-          boot.books.find((b) => b.id === merged.activeBookId) ?? boot.books[0] ?? null;
+          const firstBook =
+            boot.books.find((b) => b.id === merged.activeBookId) ?? boot.books[0] ?? null;
 
-        set({
-          initialized: true,
-          dataDir: boot.dataDir,
-          settings: { ...merged, activeBookId: firstBook?.id ?? null },
-          books: boot.books,
-          sources: boot.sources,
-          activeBookId: firstBook?.id ?? null,
-          activeChapterIndex: firstBook?.currentChapter ?? 0,
-        });
+          set({
+            initialized: true,
+            dataDir: boot.dataDir,
+            settings: { ...merged, activeBookId: firstBook?.id ?? null },
+            books: boot.books,
+            sources: boot.sources,
+            activeBookId: firstBook?.id ?? null,
+            activeChapterIndex: firstBook?.currentChapter ?? 0,
+          });
 
-        if (firstBook) {
-          if (loadContent) {
-            await get().openBook(firstBook.id, firstBook.currentChapter, firstBook.scrollRatio);
-          } else {
-            await get().loadBookChaptersOnly(firstBook.id);
+          if (firstBook) {
+            if (loadContent) {
+              await get().openBook(firstBook.id, firstBook.currentChapter, firstBook.scrollRatio);
+            } else {
+              await get().loadBookChaptersOnly(firstBook.id);
+            }
+          }
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
           }
         }
-        return;
-      } catch (err) {
-        lastErr = err;
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
-        }
       }
-    }
-    get().notify(`初始化失败: ${String(lastErr)}`, 'error');
-    set({ initialized: true });
+      get().notify(`初始化失败: ${String(lastErr)}`, 'error');
+      set({ initialized: true });
+    })().finally(() => {
+      initInFlight = null;
+    });
+    return initInFlight;
   },
 
   syncExternalSettings(incoming) {
@@ -209,13 +260,49 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
   syncExternalBooks(books) {
     const prevActive = get().activeBookId;
-    const stillExists = books.some((b) => b.id === prevActive);
+    const stillExists = prevActive !== null && books.some((b) => b.id === prevActive);
     const nextActive = stillExists ? prevActive : (books[0]?.id ?? null);
     const activeBook = books.find((b) => b.id === nextActive);
+
+    if (!stillExists) {
+      cancelPendingProgress(prevActive ?? undefined);
+      set({
+        books,
+        activeBookId: nextActive,
+        chaptersBookId: null,
+        chapters: [],
+        loadedChapters: [],
+        activeChapterIndex: activeBook ? activeBook.currentChapter : 0,
+        loadingChapter: false,
+        loadingNext: false,
+        loadingPrev: false,
+        chapterError: null,
+        streamNextError: null,
+      });
+      return;
+    }
+
+    // Preserve local live chapter/scroll when main window has an unflushed progress save
+    const hasPendingForActive =
+      !isPanelWindow() && pendingProgress !== null && pendingProgress.bookId === prevActive;
+    const patchedBooks = hasPendingForActive
+      ? books.map((b) =>
+          b.id === prevActive
+            ? {
+                ...b,
+                currentChapter: pendingProgress!.chapterIndex,
+                scrollRatio: pendingProgress!.scrollRatio,
+              }
+            : b,
+        )
+      : books;
+
     set({
-      books,
-      activeBookId: nextActive,
-      activeChapterIndex: activeBook ? activeBook.currentChapter : get().activeChapterIndex,
+      books: patchedBooks,
+      activeChapterIndex:
+        !isPanelWindow() && (hasPendingForActive || get().loadedChapters.length > 0)
+          ? get().activeChapterIndex
+          : (activeBook?.currentChapter ?? get().activeChapterIndex),
     });
   },
 
@@ -247,16 +334,18 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     }
     try {
       await api.saveSettings(next);
+      return true;
     } catch (err) {
       set({ settings: prev });
       applyBlendTheme(prev);
       get().notify(`保存设置失败: ${String(err)}`, 'error');
+      return false;
     }
   },
 
   async applyPreset(presetId) {
     const preset = getPresetById(presetId);
-    await get().updateSettings({
+    const ok = await get().updateSettings({
       themeId: preset.id,
       bgColor: preset.bgColor,
       textColor: preset.textColor,
@@ -268,12 +357,12 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       lineHeight: preset.lineHeight,
       prefixStyle: preset.prefixStyle,
     });
-    get().notify(`已切换融入预设：${preset.shortName}`, 'success');
+    if (ok) {
+      get().notify(`已切换融入预设：${preset.shortName}`, 'success');
+    }
   },
 
   setActiveModal(modal) {
-    // In Tauri desktop runtime, NEVER resize or cover the main floating reader!
-    // Open a dedicated native secondary window ("panel") instead.
     if (modal && isTauriRuntime() && !isPanelWindow()) {
       void api.openPanelWindow(modal);
       return;
@@ -299,7 +388,12 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     );
   },
 
+  flushPendingProgress() {
+    flushProgressInternal();
+  },
+
   async loadBookChaptersOnly(bookId) {
+    const seq = ++bookOpenSeq;
     const book = get().books.find((b) => b.id === bookId);
     set({
       activeBookId: bookId,
@@ -307,9 +401,11 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     });
     try {
       const chapters = await api.getBookChapters(bookId);
-      set({ chapters });
+      if (seq !== bookOpenSeq || get().activeBookId !== bookId) return;
+      set({ chapters, chaptersBookId: bookId });
     } catch {
-      set({ chapters: [] });
+      if (seq !== bookOpenSeq || get().activeBookId !== bookId) return;
+      set({ chapters: [], chaptersBookId: bookId });
     }
   },
 
@@ -322,18 +418,34 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
     const book = get().books.find((b) => b.id === bookId);
     if (!book) return;
+
+    // Flush any unflushed reading progress for the previous book before switching
+    if (pendingProgress && pendingProgress.bookId !== bookId) {
+      flushProgressInternal();
+    }
+
+    const seq = ++bookOpenSeq;
+    ++chapterLoadSeq;
+    ++streamNextSeq;
+    ++streamPrevSeq;
+
     set({
       activeBookId: bookId,
+      chaptersBookId: null,
+      chapters: [],
       chapterError: null,
       streamNextError: null,
       loadingChapter: true,
+      loadingNext: false,
+      loadingPrev: false,
       loadedChapters: [],
     });
-    await get().updateSettings({ activeBookId: bookId });
+    void get().updateSettings({ activeBookId: bookId });
 
     try {
       const chapters = await api.getBookChapters(bookId);
-      set({ chapters });
+      if (seq !== bookOpenSeq || get().activeBookId !== bookId) return;
+      set({ chapters, chaptersBookId: bookId });
       const targetIdx = Math.min(
         Math.max(0, chapterIndex ?? book.currentChapter),
         Math.max(0, chapters.length - 1),
@@ -341,10 +453,12 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       const ratio = scrollRatio ?? (chapterIndex === undefined ? book.scrollRatio : 0);
       await get().loadChapter(targetIdx, false, ratio);
     } catch (err) {
+      if (seq !== bookOpenSeq || get().activeBookId !== bookId) return;
       set({
         loadingChapter: false,
         chapterError: String(err),
         chapters: [],
+        chaptersBookId: null,
         loadedChapters: [],
       });
     }
@@ -362,11 +476,17 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
     if (chapters.length > 0 && (chapterIndex < 0 || chapterIndex >= chapters.length)) return;
 
+    // Jumping explicitly supersedes any pending debounced progress save for this book
+    cancelPendingProgress(activeBookId);
+    const seq = ++chapterLoadSeq;
+    ++streamNextSeq;
+    ++streamPrevSeq;
+
     if (forceRefresh && get().loadedChapters.some((c) => c.chapterIndex === chapterIndex)) {
       set({ loadingChapter: true, chapterError: null, streamNextError: null });
       try {
         const refreshed = await api.getChapterContent(activeBookId, chapterIndex, true);
-        if (get().activeBookId !== activeBookId) return;
+        if (seq !== chapterLoadSeq || get().activeBookId !== activeBookId) return;
         set({
           loadedChapters: get().loadedChapters.map((c) =>
             c.chapterIndex === chapterIndex ? refreshed : c,
@@ -375,6 +495,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         });
         get().notify(`已重新抓取并净化：${refreshed.title}`, 'success');
       } catch (err) {
+        if (seq !== chapterLoadSeq || get().activeBookId !== activeBookId) return;
         set({ loadingChapter: false });
         get().notify(`重新抓取失败: ${String(err)}`, 'error');
       }
@@ -391,19 +512,23 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
     try {
       const content = await api.getChapterContent(activeBookId, chapterIndex, forceRefresh);
-      if (get().activeBookId !== activeBookId) return;
+      if (seq !== chapterLoadSeq || get().activeBookId !== activeBookId) return;
+
+      const clampedRatio = Number.isFinite(scrollRatio)
+        ? Math.max(0, Math.min(1, scrollRatio))
+        : 0;
 
       set({
         loadedChapters: [content],
         activeChapterIndex: chapterIndex,
-        pendingScrollRatio: Math.max(0, Math.min(1, scrollRatio)),
+        pendingScrollRatio: clampedRatio,
         jumpNonce: get().jumpNonce + 1,
         books: get().books.map((b) =>
           b.id === activeBookId
             ? {
                 ...b,
                 currentChapter: chapterIndex,
-                scrollRatio: Math.max(0, Math.min(1, scrollRatio)),
+                scrollRatio: clampedRatio,
                 lastReadAt: new Date().toISOString(),
               }
             : b,
@@ -413,8 +538,9 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         ),
         loadingChapter: false,
       });
-      void api.updateBookProgress(activeBookId, chapterIndex, scrollRatio, content.title);
+      void api.updateBookProgress(activeBookId, chapterIndex, clampedRatio, content.title);
     } catch (err) {
+      if (seq !== chapterLoadSeq || get().activeBookId !== activeBookId) return;
       set({ loadingChapter: false, chapterError: String(err) });
       get().notify(`加载失败: ${String(err)}`, 'error');
     }
@@ -432,12 +558,13 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       return false;
     }
 
+    const seq = ++streamNextSeq;
     set({ loadingNext: true, streamNextError: null });
     try {
       const nextContent = await api.getChapterContent(activeBookId, nextIdx, false);
       const latest = get();
+      if (seq !== streamNextSeq || latest.activeBookId !== activeBookId) return false;
       if (
-        latest.activeBookId !== activeBookId ||
         latest.loadedChapters.length === 0 ||
         latest.loadedChapters[latest.loadedChapters.length - 1].chapterIndex !== lastIdx
       ) {
@@ -454,6 +581,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       });
       return true;
     } catch (err) {
+      if (seq !== streamNextSeq || get().activeBookId !== activeBookId) return false;
       set({ loadingNext: false, streamNextError: String(err) });
       return false;
     }
@@ -470,12 +598,13 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     const prevIdx = firstIdx - 1;
     if (loadedChapters.some((c) => c.chapterIndex === prevIdx)) return false;
 
+    const seq = ++streamPrevSeq;
     set({ loadingPrev: true });
     try {
       const prevContent = await api.getChapterContent(activeBookId, prevIdx, false);
       const latest = get();
+      if (seq !== streamPrevSeq || latest.activeBookId !== activeBookId) return false;
       if (
-        latest.activeBookId !== activeBookId ||
         latest.loadedChapters.length === 0 ||
         latest.loadedChapters[0].chapterIndex !== firstIdx
       ) {
@@ -492,6 +621,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       });
       return true;
     } catch (err) {
+      if (seq !== streamPrevSeq || get().activeBookId !== activeBookId) return false;
       set({ loadingPrev: false });
       get().notify(`加载上一章失败: ${String(err)}`, 'error');
       return false;
@@ -503,28 +633,47 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   async refreshChapters() {
-    const { activeBookId } = get();
-    if (!activeBookId) return;
+    const { activeBookId, refreshingChapters } = get();
+    if (!activeBookId || refreshingChapters) return;
+    const seq = ++chaptersRefreshSeq;
+    set({ refreshingChapters: true });
     try {
       get().notify('正在刷新目录...', 'info');
       const chapters = await api.refreshBookChapters(activeBookId);
+      if (seq !== chaptersRefreshSeq) return;
       set({
-        chapters,
-        streamNextError: null,
         books: get().books.map((b) =>
-          b.id === activeBookId ? { ...b, totalChapters: chapters.length } : b,
+          b.id === activeBookId
+            ? {
+                ...b,
+                totalChapters: chapters.length,
+                currentChapter: Math.min(b.currentChapter, Math.max(0, chapters.length - 1)),
+              }
+            : b,
         ),
+        ...(get().activeBookId === activeBookId
+          ? {
+              chapters,
+              chaptersBookId: activeBookId,
+              streamNextError: null,
+            }
+          : {}),
       });
       get().notify(`目录已更新（共 ${chapters.length} 章）`, 'success');
     } catch (err) {
+      if (seq !== chaptersRefreshSeq) return;
       get().notify(`刷新失败: ${String(err)}`, 'error');
+    } finally {
+      if (seq === chaptersRefreshSeq) {
+        set({ refreshingChapters: false });
+      }
     }
   },
 
   reportVisibleProgress(chapterIndex, scrollRatio) {
     const { activeBookId, loadedChapters, activeChapterIndex } = get();
     if (!activeBookId) return;
-    const clamped = Math.max(0, Math.min(1, scrollRatio));
+    const clamped = Number.isFinite(scrollRatio) ? Math.max(0, Math.min(1, scrollRatio)) : 0;
     const chObj = loadedChapters.find((c) => c.chapterIndex === chapterIndex);
 
     if (chapterIndex !== activeChapterIndex) {
@@ -539,16 +688,33 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       ),
     });
 
+    if (pendingProgress && pendingProgress.bookId !== activeBookId) {
+      flushProgressInternal();
+    }
+    pendingProgress = {
+      bookId: activeBookId,
+      chapterIndex,
+      scrollRatio: clamped,
+      chapterTitle: chObj?.title,
+    };
     if (progressTimer) clearTimeout(progressTimer);
     progressTimer = setTimeout(() => {
-      void api.updateBookProgress(activeBookId, chapterIndex, clamped, chObj?.title);
+      flushProgressInternal();
     }, 600);
   },
 
   async importLocalFile() {
-    const path = await api.pickLocalBookFile();
-    if (!path) return;
-    await get().importLocalPath(path);
+    if (!isTauriRuntime()) {
+      get().notify('浏览器预览模式不支持导入本地文件，请在桌面端使用。', 'info');
+      return;
+    }
+    try {
+      const path = await api.pickLocalBookFile();
+      if (!path) return;
+      await get().importLocalPath(path);
+    } catch (err) {
+      get().notify(`打开文件选择框失败: ${String(err)}`, 'error');
+    }
   },
 
   async importLocalPath(path) {
@@ -598,30 +764,59 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   async deleteBook(bookId) {
-    await api.removeBook(bookId);
-    const books = get().books.filter((b) => b.id !== bookId);
-    const nextActive =
-      get().activeBookId === bookId ? (books[0]?.id ?? null) : get().activeBookId;
-    set({ books });
-    await get().updateSettings({ activeBookId: nextActive });
-    if (nextActive) {
-      await get().openBook(nextActive);
-    } else {
-      set({ activeBookId: null, chapters: [], loadedChapters: [] });
+    try {
+      cancelPendingProgress(bookId);
+      await api.removeBook(bookId);
+      const deletedWasActive = get().activeBookId === bookId;
+      const books = get().books.filter((b) => b.id !== bookId);
+      set({ books });
+
+      if (deletedWasActive) {
+        const nextActive = books[0]?.id ?? null;
+        await get().updateSettings({ activeBookId: nextActive });
+        if (nextActive) {
+          await get().openBook(nextActive);
+        } else {
+          set({
+            activeBookId: null,
+            chaptersBookId: null,
+            chapters: [],
+            loadedChapters: [],
+            loadingChapter: false,
+            loadingNext: false,
+            loadingPrev: false,
+            chapterError: null,
+            streamNextError: null,
+          });
+        }
+      }
+      get().notify('已移除书籍及缓存', 'info');
+    } catch (err) {
+      get().notify(`移除书籍失败: ${String(err)}`, 'error');
     }
-    get().notify('已移除书籍及缓存', 'info');
   },
 
   async exportActiveBook() {
+    if (get().exportingBook) return;
+    if (!isTauriRuntime()) {
+      get().notify('浏览器预览模式不支持导出 TXT，请在桌面端使用。', 'info');
+      return;
+    }
     const book = get().books.find((b) => b.id === get().activeBookId);
-    if (!book) return;
-    const target = await api.pickSaveTxtFile(book.title);
-    if (!target) return;
+    if (!book) {
+      get().notify('请先打开一本书后再导出', 'info');
+      return;
+    }
+    set({ exportingBook: true });
     try {
+      const target = await api.pickSaveTxtFile(book.title);
+      if (!target) return;
       const count = await api.exportBookTxt(book.id, target);
       get().notify(`已导出 ${count} 章为纯净 TXT`, 'success');
     } catch (err) {
       get().notify(`导出失败: ${String(err)}`, 'error');
+    } finally {
+      set({ exportingBook: false });
     }
   },
 
@@ -630,44 +825,65 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     const cur =
       loadedChapters.find((c) => c.chapterIndex === activeChapterIndex) ?? loadedChapters[0];
     if (!activeBookId || !cur) return;
+    const safeRatio = Number.isFinite(scrollRatio) ? Math.max(0, Math.min(1, scrollRatio)) : 0;
     const snippet = (cur.paragraphs[0] ?? '').slice(0, 40);
-    const bm = await api.addBookmark({
-      bookId: activeBookId,
-      chapterIndex: cur.chapterIndex,
-      chapterTitle: cur.title,
-      scrollRatio,
-      snippet,
-    });
-    set({
-      books: get().books.map((b) =>
-        b.id === activeBookId ? { ...b, bookmarks: [bm, ...b.bookmarks] } : b,
-      ),
-    });
-    get().notify(`已添加书签：${cur.title}`, 'success');
+    try {
+      const bm = await api.addBookmark({
+        bookId: activeBookId,
+        chapterIndex: cur.chapterIndex,
+        chapterTitle: cur.title,
+        scrollRatio: safeRatio,
+        snippet,
+      });
+      set({
+        books: get().books.map((b) =>
+          b.id === activeBookId ? { ...b, bookmarks: [bm, ...b.bookmarks] } : b,
+        ),
+      });
+      get().notify(`已添加书签：${cur.title}`, 'success');
+    } catch (err) {
+      get().notify(`添加书签失败: ${String(err)}`, 'error');
+    }
   },
 
   async deleteBookmark(bookmarkId) {
     const { activeBookId } = get();
     if (!activeBookId) return;
-    await api.removeBookmark(activeBookId, bookmarkId);
-    set({
-      books: get().books.map((b) =>
-        b.id === activeBookId
-          ? { ...b, bookmarks: b.bookmarks.filter((m) => m.id !== bookmarkId) }
-          : b,
-      ),
-    });
+    try {
+      await api.removeBookmark(activeBookId, bookmarkId);
+      set({
+        books: get().books.map((b) =>
+          b.id === activeBookId
+            ? { ...b, bookmarks: b.bookmarks.filter((m) => m.id !== bookmarkId) }
+            : b,
+        ),
+      });
+    } catch (err) {
+      get().notify(`删除书签失败: ${String(err)}`, 'error');
+    }
   },
 
   async setSources(sources) {
+    const prev = get().sources;
     set({ sources });
-    await api.saveBookSources(sources);
+    try {
+      await api.saveBookSources(sources);
+      return true;
+    } catch (err) {
+      set({ sources: prev });
+      get().notify(`保存书源失败: ${String(err)}`, 'error');
+      return false;
+    }
   },
 
   async resetSources() {
-    const sources = await api.resetPresetSources();
-    set({ sources });
-    get().notify(`已恢复 ${sources.length} 套预设书源`, 'success');
+    try {
+      const sources = await api.resetPresetSources();
+      set({ sources });
+      get().notify(`已恢复 ${sources.length} 套预设书源`, 'success');
+    } catch (err) {
+      get().notify(`重置书源失败: ${String(err)}`, 'error');
+    }
   },
 
   async importSources(json) {
