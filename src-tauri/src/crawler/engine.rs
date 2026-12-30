@@ -11,6 +11,7 @@ use url::Url;
 use crate::cleaner::clean_novel_text_with_options;
 use crate::crawler::http::{
     build_client, encode_keyword, fetch_get, fetch_post_form, normalize_url_key, resolve_url,
+    validate_public_http_url,
 };
 use crate::crawler::selector::{select_values, select_values_aligned};
 use crate::crawler::smart_extract::{smart_extract_content, smart_extract_toc};
@@ -40,10 +41,12 @@ pub async fn search_single_source(
 
     let resp = if source.search_method.eq_ignore_ascii_case("POST") {
         let url = source.search_url.replace("%s", &encoded_kw);
+        validate_public_http_url(&url)?;
         let body = source.search_params.replace("%s", &encoded_kw);
         fetch_post_form(&client, &url, &body, Some(&source.host), &source.charset).await?
     } else {
         let url = source.search_url.replace("%s", &encoded_kw);
+        validate_public_http_url(&url)?;
         fetch_get(&client, &url, Some(&source.host), &source.charset).await?
     };
 
@@ -146,6 +149,17 @@ pub async fn search_all_sources(
 
 pub async fn check_source_health(source: BookSource, proxy_url: String) -> SourceHealthResult {
     let start = Instant::now();
+    if let Err(e) = validate_public_http_url(&source.host) {
+        return SourceHealthResult {
+            source_id: source.id,
+            source_name: source.name,
+            host: source.host,
+            ok: false,
+            status_code: 0,
+            latency_ms: start.elapsed().as_millis() as u64,
+            message: e,
+        };
+    }
     let client = match build_client(&proxy_url, 8) {
         Ok(c) => c,
         Err(e) => {
@@ -250,6 +264,7 @@ pub async fn fetch_online_chapters(
 
     // Optional intermediate detail page -> chapter list page
     if !source.chapter_page_rule.trim().is_empty() {
+        validate_public_http_url(&toc_url)?;
         let detail = fetch_get(&client, &toc_url, Some(&source.host), &source.charset).await?;
         let doc = Html::parse_document(&detail.html);
         if let Some(next_href) = select_values(&doc, &source.chapter_page_rule, false).first() {
@@ -267,6 +282,12 @@ pub async fn fetch_online_chapters(
     for _page_guard in 0..MAX_TOC_PAGES {
         let req_key = normalize_url_key(&toc_url);
         if req_key.is_empty() || !visited_pages.insert(req_key) {
+            break;
+        }
+        if let Err(e) = validate_public_http_url(&toc_url) {
+            if chapters.is_empty() {
+                return Err(e);
+            }
             break;
         }
         let resp = match fetch_get(&client, &toc_url, Some(&source.host), &source.charset).await {
@@ -354,6 +375,12 @@ pub async fn fetch_online_chapter_content(
     for _ in 0..MAX_CONTENT_SUBPAGES {
         let req_key = normalize_url_key(&page_url);
         if req_key.is_empty() || !visited.insert(req_key) {
+            break;
+        }
+        if let Err(e) = validate_public_http_url(&page_url) {
+            if combined_raw.is_empty() {
+                return Err(e);
+            }
             break;
         }
         let resp = match fetch_get(&client, &page_url, referer, charset).await {

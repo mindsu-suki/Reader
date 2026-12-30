@@ -315,6 +315,66 @@ impl Default for AppSettings {
     }
 }
 
+impl AppSettings {
+    pub fn sanitize(&mut self) {
+        let d = Self::default();
+        let sanitize_f32 = |v: f32, fallback: f32, min: f32, max: f32| {
+            if v.is_finite() {
+                v.clamp(min, max)
+            } else {
+                fallback.clamp(min, max)
+            }
+        };
+
+        self.bg_opacity = sanitize_f32(self.bg_opacity, d.bg_opacity, 0.0, 1.0);
+        self.text_opacity = sanitize_f32(self.text_opacity, d.text_opacity, 0.15, 1.0);
+        self.font_size = sanitize_f32(self.font_size, d.font_size, 10.0, 28.0);
+        self.line_height = sanitize_f32(self.line_height, d.line_height, 1.1, 3.0);
+        self.letter_spacing = sanitize_f32(self.letter_spacing, d.letter_spacing, -1.0, 6.0);
+        self.paragraph_gap = sanitize_f32(self.paragraph_gap, d.paragraph_gap, 0.0, 40.0);
+        self.padding_x = self.padding_x.clamp(0, 64);
+        self.padding_y = self.padding_y.clamp(0, 64);
+        self.auto_scroll_speed = self.auto_scroll_speed.clamp(1, 200);
+        self.auto_page_interval =
+            sanitize_f32(self.auto_page_interval, d.auto_page_interval, 0.5, 120.0);
+        self.auto_page_chars_per_min = self.auto_page_chars_per_min.clamp(60, 3000);
+        self.auto_page_sec_per_line =
+            sanitize_f32(self.auto_page_sec_per_line, d.auto_page_sec_per_line, 0.2, 10.0);
+        self.auto_page_min_interval =
+            sanitize_f32(self.auto_page_min_interval, d.auto_page_min_interval, 0.5, 120.0);
+        self.auto_page_max_interval = sanitize_f32(
+            self.auto_page_max_interval,
+            d.auto_page_max_interval,
+            self.auto_page_min_interval,
+            300.0,
+        );
+        self.auto_page_extra_pause =
+            sanitize_f32(self.auto_page_extra_pause, d.auto_page_extra_pause, 0.0, 30.0);
+        self.mobile_font_size =
+            sanitize_f32(self.mobile_font_size, d.mobile_font_size, 12.0, 36.0);
+        self.mobile_line_height =
+            sanitize_f32(self.mobile_line_height, d.mobile_line_height, 1.2, 3.0);
+        self.mobile_paragraph_gap =
+            sanitize_f32(self.mobile_paragraph_gap, d.mobile_paragraph_gap, 0.0, 40.0);
+        self.mobile_padding_x = self.mobile_padding_x.clamp(8, 48);
+        self.mobile_brightness =
+            sanitize_f32(self.mobile_brightness, d.mobile_brightness, 0.2, 1.0);
+
+        if !matches!(self.auto_page_mode.as_str(), "fixed" | "chars" | "lines") {
+            self.auto_page_mode = d.auto_page_mode;
+        }
+        if !matches!(
+            self.mobile_page_turn_mode.as_str(),
+            "slide" | "cover" | "scroll" | "none"
+        ) {
+            self.mobile_page_turn_mode = d.mobile_page_turn_mode;
+        }
+        if !matches!(self.prefix_style.as_str(), "none" | "slash" | "star" | "hash") {
+            self.prefix_style = d.prefix_style;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppBootstrap {

@@ -51,7 +51,7 @@ function validateHttpUrl(raw: string): string | null {
 }
 
 function normalizeLegadoUrl(raw: string): string | null {
-  const trimmed = raw.trim().replace(/\/+$/, '');
+  const trimmed = raw.trim();
   if (!trimmed) return null;
   const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
   const candidate = hasScheme ? trimmed : `http://${trimmed}`;
@@ -59,7 +59,8 @@ function normalizeLegadoUrl(raw: string): string | null {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     if (!parsed.hostname) return null;
-    return candidate;
+    const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${normalizedPath}`;
   } catch {
     return null;
   }
@@ -82,6 +83,18 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
   const notify = useReaderStore((s) => s.notify);
 
   const [activeTab, setActiveTab] = useState<DiscoverSubTab>(initialSubTab ?? 'search');
+  const mountedRef = useRef(true);
+  const searchSeqRef = useRef(0);
+  const legadoSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      searchSeqRef.current += 1;
+      legadoSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (initialSubTab) {
@@ -98,7 +111,6 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
   const [hasSearched, setHasSearched] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [addingUrls, setAddingUrls] = useState<Set<string>>(() => new Set());
-  const searchSeqRef = useRef(0);
 
   const effectiveSourceId = useMemo(() => {
     if (!selectedSourceId) return '';
@@ -106,9 +118,14 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
   }, [enabledSources, selectedSourceId]);
 
   const runSearch = async (rawQuery: string, sourceId?: string) => {
+    if (searching) return;
     const q = rawQuery.trim();
     if (!q) {
       notify('请输入书名或作者关键词', 'info');
+      return;
+    }
+    if (enabledSources.length === 0) {
+      notify('请先启用至少一个书源', 'info');
       return;
     }
     const seq = ++searchSeqRef.current;
@@ -117,14 +134,14 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
     setSearchError(null);
     try {
       const items = await api.searchOnlineBooks(q, sourceId ? sourceId : undefined);
-      if (seq !== searchSeqRef.current) return;
+      if (!mountedRef.current || seq !== searchSeqRef.current) return;
       setResults(items);
     } catch (err) {
-      if (seq !== searchSeqRef.current) return;
+      if (!mountedRef.current || seq !== searchSeqRef.current) return;
       setResults([]);
       setSearchError(String(err));
     } finally {
-      if (seq === searchSeqRef.current) {
+      if (mountedRef.current && seq === searchSeqRef.current) {
         setSearching(false);
       }
     }
@@ -153,22 +170,28 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
     if (addingUrls.has(item.bookUrl)) return;
     setAddingUrls((prev) => new Set(prev).add(item.bookUrl));
     try {
-      await addOnlineBookToShelf({
-        sourceId: item.sourceId,
-        title: item.title,
-        author: item.author,
-        bookUrl: item.bookUrl,
-      });
-      const id = useReaderStore.getState().activeBookId;
-      if (id) onOpenBook(id);
+      const book = await addOnlineBookToShelf(
+        {
+          sourceId: item.sourceId,
+          title: item.title,
+          author: item.author,
+          bookUrl: item.bookUrl,
+        },
+        { autoOpen: false },
+      );
+      if (mountedRef.current) {
+        onOpenBook(book.id);
+      }
     } catch {
       // Store already surfaces error toast
     } finally {
-      setAddingUrls((prev) => {
-        const next = new Set(prev);
-        next.delete(item.bookUrl);
-        return next;
-      });
+      if (mountedRef.current) {
+        setAddingUrls((prev) => {
+          const next = new Set(prev);
+          next.delete(item.bookUrl);
+          return next;
+        });
+      }
     }
   };
 
@@ -188,13 +211,18 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
     setSmartError(null);
     setSmartLoading(true);
     try {
-      await addSmartUrlBookToShelf(valid);
-      const id = useReaderStore.getState().activeBookId;
-      if (id) onOpenBook(id);
+      const book = await addSmartUrlBookToShelf(valid, { autoOpen: false });
+      if (mountedRef.current) {
+        onOpenBook(book.id);
+      }
     } catch (err) {
-      setSmartError(String(err));
+      if (mountedRef.current) {
+        setSmartError(String(err));
+      }
     } finally {
-      setSmartLoading(false);
+      if (mountedRef.current) {
+        setSmartLoading(false);
+      }
     }
   };
 
@@ -222,22 +250,28 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
       setLegadoError('请输入有效的局域网地址（例如 192.168.1.100:1122）');
       return;
     }
+    const seq = ++legadoSeqRef.current;
     setLegadoError(null);
     setLegadoLoading(true);
     try {
       const items = await api.legadoListShelf(normalized);
+      if (!mountedRef.current || seq !== legadoSeqRef.current) return;
       setLegadoItems(items);
       setFetchedServerUrl(normalized);
       setLegadoUrlInput(normalized);
+      legadoDirtyRef.current = false;
       setLegadoFetched(true);
       void updateSettings({ legadoServerUrl: normalized });
       notify(`已拉取 ${items.length} 本 Legado 书架书籍`, 'success');
     } catch (err) {
+      if (!mountedRef.current || seq !== legadoSeqRef.current) return;
       setLegadoFetched(false);
       setLegadoItems([]);
       setLegadoError(String(err));
     } finally {
-      setLegadoLoading(false);
+      if (mountedRef.current && seq === legadoSeqRef.current) {
+        setLegadoLoading(false);
+      }
     }
   };
 
@@ -246,17 +280,23 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
     setSyncingUrls((prev) => new Set(prev).add(item.bookUrl));
     try {
       const book = await api.legadoAddBook(fetchedServerUrl, item);
-      await upsertBookFromExternal(book);
-      notify(`已同步《${book.title}》`, 'success');
-      onOpenBook(book.id);
+      await upsertBookFromExternal(book, { autoOpen: false });
+      if (mountedRef.current) {
+        notify(`已同步《${book.title}》`, 'success');
+        onOpenBook(book.id);
+      }
     } catch (err) {
-      notify(`同步失败: ${String(err)}`, 'error');
+      if (mountedRef.current) {
+        notify(`同步失败: ${String(err)}`, 'error');
+      }
     } finally {
-      setSyncingUrls((prev) => {
-        const next = new Set(prev);
-        next.delete(item.bookUrl);
-        return next;
-      });
+      if (mountedRef.current) {
+        setSyncingUrls((prev) => {
+          const next = new Set(prev);
+          next.delete(item.bookUrl);
+          return next;
+        });
+      }
     }
   };
 
@@ -309,7 +349,10 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
       </header>
 
       {/* Main Content */}
-      <div className="px-4 pt-4 pb-20">
+      <div
+        className="px-4 pt-4"
+        style={{ paddingBottom: 'calc(5.25rem + env(safe-area-inset-bottom, 0px))' }}
+      >
         {/* ================= 书源搜书 ================= */}
         {activeTab === 'search' && (
           <div className="space-y-4">
@@ -871,9 +914,22 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
                 {legadoItems.map((item, idx) => {
                   const isSyncing = syncingUrls.has(item.bookUrl);
                   const totalNum = item.totalChapterNum > 0 ? item.totalChapterNum : 0;
-                  const curIndex = Math.max(0, item.durChapterIndex);
-                  const progressPct =
-                    totalNum > 0 ? Math.min(100, Math.round(((curIndex + 1) / totalNum) * 100)) : 0;
+                  const clampedIndex =
+                    totalNum > 0
+                      ? Math.max(0, Math.min(item.durChapterIndex, totalNum - 1))
+                      : 0;
+                  const hasChapterTitle = Boolean(item.durChapterTitle && item.durChapterTitle.trim());
+                  const started = totalNum > 0 && (clampedIndex > 0 || hasChapterTitle);
+                  const progressPct = started
+                    ? Math.max(1, Math.min(100, Math.round(((clampedIndex + 1) / totalNum) * 100)))
+                    : 0;
+                  const progressLabel = hasChapterTitle
+                    ? `读至：${item.durChapterTitle.trim()}`
+                    : started
+                      ? `第 ${clampedIndex + 1} / ${totalNum} 章`
+                      : totalNum > 0
+                        ? `共 ${totalNum} 章 · 未开始`
+                        : '未开始';
 
                   return (
                     <div
@@ -900,11 +956,7 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
                           {item.author || '未知作者'}
                         </p>
                         <p className="text-[11px] mt-1 truncate" style={{ color: c.muted }}>
-                          {item.durChapterTitle
-                            ? `读至：${item.durChapterTitle}`
-                            : totalNum > 0
-                              ? `第 ${curIndex + 1} / ${totalNum} 章`
-                              : '未开始'}
+                          {progressLabel}
                         </p>
                       </div>
 

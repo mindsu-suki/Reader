@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -68,7 +69,7 @@ fn backup_corrupt_file(path: &Path) {
     let _ = fs::copy(path, bak);
 }
 
-pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+pub fn write_bytes_atomic_opts(path: &Path, data: &[u8], sync: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create dir: {e}"))?;
     }
@@ -84,7 +85,9 @@ pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
         let mut f = File::create(&tmp).map_err(|e| format!("Failed to create temp file: {e}"))?;
         f.write_all(data)
             .map_err(|e| format!("Failed to write temp file: {e}"))?;
-        let _ = f.sync_all();
+        if sync {
+            let _ = f.sync_all();
+        }
         Ok(())
     })();
 
@@ -111,6 +114,10 @@ pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
         "Failed to replace target file: {}",
         last_err.map(|e| e.to_string()).unwrap_or_default()
     ))
+}
+
+pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    write_bytes_atomic_opts(path, data, true)
 }
 
 pub fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
@@ -173,6 +180,12 @@ impl Storage {
         dir
     }
 
+    pub fn exports_dir(&self) -> PathBuf {
+        let dir = self.root.join("exports");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
     pub fn data_dir_string(&self) -> String {
         self.root.to_string_lossy().to_string()
     }
@@ -200,17 +213,26 @@ impl Storage {
             .join(format!("ch_{chapter_index:05}.json")))
     }
 
-    fn write_json_atomic<T: serde::Serialize>(&self, path: &Path, value: &T) -> Result<(), String> {
+    fn write_json_atomic_opts<T: serde::Serialize>(
+        &self,
+        path: &Path,
+        value: &T,
+        sync: bool,
+    ) -> Result<(), String> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let data = serde_json::to_string_pretty(value)
             .map_err(|e| format!("Failed to serialize json: {e}"))?;
-        write_bytes_atomic(path, data.as_bytes())
+        write_bytes_atomic_opts(path, data.as_bytes(), sync)
+    }
+
+    fn write_json_atomic<T: serde::Serialize>(&self, path: &Path, value: &T) -> Result<(), String> {
+        self.write_json_atomic_opts(path, value, true)
     }
 
     pub fn load_settings(&self) -> AppSettings {
         let path = self.settings_path();
-        match fs::read_to_string(&path) {
-            Ok(raw) => match serde_json::from_str(&raw) {
+        let mut settings = match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<AppSettings>(&raw) {
                 Ok(settings) => settings,
                 Err(_) => {
                     backup_corrupt_file(&path);
@@ -219,7 +241,9 @@ impl Storage {
             },
             Err(e) if e.kind() == ErrorKind::NotFound => AppSettings::default(),
             Err(_) => AppSettings::default(),
-        }
+        };
+        settings.sanitize();
+        settings
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
@@ -279,12 +303,23 @@ impl Storage {
         self.write_json_atomic(&self.sources_path(), &sources)
     }
 
-    pub fn load_chapters_meta(&self, book_id: &str) -> Option<Vec<ChapterMeta>> {
+    pub fn load_chapters_meta_raw(&self, book_id: &str) -> Option<Vec<ChapterMeta>> {
         let path = self.book_cache_dir(book_id).ok()?.join("chapters.json");
         let raw = fs::read_to_string(path).ok()?;
-        let mut list: Vec<ChapterMeta> = serde_json::from_str(&raw).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn load_chapters_meta(&self, book_id: &str) -> Option<Vec<ChapterMeta>> {
+        let dir = self.book_cache_dir(book_id).ok()?;
+        let mut list = self.load_chapters_meta_raw(book_id)?;
+        let mut existing_files = HashSet::new();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                existing_files.insert(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
         for ch in &mut list {
-            ch.cached = self.has_cached_chapter(book_id, ch.index);
+            ch.cached = existing_files.contains(&format!("ch_{:05}.json", ch.index));
         }
         Some(list)
     }
@@ -311,6 +346,11 @@ impl Storage {
     pub fn save_cached_chapter(&self, content: &ChapterContent) -> Result<(), String> {
         let path = self.chapter_cache_path(&content.book_id, content.chapter_index)?;
         self.write_json_atomic(&path, content)
+    }
+
+    pub fn save_cached_chapter_fast(&self, content: &ChapterContent) -> Result<(), String> {
+        let path = self.chapter_cache_path(&content.book_id, content.chapter_index)?;
+        self.write_json_atomic_opts(&path, content, false)
     }
 
     pub fn clear_book_cache(&self, book_id: &str) -> Result<(), String> {

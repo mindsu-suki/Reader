@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 
 export interface MobileSheetProps {
@@ -22,16 +22,44 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
   borderColor,
   children,
 }) => {
+  const backdropPointerDownRef = useRef(false);
+
+  useEffect(() => {
+    if (!open) return;
+    backdropPointerDownRef.current = false;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex flex-col justify-end"
-      onClick={onClose}
-    >
-      <div className="absolute inset-0 bg-black/45 transition-opacity" />
+    <div className="fixed inset-0 z-50 flex flex-col justify-end">
       <div
-        onClick={(e) => e.stopPropagation()}
+        className="absolute inset-0 bg-black/45 transition-opacity"
+        onPointerDown={() => {
+          backdropPointerDownRef.current = true;
+        }}
+        onClick={() => {
+          if (backdropPointerDownRef.current) {
+            backdropPointerDownRef.current = false;
+            onClose();
+          }
+        }}
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        onPointerDown={() => {
+          backdropPointerDownRef.current = false;
+        }}
         className={`relative w-full rounded-t-2xl border-t shadow-2xl flex flex-col overflow-hidden safe-pb ${maxHeightClass}`}
         style={{
           backgroundColor: surfaceBg,
@@ -57,7 +85,7 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 -mr-1.5 rounded-full opacity-70 active:opacity-100"
+              className="min-w-[40px] min-h-[40px] -mr-2 rounded-full flex items-center justify-center opacity-70 active:opacity-100"
               aria-label="关闭"
             >
               <X className="w-4 h-4" />
@@ -65,7 +93,7 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
           </div>
         )}
 
-        <div className="flex-1 overflow-y-auto no-scrollbar">{children}</div>
+        <div className="flex-1 overflow-y-auto overscroll-contain no-scrollbar">{children}</div>
       </div>
     </div>
   );

@@ -26,6 +26,7 @@ import { getAppChromeColors } from '../mobileThemes';
 
 export interface MobileSourcesViewProps {
   isDark: boolean;
+  backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }
 
 type SourceFilter = 'all' | 'enabled' | 'healthy';
@@ -34,7 +35,29 @@ interface SourceValidationResult {
   name?: string;
   host?: string;
   searchUrl?: string;
-  contentFilterRegex?: string;
+}
+
+function tryExecCopyText(text: string): boolean {
+  let textarea: HTMLTextAreaElement | null = null;
+  try {
+    textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    textarea.style.top = '0';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    if (textarea && textarea.parentNode) {
+      textarea.parentNode.removeChild(textarea);
+    }
+  }
 }
 
 function createEmptySource(): BookSource {
@@ -97,18 +120,6 @@ function validateSourceFields(d: BookSource): SourceValidationResult {
     }
   }
 
-  const filterRaw = d.contentFilterRegex.trim();
-  if (filterRaw) {
-    try {
-      const re = new RegExp(filterRaw);
-      if (re.test('')) {
-        errors.contentFilterRegex = '过滤正则不能匹配空字符串（如 .* / ^ / a*）';
-      }
-    } catch (e) {
-      errors.contentFilterRegex = `正则语法无效: ${e instanceof Error ? e.message : String(e)}`;
-    }
-  }
-
   return errors;
 }
 
@@ -119,7 +130,10 @@ function normalizeCharsetValue(raw: string): 'auto' | 'utf-8' | 'gbk' {
   return 'utf-8';
 }
 
-export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) => {
+export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
+  isDark,
+  backHandlerRef,
+}) => {
   const c = getAppChromeColors(isDark);
   const { sources, setSources, resetSources, importSources, notify } = useReaderStore();
 
@@ -135,6 +149,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
   const [draft, setDraft] = useState<BookSource | null>(null);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [filterRegexErr, setFilterRegexErr] = useState<string | null>(null);
 
   // Built-in rule tester
   const [testMode, setTestMode] = useState<'content' | 'toc'>('content');
@@ -147,6 +162,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
   const [importJson, setImportJson] = useState('');
   const [importErr, setImportErr] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
+  const [exportFallbackJson, setExportFallbackJson] = useState('');
 
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<BookSource | null>(null);
@@ -154,13 +170,60 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
 
   const mountedRef = useRef(true);
   const testSeqRef = useRef(0);
+  const healthSeqRef = useRef(0);
+  const regexSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      testSeqRef.current += 1;
+      healthSeqRef.current += 1;
+      regexSeqRef.current += 1;
     };
   }, []);
+
+  // Prune health results for deleted sources so counts stay accurate
+  useEffect(() => {
+    setHealthMap((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      const validIds = new Set(sources.map((s) => s.id));
+      let changed = false;
+      const next: Record<string, SourceHealthResult> = {};
+      for (const id of keys) {
+        if (validIds.has(id)) {
+          next[id] = prev[id];
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [sources]);
+
+  // Live Rust-parity regex validation for contentFilterRegex
+  const draftFilterRegex = draft?.contentFilterRegex ?? '';
+  useEffect(() => {
+    if (!editorOpen) {
+      setFilterRegexErr(null);
+      return;
+    }
+    const trimmed = draftFilterRegex.trim();
+    if (!trimmed) {
+      regexSeqRef.current += 1;
+      setFilterRegexErr(null);
+      return;
+    }
+    const seq = ++regexSeqRef.current;
+    const timer = window.setTimeout(() => {
+      void api.validateRegexPattern(trimmed).then((err) => {
+        if (!mountedRef.current || seq !== regexSeqRef.current) return;
+        setFilterRegexErr(err);
+      });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [editorOpen, draftFilterRegex]);
 
   useEffect(() => {
     if (!editorOpen) {
@@ -176,7 +239,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
   const counts = useMemo(() => {
     const enabled = sources.filter((s) => s.enabled).length;
     const healthy = sources.filter((s) => healthMap[s.id]?.ok === true).length;
-    const tested = Object.keys(healthMap).length;
+    const tested = sources.filter((s) => Boolean(healthMap[s.id])).length;
     return { all: sources.length, enabled, healthy, tested };
   }, [sources, healthMap]);
 
@@ -204,16 +267,19 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
         validationErrors.name,
         validationErrors.host,
         validationErrors.searchUrl,
-        validationErrors.contentFilterRegex,
+        filterRegexErr ?? undefined,
       ].filter((v): v is string => Boolean(v)),
-    [validationErrors],
+    [validationErrors, filterRegexErr],
   );
   const hasValidationError = validationList.length > 0;
 
   const openEditorWith = (source: BookSource, isNew: boolean, markDirty: boolean) => {
     testSeqRef.current += 1;
+    regexSeqRef.current += 1;
     setTesting(false);
     setTestPreview(null);
+    setTestUrl('');
+    setFilterRegexErr(null);
     setDraft({ ...source });
     setIsNewDraft(isNew);
     setDirty(markDirty);
@@ -222,8 +288,11 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
 
   const closeEditorImmediately = () => {
     testSeqRef.current += 1;
+    regexSeqRef.current += 1;
     setTesting(false);
     setTestPreview(null);
+    setTestUrl('');
+    setFilterRegexErr(null);
     setEditorOpen(false);
     setDraft(null);
     setDirty(false);
@@ -239,17 +308,73 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
     closeEditorImmediately();
   };
 
+  // Register Android hardware Back handler for active overlays/editor
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    const anyOverlayOpen =
+      editorOpen ||
+      showImportSheet ||
+      showResetConfirm ||
+      deleteTarget !== null ||
+      showDiscardConfirm;
+    if (!anyOverlayOpen) {
+      backHandlerRef.current = null;
+      return;
+    }
+    backHandlerRef.current = () => {
+      if (showDiscardConfirm) {
+        setShowDiscardConfirm(false);
+        return true;
+      }
+      if (deleteTarget !== null) {
+        setDeleteTarget(null);
+        return true;
+      }
+      if (showResetConfirm) {
+        setShowResetConfirm(false);
+        return true;
+      }
+      if (showImportSheet) {
+        setShowImportSheet(false);
+        setExportFallbackJson('');
+        return true;
+      }
+      if (editorOpen) {
+        if (dirty) {
+          setShowDiscardConfirm(true);
+        } else {
+          closeEditorImmediately();
+        }
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [
+    backHandlerRef,
+    editorOpen,
+    dirty,
+    showImportSheet,
+    showResetConfirm,
+    deleteTarget,
+    showDiscardConfirm,
+  ]);
+
   const handleToggleSourceEnabled = async (sourceId: string) => {
-    const next = sources.map((s) => (s.id === sourceId ? { ...s, enabled: !s.enabled } : s));
+    const latest = useReaderStore.getState().sources;
+    const next = latest.map((s) => (s.id === sourceId ? { ...s, enabled: !s.enabled } : s));
     await setSources(next);
   };
 
   const handleHealthCheck = async () => {
     if (checkingHealth) return;
+    const seq = ++healthSeqRef.current;
     setCheckingHealth(true);
     try {
       const results = await api.checkAllSourcesHealth();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || seq !== healthSeqRef.current) return;
       const map: Record<string, SourceHealthResult> = {};
       for (const r of results) {
         map[r.sourceId] = r;
@@ -258,16 +383,19 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
       const okCount = results.filter((r) => r.ok).length;
       notify(`测速完成：${okCount}/${results.length} 个书源可用`, okCount > 0 ? 'success' : 'error');
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || seq !== healthSeqRef.current) return;
       notify(`测速失败: ${String(err)}`, 'error');
     } finally {
-      if (mountedRef.current) setCheckingHealth(false);
+      if (mountedRef.current && seq === healthSeqRef.current) setCheckingHealth(false);
     }
   };
 
   const handleConfirmReset = async () => {
     setShowResetConfirm(false);
+    healthSeqRef.current += 1;
+    setCheckingHealth(false);
     await resetSources();
+    if (!mountedRef.current) return;
     setHealthMap({});
     setFilter('all');
     if (editorOpen) {
@@ -281,43 +409,105 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
       setImportErr('请先粘贴书源 JSON 内容');
       return;
     }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      setImportErr('JSON 格式无效，请检查括号、逗号或引号是否正确');
+      return;
+    }
+
+    const isNonEmptyArray = Array.isArray(parsed) && parsed.length > 0;
+    const isNonEmptyPlainObject =
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      Object.keys(parsed as Record<string, unknown>).length > 0;
+    if (!isNonEmptyArray && !isNonEmptyPlainObject) {
+      setImportErr('JSON 格式无效，请检查括号、逗号或引号是否正确');
+      return;
+    }
+
     setImportErr(null);
     setImporting(true);
     try {
       await importSources(raw);
       if (!mountedRef.current) return;
       setImportJson('');
+      setExportFallbackJson('');
       setShowImportSheet(false);
     } catch (err) {
       if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
       setImportErr(`导入失败：${msg}`);
-      notify(`导入失败：${msg}`, 'error');
     } finally {
       if (mountedRef.current) setImporting(false);
     }
   };
 
   const handleCopyAllJson = async () => {
+    const latest = useReaderStore.getState().sources;
+    const text = JSON.stringify(latest, null, 2);
     try {
-      await navigator.clipboard.writeText(JSON.stringify(sources, null, 2));
-      notify('已复制全部书源 JSON 到剪贴板', 'success');
-    } catch (err) {
-      notify(`复制失败: ${String(err)}`, 'error');
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        if (!mountedRef.current) return;
+        setExportFallbackJson('');
+        notify('已复制全部书源 JSON 到剪贴板', 'success');
+        return;
+      }
+    } catch {
+      // Fallback below
     }
+
+    if (tryExecCopyText(text)) {
+      if (!mountedRef.current) return;
+      setExportFallbackJson('');
+      notify('已复制全部书源 JSON 到剪贴板', 'success');
+      return;
+    }
+
+    if (!mountedRef.current) return;
+    setExportFallbackJson(text);
+    notify('自动复制受限，请从下方文本框手动全选复制', 'info');
   };
 
   const updateDraftField = <K extends keyof BookSource>(key: K, value: BookSource[K]) => {
     setDraft((prev) => (prev ? { ...prev, [key]: value } : prev));
     setDirty(true);
+    if (key === 'contentFilterRegex') {
+      setFilterRegexErr(null);
+    }
   };
 
   const handleSaveDraft = async () => {
     if (!draft || saving) return;
-    if (hasValidationError) {
-      notify(validationList[0], 'error');
+    const syncErrors = validateSourceFields(draft);
+    const firstSyncErr = syncErrors.name || syncErrors.host || syncErrors.searchUrl;
+    if (firstSyncErr) {
+      notify(firstSyncErr, 'error');
       return;
     }
+
+    const trimmedFilter = draft.contentFilterRegex.trim();
+    setSaving(true);
+    if (trimmedFilter) {
+      const regexSeq = ++regexSeqRef.current;
+      const regexErr = await api.validateRegexPattern(trimmedFilter);
+      if (!mountedRef.current) return;
+      if (regexSeq === regexSeqRef.current) {
+        setFilterRegexErr(regexErr);
+      }
+      if (regexErr) {
+        setSaving(false);
+        notify(regexErr, 'error');
+        return;
+      }
+    } else {
+      setFilterRegexErr(null);
+    }
+
     const cleaned: BookSource = {
       ...draft,
       name: draft.name.trim(),
@@ -326,14 +516,14 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
       searchUrl: draft.searchUrl.trim(),
       searchMethod: draft.searchMethod.toUpperCase() === 'POST' ? 'POST' : 'GET',
       charset: normalizeCharsetValue(draft.charset),
-      contentFilterRegex: draft.contentFilterRegex.trim(),
+      contentFilterRegex: trimmedFilter,
     };
-    const exists = sources.some((s) => s.id === cleaned.id);
+    const latest = useReaderStore.getState().sources;
+    const exists = latest.some((s) => s.id === cleaned.id);
     const next = exists
-      ? sources.map((s) => (s.id === cleaned.id ? cleaned : s))
-      : [cleaned, ...sources];
+      ? latest.map((s) => (s.id === cleaned.id ? cleaned : s))
+      : [cleaned, ...latest];
 
-    setSaving(true);
     const ok = await setSources(next);
     if (!mountedRef.current) return;
     setSaving(false);
@@ -364,12 +554,13 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
     const targetName = deleteTarget.name || '该书源';
     setDeleteTarget(null);
 
-    const exists = sources.some((s) => s.id === targetId);
+    const latest = useReaderStore.getState().sources;
+    const exists = latest.some((s) => s.id === targetId);
     if (!exists) {
       closeEditorImmediately();
       return;
     }
-    const ok = await setSources(sources.filter((s) => s.id !== targetId));
+    const ok = await setSources(latest.filter((s) => s.id !== targetId));
     if (!mountedRef.current) return;
     if (ok) {
       notify(`已删除书源：${targetName}`, 'info');
@@ -492,6 +683,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
             type="button"
             onClick={() => {
               setImportErr(null);
+              setExportFallbackJson('');
               setShowImportSheet(true);
             }}
             className="min-h-[40px] px-2 rounded-xl border text-[13px] font-medium flex items-center justify-center gap-1.5 active:opacity-80"
@@ -570,7 +762,10 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
       </header>
 
       {/* Main Scrollable Source List */}
-      <main className="flex-1 overflow-y-auto no-scrollbar px-3.5 pt-3 pb-20 space-y-2.5">
+      <main
+        className="flex-1 overflow-y-auto no-scrollbar px-3.5 pt-3 space-y-2.5"
+        style={{ paddingBottom: 'calc(5.25rem + env(safe-area-inset-bottom, 0px))' }}
+      >
         {counts.tested > 0 && (
           <div
             className="text-[12px] px-3 py-2 rounded-xl flex items-center justify-between gap-2"
@@ -582,7 +777,11 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
             </span>
             <button
               type="button"
-              onClick={() => setHealthMap({})}
+              onClick={() => {
+                healthSeqRef.current += 1;
+                setCheckingHealth(false);
+                setHealthMap({});
+              }}
               className="text-[12px] font-medium shrink-0 px-1.5 py-0.5"
               style={{ color: c.muted }}
             >
@@ -1058,7 +1257,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
                 label="正文过滤正则 (contentFilterRegex，可选)"
                 value={draft.contentFilterRegex}
                 placeholder="例如：请记住本书首发域名.*$"
-                error={validationErrors.contentFilterRegex}
+                error={filterRegexErr ?? undefined}
                 mono
                 onChange={(v) => updateDraftField('contentFilterRegex', v)}
                 bg={c.input}
@@ -1090,7 +1289,13 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
                     <button
                       key={m.id}
                       type="button"
-                      onClick={() => setTestMode(m.id)}
+                      onClick={() => {
+                        if (testMode === m.id) return;
+                        testSeqRef.current += 1;
+                        setTesting(false);
+                        setTestPreview(null);
+                        setTestMode(m.id);
+                      }}
                       className="min-h-[40px] rounded-xl border text-[13px] font-medium"
                       style={{
                         backgroundColor: active ? c.accentSoft : c.input,
@@ -1104,9 +1309,27 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
                 })}
               </div>
 
-              <p className="text-[11px] font-mono truncate" style={{ color: c.muted }}>
-                规则：{(testMode === 'toc' ? draft.chapterTitleRule : draft.contentRule) || '（未填写）'}
-              </p>
+              {(() => {
+                const activeRule = (
+                  testMode === 'toc' ? draft.chapterTitleRule : draft.contentRule
+                ).trim();
+                return activeRule ? (
+                  <p className="text-[11px] font-mono truncate" style={{ color: c.muted }}>
+                    规则：{activeRule}
+                  </p>
+                ) : (
+                  <p
+                    className="text-[11px] flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg"
+                    style={{
+                      backgroundColor: 'rgba(245, 158, 11, 0.12)',
+                      color: '#D97706',
+                    }}
+                  >
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>当前规则为空，将自动回退至智能提取预览</span>
+                  </p>
+                );
+              })()}
 
               <input
                 type="url"
@@ -1204,7 +1427,10 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
       {/* Import / Export Sheet */}
       <MobileSheet
         open={showImportSheet}
-        onClose={() => setShowImportSheet(false)}
+        onClose={() => {
+          setShowImportSheet(false);
+          setExportFallbackJson('');
+        }}
         title="导入 / 导出书源 JSON"
         surfaceBg={c.card}
         textColor={c.text}
@@ -1224,7 +1450,11 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
             }}
             placeholder='[{"title": "新笔趣阁", "host": "https://...", ...}]'
             className="w-full p-3 rounded-xl border font-mono text-[12px] outline-none resize-none"
-            style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+            style={{
+              backgroundColor: c.input,
+              borderColor: importErr ? '#EF4444' : c.border,
+              color: c.text,
+            }}
           />
 
           {importErr && (
@@ -1246,7 +1476,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
             <span>{importing ? '正在解析导入…' : '解析并合并书源'}</span>
           </button>
 
-          <div className="pt-2 border-t" style={{ borderColor: c.border }}>
+          <div className="pt-2 border-t space-y-2.5" style={{ borderColor: c.border }}>
             <button
               type="button"
               onClick={() => void handleCopyAllJson()}
@@ -1257,6 +1487,23 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({ isDark }) 
               <Download className="w-4 h-4" />
               <span>复制全部书源 JSON</span>
             </button>
+
+            {exportFallbackJson && (
+              <div className="space-y-1.5">
+                <p className="text-[11px]" style={{ color: c.secondary }}>
+                  当前环境不支持自动剪贴板，请长按或全选下方 JSON 手动复制：
+                </p>
+                <textarea
+                  readOnly
+                  rows={5}
+                  value={exportFallbackJson}
+                  onFocus={(e) => e.currentTarget.select()}
+                  className="w-full p-2.5 rounded-xl border font-mono text-[11px] outline-none resize-none"
+                  style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+                  aria-label="书源导出 JSON"
+                />
+              </div>
+            )}
           </div>
         </div>
       </MobileSheet>

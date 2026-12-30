@@ -212,6 +212,12 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
     isPointerDraggingRef.current = false;
   }, [activeBookId]);
 
+  const cancelScrubber = () => {
+    scrubberRef.current = null;
+    isPointerDraggingRef.current = false;
+    setScrubberIdx(null);
+  };
+
   const commitScrubber = (idxOverride?: number) => {
     const target = idxOverride !== undefined ? idxOverride : scrubberRef.current;
     scrubberRef.current = null;
@@ -223,6 +229,35 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
       void loadChapter(clamped, false, 0);
     }
   };
+
+  const commitScrubberRef = useRef(commitScrubber);
+  commitScrubberRef.current = commitScrubber;
+
+  const isScrubbing = scrubberIdx !== null;
+
+  useEffect(() => {
+    if (!visible) {
+      cancelScrubber();
+    }
+  }, [visible]);
+
+  useEffect(() => {
+    if (!isScrubbing) return;
+    const onWindowUp = () => {
+      if (scrubberRef.current !== null) {
+        commitScrubberRef.current();
+      }
+    };
+    const onWindowCancel = () => {
+      cancelScrubber();
+    };
+    window.addEventListener('pointerup', onWindowUp);
+    window.addEventListener('pointercancel', onWindowCancel);
+    return () => {
+      window.removeEventListener('pointerup', onWindowUp);
+      window.removeEventListener('pointercancel', onWindowCancel);
+    };
+  }, [isScrubbing]);
 
   const handleToggleDayNight = () => {
     if (theme.isDark) {
@@ -292,8 +327,9 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
     [settings],
   );
 
-  const canGoPrev = activeChapterIndex > 0 && chapters.length > 0;
-  const canGoNext = chapters.length > 0 && activeChapterIndex < chapters.length - 1;
+  const canGoPrev = activeChapterIndex > 0 && chapters.length > 0 && !loadingChapter;
+  const canGoNext =
+    chapters.length > 0 && activeChapterIndex < chapters.length - 1 && !loadingChapter;
   const scrubberProgressPct =
     maxChapterIdx > 0 ? Math.min(100, Math.max(0, (displayIdx / maxChapterIdx) * 100)) : 0;
 
@@ -451,8 +487,9 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
                 }
               }}
               onPointerUp={() => commitScrubber()}
-              onPointerCancel={() => commitScrubber()}
+              onPointerCancel={() => cancelScrubber()}
               onTouchEnd={() => commitScrubber()}
+              onTouchCancel={() => cancelScrubber()}
               onMouseUp={() => commitScrubber()}
               className="absolute inset-0 w-full h-full opacity-0 cursor-pointer disabled:cursor-default"
             />
@@ -624,6 +661,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
                   <button
                     key={preset.value}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => void updateSettings({ mobileLineHeight: preset.value })}
                     className="min-h-[40px] rounded-xl text-xs font-medium border transition-colors active:opacity-80"
                     style={{
@@ -813,13 +851,19 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
                   {autoScroll ? '正在自动阅读' : '已暂停'}
                 </span>
               </div>
-              <div className="text-[11px] mt-1 truncate" style={{ color: theme.secondary }}>
-                {describeAutoReadMode(settings)}
+              <div className="text-[11px] mt-1 leading-snug" style={{ color: theme.secondary }}>
+                {autoScroll
+                  ? '已开启 · 关闭菜单后自动继续翻页'
+                  : describeAutoReadMode(settings)}
               </div>
             </div>
             <button
               type="button"
-              onClick={toggleAutoScroll}
+              onClick={() => {
+                const starting = !autoScroll;
+                toggleAutoScroll();
+                if (starting) onCloseAll();
+              }}
               className="shrink-0 min-h-[42px] px-4 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 shadow-sm active:opacity-85 transition-opacity"
               style={{ backgroundColor: theme.accent }}
             >

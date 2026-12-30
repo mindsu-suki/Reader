@@ -42,6 +42,9 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
 
   const activeRowRef = useRef<HTMLButtonElement | null>(null);
   const pendingScrollRef = useRef(false);
+  const prevOpenRef = useRef(false);
+  const filterQueryRef = useRef(filterQuery);
+  filterQueryRef.current = filterQuery;
 
   const activeBook = useMemo(
     () => books.find((b) => b.id === activeBookId) ?? null,
@@ -57,8 +60,15 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
     return reversed ? [...list].reverse() : list;
   }, [chapters, filterQuery, reversed]);
 
-  // Reset transient filter state when drawer opens or scroll to active chapter
+  // Reset transient filter state when drawer opens (false -> true) and scroll to active chapter
   useEffect(() => {
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (justOpened && filterQueryRef.current) {
+      pendingScrollRef.current = true;
+      setFilterQuery('');
+      return;
+    }
     if (!open || tab !== 'toc') return;
     const raf = window.requestAnimationFrame(() => {
       activeRowRef.current?.scrollIntoView({ block: 'center' });

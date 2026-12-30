@@ -164,6 +164,22 @@ pub fn parse_txt_file(
     enable_builtin_clean: bool,
     custom_clean_rules: &[CleanRule],
 ) -> Result<ParsedLocalBook, String> {
+    parse_txt_file_with_title(
+        path,
+        None,
+        custom_chapter_regex,
+        enable_builtin_clean,
+        custom_clean_rules,
+    )
+}
+
+pub fn parse_txt_file_with_title(
+    path: &Path,
+    title_override: Option<&str>,
+    custom_chapter_regex: &str,
+    enable_builtin_clean: bool,
+    custom_clean_rules: &[CleanRule],
+) -> Result<ParsedLocalBook, String> {
     let bytes = fs::read(path).map_err(|e| format!("读取 TXT 失败: {e}"))?;
     if bytes.is_empty() {
         return Err("TXT 文件为空".to_string());
@@ -176,10 +192,15 @@ pub fn parse_txt_file(
         return Err("TXT 文件为空".to_string());
     }
 
-    let title = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "未命名书籍".to_string());
+    let title = title_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "未命名书籍".to_string())
+        });
 
     let custom_re = if !custom_chapter_regex.trim().is_empty() {
         let re = Regex::new(custom_chapter_regex.trim())

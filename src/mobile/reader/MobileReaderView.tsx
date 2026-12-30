@@ -4,7 +4,7 @@ import { useReaderStore } from '../../store/useReaderStore';
 import { ChapterContent } from '../../types/reader';
 import { computeAutoPageSchedule } from '../../utils/autoRead';
 import { measureVisiblePageMetrics } from '../../utils/linePagination';
-import { getMobileTheme } from '../mobileThemes';
+import { computeBookProgressPct, getMobileTheme } from '../mobileThemes';
 import {
   computeColumnGeometry,
   computeTotalPages,
@@ -19,6 +19,7 @@ import { MobileTocDrawer } from './MobileTocDrawer';
 export interface MobileReaderViewProps {
   onBackToShelf: () => void;
   onOpenSources: () => void;
+  backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }
 
 interface CoverTransition {
@@ -39,6 +40,7 @@ interface GestureState {
   velocityX: number;
   lockedAxis: 'none' | 'x' | 'y';
   captured: boolean;
+  maxDist: number;
 }
 
 const LITERARY_FONT_FAMILY =
@@ -64,6 +66,7 @@ function clamp(value: number, min: number, max: number): number {
 export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   onBackToShelf,
   onOpenSources,
+  backHandlerRef,
 }) => {
   const settings = useReaderStore((s) => s.settings);
   const books = useReaderStore((s) => s.books);
@@ -83,6 +86,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   const notify = useReaderStore((s) => s.notify);
   const loadChapter = useReaderStore((s) => s.loadChapter);
   const loadNextInStream = useReaderStore((s) => s.loadNextInStream);
+  const loadPrevInStream = useReaderStore((s) => s.loadPrevInStream);
   const clearPendingScrollRatio = useReaderStore((s) => s.clearPendingScrollRatio);
   const reportVisibleProgress = useReaderStore((s) => s.reportVisibleProgress);
   const openBook = useReaderStore((s) => s.openBook);
@@ -108,11 +112,36 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     const lastIdx = loadedChapters[loadedChapters.length - 1].chapterIndex;
     return lastIdx < chapters.length - 1;
   }, [loadedChapters, chapters.length]);
+  const hasPrevBeforeStream = loadedChapters.length > 0 && loadedChapters[0].chapterIndex > 0;
+  const hasCurrentChapter = currentChapter !== null;
 
   // Menu & overlay state
   const [menuVisible, setMenuVisible] = useState(false);
   const [activeOverlay, setActiveOverlay] = useState<ReaderOverlayKind>(null);
   const [tocOpen, setTocOpen] = useState(false);
+
+  // Register Android Back button handler (overlay -> TOC -> menus -> exit)
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    backHandlerRef.current = () => {
+      if (activeOverlay !== null) {
+        setActiveOverlay(null);
+        return true;
+      }
+      if (tocOpen) {
+        setTocOpen(false);
+        return true;
+      }
+      if (menuVisible) {
+        setMenuVisible(false);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [backHandlerRef, activeOverlay, tocOpen, menuVisible]);
 
   // Viewport & pagination state
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -124,6 +153,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     width: typeof window !== 'undefined' ? Math.floor(window.innerWidth) : 390,
     height: typeof window !== 'undefined' ? Math.max(200, Math.floor(window.innerHeight - 60)) : 700,
   });
+  const [viewportReady, setViewportReady] = useState(false);
   const [pageIndex, setPageIndex] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
   const [scrollLocalRatio, setScrollLocalRatio] = useState(0);
@@ -146,15 +176,30 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     velocityX: 0,
     lockedAxis: 'none',
     captured: false,
+    maxDist: 0,
   });
   const coverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const coverRafRef = useRef<number | null>(null);
   const coverRaf2Ref = useRef<number | null>(null);
+  const coverTransitionRef = useRef<CoverTransition | null>(null);
+  coverTransitionRef.current = coverTransition;
+  const totalPagesRef = useRef<number>(totalPages);
+  totalPagesRef.current = totalPages;
+  const pageIndexRef = useRef<number>(pageIndex);
+  pageIndexRef.current = pageIndex;
+  const hasMoreAfterStreamRef = useRef(hasMoreAfterStream);
+  hasMoreAfterStreamRef.current = hasMoreAfterStream;
   const lastProgressRatioRef = useRef<number>(0);
+  const anchorRatioRef = useRef<number>(0);
+  const pinToLastPageRef = useRef<boolean>(false);
+  const isUserTurnRef = useRef<boolean>(false);
   const skipNextProgressReportRef = useRef(false);
   const lastRestoredKeyRef = useRef<string>('');
   const prevChapterIndexRef = useRef<number>(activeChapterIndex);
-  const scrollTapRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const prevIsScrollModeRef = useRef<boolean>(isScrollMode);
+  const scrollModeRestorePendingRef = useRef<boolean>(false);
+  const prevScrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const scrollTapRef = useRef<{ pointerId: number; x: number; y: number; t: number } | null>(null);
   const scrollMetricsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoScrollNextAttemptRef = useRef(false);
 
@@ -173,7 +218,14 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     visibleLines: number;
   }>({ visibleChars: 0, visibleLines: 0 });
 
-  const autoPaused = menuVisible || activeOverlay !== null || tocOpen || docHidden;
+  const autoMenuPaused = menuVisible || activeOverlay !== null || tocOpen || docHidden;
+  const autoPaused = autoMenuPaused || isDragging || coverTransition !== null;
+
+  const setPageFromTurn = useCallback((updater: (prev: number) => number) => {
+    pinToLastPageRef.current = false;
+    isUserTurnRef.current = true;
+    setPageIndex(updater);
+  }, []);
 
   // Derived horizontal column geometry
   const { stride, columnWidth, columnGap } = useMemo(
@@ -201,15 +253,20 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
 
   useEffect(() => clearCoverTimers, [clearCoverTimers]);
 
-  // Reset cover transition when switching modes or chapters
+  // Reset cover transition & drag state when resizing, switching modes, or changing chapters
   useEffect(() => {
     clearCoverTimers();
+    coverTransitionRef.current = null;
     setCoverTransition(null);
     setIsDragging(false);
     setDragX(0);
     setRawDragX(0);
     setSlideAnimate(false);
-  }, [mode, activeChapterIndex, clearCoverTimers]);
+    gestureRef.current.active = false;
+    gestureRef.current.captured = false;
+    gestureRef.current.lockedAxis = 'none';
+    gestureRef.current.maxDist = 0;
+  }, [viewportSize.width, viewportSize.height, mode, activeChapterIndex, clearCoverTimers]);
 
   // Live clock HH:MM updater
   useEffect(() => {
@@ -228,21 +285,27 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  // Screen Wake Lock API
+  // Screen Wake Lock API (with in-flight guard and stale sentinel cleanup)
   useEffect(() => {
     if (!settings.mobileKeepScreenOn) return;
     let active = true;
+    let inFlight = false;
     let wakeLock: WakeLockSentinel | null = null;
 
     const acquire = async () => {
-      if (!active || document.visibilityState !== 'visible') return;
+      if (!active || inFlight || document.visibilityState !== 'visible') return;
+      if (wakeLock && !wakeLock.released) return;
       const wl = (navigator as Navigator & { wakeLock?: WakeLock }).wakeLock;
       if (!wl) return;
+      inFlight = true;
       try {
         const nextLock = await wl.request('screen');
         if (!active) {
           void nextLock.release().catch(() => {});
           return;
+        }
+        if (wakeLock && wakeLock !== nextLock) {
+          void wakeLock.release().catch(() => {});
         }
         wakeLock = nextLock;
         nextLock.addEventListener('release', () => {
@@ -250,6 +313,8 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         });
       } catch {
         // Ignore unsupported or rejected wake lock requests
+      } finally {
+        inFlight = false;
       }
     };
 
@@ -271,9 +336,28 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     };
   }, [settings.mobileKeepScreenOn]);
 
+  // Track transitions into/out of vertical scroll mode
+  useLayoutEffect(() => {
+    if (isScrollMode && !prevIsScrollModeRef.current) {
+      scrollModeRestorePendingRef.current = true;
+    } else if (!isScrollMode) {
+      scrollModeRestorePendingRef.current = false;
+      prevScrollAnchorRef.current = null;
+    }
+    prevIsScrollModeRef.current = isScrollMode;
+  }, [isScrollMode]);
+
+  // Clear pending prev-chapter scroll anchor on book/jump changes
+  useEffect(() => {
+    prevScrollAnchorRef.current = null;
+  }, [activeBookId, jumpNonce]);
+
   // Observe viewport size using ResizeObserver (horizontal modes)
   useLayoutEffect(() => {
-    if (isScrollMode) return;
+    if (isScrollMode) {
+      setViewportReady(false);
+      return;
+    }
     const el = viewportRef.current;
     if (!el) return;
 
@@ -283,6 +367,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
       const h = Math.floor(rect.height);
       if (w > 0 && h > 0) {
         setViewportSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+        setViewportReady(true);
       }
     };
 
@@ -312,13 +397,15 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
 
   // Measure total pages & handle restoration (chapter jump, prev-chapter last page, font/resize reflow)
   useLayoutEffect(() => {
-    if (isScrollMode) return;
+    if (isScrollMode || !viewportReady) return;
     const cEl = contentRef.current;
     if (!cEl || !currentChapter || loadingChapter) return;
     if (viewportSize.width <= 0 || viewportSize.height <= 0) return;
 
     const sentinelLeft = sentinelRef.current?.offsetLeft;
     const computedTotal = computeTotalPages(cEl.scrollWidth, columnGap, stride, sentinelLeft);
+    const totalChanged = computedTotal !== totalPagesRef.current;
+    totalPagesRef.current = computedTotal;
     setTotalPages(computedTotal);
 
     const chapterChanged = prevChapterIndexRef.current !== currentChapter.chapterIndex;
@@ -330,8 +417,14 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
 
     if (hasPendingRestore && lastRestoredKeyRef.current !== restoreKey) {
       lastRestoredKeyRef.current = restoreKey;
-      const targetIdx = ratioToPageIndex(pendingScrollRatio, computedTotal);
+      const isPinnedLast = pendingScrollRatio >= 0.999;
+      pinToLastPageRef.current = isPinnedLast;
+      const targetIdx = isPinnedLast
+        ? Math.max(0, computedTotal - 1)
+        : ratioToPageIndex(pendingScrollRatio, computedTotal);
+      anchorRatioRef.current = isPinnedLast ? 1 : clamp(pendingScrollRatio, 0, 1);
       lastProgressRatioRef.current = pageIndexToRatio(targetIdx, computedTotal);
+      isUserTurnRef.current = false;
       skipNextProgressReportRef.current = true;
       setSlideAnimate(false);
       setPageIndex(targetIdx);
@@ -340,22 +433,32 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     }
 
     if (chapterChanged) {
+      pinToLastPageRef.current = false;
+      anchorRatioRef.current = 0;
       lastProgressRatioRef.current = 0;
+      isUserTurnRef.current = false;
       setSlideAnimate(false);
       setPageIndex(0);
       return;
     }
 
     // Reflow (resize, font size, line height, paragraph gap, padding, indent, title visibility)
-    const reflowIdx = ratioToPageIndex(lastProgressRatioRef.current, computedTotal);
+    // Preserve anchorRatioRef across consecutive reflows to prevent quantization drift
+    const reflowIdx = pinToLastPageRef.current
+      ? Math.max(0, computedTotal - 1)
+      : ratioToPageIndex(anchorRatioRef.current, computedTotal);
+    const nextIdx =
+      pageIndexRef.current >= computedTotal ? Math.max(0, computedTotal - 1) : reflowIdx;
     setSlideAnimate(false);
-    setPageIndex((prev) => {
-      if (prev >= computedTotal) return Math.max(0, computedTotal - 1);
-      if (reflowIdx !== prev) return reflowIdx;
-      return prev;
-    });
+    if (nextIdx !== pageIndexRef.current) {
+      skipNextProgressReportRef.current = true;
+      setPageIndex(nextIdx);
+    } else if (totalChanged) {
+      skipNextProgressReportRef.current = true;
+    }
   }, [
     isScrollMode,
+    viewportReady,
     currentChapter,
     loadingChapter,
     viewportSize.width,
@@ -377,15 +480,27 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
 
   // Re-measure totalPages once fonts finish settling in case webfont changed column count
   useEffect(() => {
-    if (isScrollMode || !currentChapter || loadingChapter) return;
+    if (isScrollMode || !viewportReady || !currentChapter || loadingChapter) return;
     let cancelled = false;
     const recheck = () => {
       if (cancelled) return;
       const cEl = contentRef.current;
       if (!cEl) return;
-      const nextTotal = computeTotalPages(cEl.scrollWidth, columnGap, stride, sentinelRef.current?.offsetLeft);
-      setTotalPages((prev) => (prev === nextTotal ? prev : nextTotal));
-      setPageIndex((prev) => Math.min(prev, Math.max(0, nextTotal - 1)));
+      const nextTotal = computeTotalPages(
+        cEl.scrollWidth,
+        columnGap,
+        stride,
+        sentinelRef.current?.offsetLeft,
+      );
+      if (nextTotal !== totalPagesRef.current) {
+        totalPagesRef.current = nextTotal;
+        const targetIdx = pinToLastPageRef.current
+          ? Math.max(0, nextTotal - 1)
+          : ratioToPageIndex(anchorRatioRef.current, nextTotal);
+        skipNextProgressReportRef.current = true;
+        setTotalPages(nextTotal);
+        setPageIndex(targetIdx);
+      }
     };
     const raf = requestAnimationFrame(recheck);
     const fonts = typeof document !== 'undefined' ? document.fonts : undefined;
@@ -398,6 +513,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     };
   }, [
     isScrollMode,
+    viewportReady,
     currentChapter,
     loadingChapter,
     columnGap,
@@ -409,31 +525,66 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     settings.showChapterTitle,
   ]);
 
-  // Restore scroll position in vertical 'scroll' mode on chapter jump
+  // Preserve scroll position when a previous chapter is prepended in scroll mode
   useLayoutEffect(() => {
-    if (!isScrollMode || loadingChapter) return;
+    if (!isScrollMode) return;
+    const anchor = prevScrollAnchorRef.current;
+    if (!anchor) return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const delta = container.scrollHeight - anchor.scrollHeight;
+    if (delta > 0) {
+      const prevTop = container.scrollTop;
+      container.scrollTop = anchor.scrollTop + delta;
+      if (Math.abs(container.scrollTop - prevTop) >= 0.5) {
+        skipNextProgressReportRef.current = true;
+      }
+      prevScrollAnchorRef.current = null;
+    }
+  }, [isScrollMode, loadedChapters]);
+
+  // Restore scroll position in vertical 'scroll' mode on chapter jump or mode switch
+  useLayoutEffect(() => {
+    if (!isScrollMode) return;
+    prevChapterIndexRef.current = activeChapterIndex;
+    if (loadingChapter) return;
     const container = scrollContainerRef.current;
     if (!container || loadedChapters.length === 0) return;
 
     const restoreKey = `scroll:${jumpNonce}:${activeChapterIndex}`;
-    if (pendingScrollRatio === null || lastRestoredKeyRef.current === restoreKey) return;
+    let targetRatio: number | null = null;
+    let fromPending = false;
+
+    if (pendingScrollRatio !== null && lastRestoredKeyRef.current !== restoreKey) {
+      lastRestoredKeyRef.current = restoreKey;
+      targetRatio = clamp(pendingScrollRatio, 0, 1);
+      fromPending = true;
+      scrollModeRestorePendingRef.current = false;
+    } else if (scrollModeRestorePendingRef.current && pendingScrollRatio === null) {
+      targetRatio = clamp(anchorRatioRef.current, 0, 1);
+      scrollModeRestorePendingRef.current = false;
+    } else {
+      return;
+    }
 
     const article = container.querySelector<HTMLElement>(
       `[data-chapter-index="${activeChapterIndex}"]`,
     );
     if (!article) return;
 
-    lastRestoredKeyRef.current = restoreKey;
     const maxLocal = Math.max(0, article.offsetHeight - container.clientHeight);
     const prevTop = container.scrollTop;
-    const targetTop = Math.max(0, article.offsetTop + maxLocal * clamp(pendingScrollRatio, 0, 1));
+    const targetTop = Math.max(0, article.offsetTop + maxLocal * targetRatio);
     container.scrollTop = targetTop;
-    setScrollLocalRatio(clamp(pendingScrollRatio, 0, 1));
-    lastProgressRatioRef.current = clamp(pendingScrollRatio, 0, 1);
+    setScrollLocalRatio(targetRatio);
+    lastProgressRatioRef.current = targetRatio;
+    if (fromPending) {
+      anchorRatioRef.current = targetRatio;
+      clearPendingScrollRatio();
+    }
     if (Math.abs(container.scrollTop - prevTop) >= 0.5) {
       skipNextProgressReportRef.current = true;
     }
-    clearPendingScrollRatio();
   }, [
     isScrollMode,
     loadingChapter,
@@ -452,6 +603,10 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
 
     const ratio = pageIndexToRatio(pageIndex, totalPages);
     lastProgressRatioRef.current = ratio;
+    if (isUserTurnRef.current) {
+      isUserTurnRef.current = false;
+      anchorRatioRef.current = ratio;
+    }
 
     if (skipNextProgressReportRef.current) {
       skipNextProgressReportRef.current = false;
@@ -521,51 +676,60 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   const runCoverTransition = useCallback(
     (direction: 'next' | 'prev', commit: boolean, fromTap: boolean) => {
       clearCoverTimers();
+      setSlideAnimate(false);
       const vpW = Math.max(1, viewportSize.width);
       const startX = direction === 'next' ? 0 : -vpW;
       const endX = direction === 'next' ? -vpW : 0;
       const targetX = commit ? endX : startX;
 
       if (fromTap) {
-        setCoverTransition({ direction, targetX: startX, animate: false, commit });
+        const initState: CoverTransition = { direction, targetX: startX, animate: false, commit };
+        coverTransitionRef.current = initState;
+        setCoverTransition(initState);
         coverRafRef.current = requestAnimationFrame(() => {
           coverRaf2Ref.current = requestAnimationFrame(() => {
-            setCoverTransition({ direction, targetX, animate: true, commit });
+            const animState: CoverTransition = { direction, targetX, animate: true, commit };
+            coverTransitionRef.current = animState;
+            setCoverTransition(animState);
           });
         });
       } else {
-        setCoverTransition({ direction, targetX, animate: true, commit });
+        const animState: CoverTransition = { direction, targetX, animate: true, commit };
+        coverTransitionRef.current = animState;
+        setCoverTransition(animState);
       }
 
       coverTimerRef.current = setTimeout(() => {
         coverTimerRef.current = null;
         if (commit) {
-          setPageIndex((prev) =>
+          setPageFromTurn((prev) =>
             direction === 'next'
-              ? Math.min(Math.max(0, totalPages - 1), prev + 1)
+              ? Math.min(Math.max(0, totalPagesRef.current - 1), prev + 1)
               : Math.max(0, prev - 1),
           );
         }
+        coverTransitionRef.current = null;
         setCoverTransition(null);
+        setSlideAnimate(false);
         setDragX(0);
         setRawDragX(0);
       }, SLIDE_TRANSITION_MS + 24);
     },
-    [clearCoverTimers, viewportSize.width, totalPages],
+    [clearCoverTimers, viewportSize.width, setPageFromTurn],
   );
 
-  // Page navigation actions
+  // Page navigation actions (read coverTransition via ref to keep auto-read stable)
   const goNextPage = useCallback((): boolean => {
-    if (loadingChapter || !currentChapter || coverTransition) return false;
+    if (loadingChapter || !currentChapter || coverTransitionRef.current) return false;
     if (pageIndex < totalPages - 1) {
       if (mode === 'cover') {
         runCoverTransition('next', true, true);
       } else if (mode === 'slide') {
         setSlideAnimate(true);
-        setPageIndex((prev) => Math.min(totalPages - 1, prev + 1));
+        setPageFromTurn((prev) => Math.min(totalPages - 1, prev + 1));
       } else {
         setSlideAnimate(false);
-        setPageIndex((prev) => Math.min(totalPages - 1, prev + 1));
+        setPageFromTurn((prev) => Math.min(totalPages - 1, prev + 1));
       }
       return true;
     }
@@ -578,11 +742,11 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   }, [
     loadingChapter,
     currentChapter,
-    coverTransition,
     pageIndex,
     totalPages,
     mode,
     runCoverTransition,
+    setPageFromTurn,
     hasNextChapter,
     loadChapter,
     activeChapterIndex,
@@ -590,16 +754,16 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   ]);
 
   const goPrevPage = useCallback((): boolean => {
-    if (loadingChapter || !currentChapter || coverTransition) return false;
+    if (loadingChapter || !currentChapter || coverTransitionRef.current) return false;
     if (pageIndex > 0) {
       if (mode === 'cover') {
         runCoverTransition('prev', true, true);
       } else if (mode === 'slide') {
         setSlideAnimate(true);
-        setPageIndex((prev) => Math.max(0, prev - 1));
+        setPageFromTurn((prev) => Math.max(0, prev - 1));
       } else {
         setSlideAnimate(false);
-        setPageIndex((prev) => Math.max(0, prev - 1));
+        setPageFromTurn((prev) => Math.max(0, prev - 1));
       }
       return true;
     }
@@ -612,10 +776,10 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   }, [
     loadingChapter,
     currentChapter,
-    coverTransition,
     pageIndex,
     mode,
     runCoverTransition,
+    setPageFromTurn,
     hasPrevChapter,
     loadChapter,
     activeChapterIndex,
@@ -659,9 +823,20 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   }, [autoScroll, chapterError, setAutoScroll, notify]);
 
   // Dynamic auto-read scheduler (fixed / chars / lines)
+  // Keep scroll-mode scheduling decoupled from activeChapterIndex/currentChapter churn during smooth scroll
+  const goNextPageRef = useRef(goNextPage);
+  goNextPageRef.current = goNextPage;
+  const autoScrollPageKey = isScrollMode ? 0 : pageIndex;
+  const autoScrollTotalKey = isScrollMode ? 0 : totalPages;
+  const autoScrollChapterKey = isScrollMode ? 0 : activeChapterIndex;
+  const autoScrollHasNextKey = isScrollMode ? false : hasNextChapter;
+
   useEffect(() => {
-    if (!autoScroll || autoPaused || loadingChapter || chapterError || !currentChapter) {
-      if (!autoScroll) setAutoCountdownSec(null);
+    if (!autoScroll || autoPaused || loadingChapter || chapterError || !hasCurrentChapter) {
+      if (!autoScroll) {
+        setAutoCountdownSec(null);
+        autoScrollNextAttemptRef.current = false;
+      }
       return;
     }
 
@@ -713,19 +888,43 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
             return;
           }
 
-          if (hasMoreAfterStream) {
-            if (autoScrollNextAttemptRef.current) return;
+          if (hasMoreAfterStreamRef.current) {
+            const st = useReaderStore.getState();
+            if (st.loadingNext || autoScrollNextAttemptRef.current) {
+              // Wait cleanly while prefetch/stream request is in flight instead of aborting
+              measureTimer = setTimeout(scheduleStep, 300);
+              return;
+            }
             autoScrollNextAttemptRef.current = true;
-            void loadNextInStream().then((ok) => {
-              autoScrollNextAttemptRef.current = false;
-              if (cancelled) return;
-              if (ok) {
-                measureTimer = setTimeout(scheduleStep, 160);
-              } else {
+            void loadNextInStream()
+              .then((ok) => {
+                if (cancelled) return;
+                if (ok) {
+                  measureTimer = setTimeout(scheduleStep, 160);
+                  return;
+                }
+                const latest = useReaderStore.getState();
+                if (latest.loadingNext) {
+                  measureTimer = setTimeout(scheduleStep, 300);
+                  return;
+                }
+                const lastLoaded =
+                  latest.loadedChapters[latest.loadedChapters.length - 1]?.chapterIndex ?? -1;
+                if (!latest.streamNextError && lastLoaded >= latest.chapters.length - 1) {
+                  setAutoScroll(false);
+                  notify('已自动阅读至本书末尾', 'info');
+                  return;
+                }
+                if (!latest.streamNextError) {
+                  measureTimer = setTimeout(scheduleStep, 260);
+                  return;
+                }
                 setAutoScroll(false);
                 notify('下一章加载失败，已停止自动阅读', 'error');
-              }
-            });
+              })
+              .finally(() => {
+                autoScrollNextAttemptRef.current = false;
+              });
             return;
           }
 
@@ -735,10 +934,10 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         }
 
         // Horizontal modes
-        if (pageIndex < totalPages - 1) {
-          goNextPage();
-        } else if (hasNextChapter) {
-          void loadChapter(activeChapterIndex + 1, false, 0);
+        if (autoScrollPageKey < autoScrollTotalKey - 1) {
+          goNextPageRef.current();
+        } else if (autoScrollHasNextKey) {
+          void loadChapter(autoScrollChapterKey + 1, false, 0);
         } else {
           setAutoScroll(false);
           notify('已自动阅读至本书末尾', 'info');
@@ -758,17 +957,15 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     autoPaused,
     loadingChapter,
     chapterError,
-    currentChapter,
+    hasCurrentChapter,
     isScrollMode,
     mode,
-    pageIndex,
-    totalPages,
-    hasNextChapter,
-    hasMoreAfterStream,
-    activeChapterIndex,
+    autoScrollPageKey,
+    autoScrollTotalKey,
+    autoScrollChapterKey,
+    autoScrollHasNextKey,
     settings,
     measureMetricsNow,
-    goNextPage,
     loadChapter,
     loadNextInStream,
     setAutoScroll,
@@ -802,7 +999,8 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   // Unified pointer/touch handlers for horizontal modes
   const handleHorizontalPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    if (coverTransition) return;
+    if (coverTransitionRef.current) return;
+    if (gestureRef.current.active) return;
 
     const now = performance.now();
     gestureRef.current = {
@@ -816,6 +1014,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
       velocityX: 0,
       lockedAxis: 'none',
       captured: false,
+      maxDist: 0,
     };
   };
 
@@ -828,6 +1027,8 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
 
     const dx = e.clientX - g.startX;
     const dy = e.clientY - g.startY;
+    const dist = Math.hypot(dx, dy);
+    if (dist > g.maxDist) g.maxDist = dist;
 
     if (g.lockedAxis === 'none') {
       if (Math.abs(dx) <= 6 && Math.abs(dy) <= 6) return;
@@ -886,6 +1087,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     g.active = false;
     g.captured = false;
     g.lockedAxis = 'none';
+    g.maxDist = 0;
   };
 
   const handleHorizontalPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -898,13 +1100,15 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     const rawDx = e.clientX - g.startX;
     const rawDy = e.clientY - g.startY;
     const totalDist = Math.hypot(rawDx, rawDy);
+    const maxDist = Math.max(g.maxDist, totalDist);
     const effectiveVel = now - g.lastTime > 80 ? 0 : g.velocityX;
     const wasHorizontal = g.lockedAxis === 'x';
+    const wasAxisNone = g.lockedAxis === 'none';
 
     resetGesture(el, e.pointerId);
 
-    // Tap detection
-    if (totalDist < TAP_MAX_DIST && elapsed < TAP_MAX_DURATION_MS) {
+    // Tap detection (reject taps after cancelled/drifted swipes)
+    if (wasAxisNone && maxDist < TAP_MAX_DIST && elapsed < TAP_MAX_DURATION_MS) {
       setIsDragging(false);
       setDragX(0);
       setRawDragX(0);
@@ -978,7 +1182,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         runCoverTransition('prev', false, false);
         return;
       }
-      setSlideAnimate(true);
+      setSlideAnimate(false);
       setDragX(0);
       setRawDragX(0);
       return;
@@ -989,10 +1193,10 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     setRawDragX(0);
     if (action === 'next-page') {
       setSlideAnimate(mode === 'slide');
-      setPageIndex((prev) => Math.min(totalPages - 1, prev + 1));
+      setPageFromTurn((prev) => Math.min(totalPages - 1, prev + 1));
     } else if (action === 'prev-page') {
       setSlideAnimate(mode === 'slide');
-      setPageIndex((prev) => Math.max(0, prev - 1));
+      setPageFromTurn((prev) => Math.max(0, prev - 1));
     } else if (action === 'next-chapter') {
       setSlideAnimate(false);
       void loadChapter(activeChapterIndex + 1, false, 0);
@@ -1047,6 +1251,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
             : clamp((cRect.top - aRect.top) / maxLocal, 0, 1);
         setScrollLocalRatio(localRatio);
         lastProgressRatioRef.current = localRatio;
+        anchorRatioRef.current = localRatio;
         if (skipNextProgressReportRef.current) {
           skipNextProgressReportRef.current = false;
         } else {
@@ -1089,15 +1294,35 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     };
   }, []);
 
+  const handleLoadPrevInStream = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container || loadingPrev || loadingChapter) return;
+    prevScrollAnchorRef.current = {
+      scrollHeight: container.scrollHeight,
+      scrollTop: container.scrollTop,
+    };
+    void loadPrevInStream().then((ok) => {
+      if (!ok) {
+        prevScrollAnchorRef.current = null;
+      }
+    });
+  }, [loadingPrev, loadingChapter, loadPrevInStream]);
+
   const handleScrollPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    scrollTapRef.current = { x: e.clientX, y: e.clientY, t: performance.now() };
+    if (scrollTapRef.current !== null) return;
+    scrollTapRef.current = {
+      pointerId: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      t: performance.now(),
+    };
   };
 
   const handleScrollPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     const start = scrollTapRef.current;
+    if (!start || start.pointerId !== e.pointerId) return;
     scrollTapRef.current = null;
-    if (!start) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest('button, a, input, textarea')) return;
 
@@ -1112,6 +1337,12 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     handleOpenMenus();
   };
 
+  const handleScrollPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (scrollTapRef.current?.pointerId === e.pointerId) {
+      scrollTapRef.current = null;
+    }
+  };
+
   // Brightness overlay opacity
   const clampedBrightness = clamp(
     Number.isFinite(settings.mobileBrightness) ? settings.mobileBrightness : 1,
@@ -1120,26 +1351,20 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   );
   const brightnessDimOpacity = (1 - clampedBrightness) * 0.72;
 
-  // Progress % for bottom bar
-  const chapterPctRatio = isScrollMode
+  // Progress % for bottom bar (shared formula with Bookshelf)
+  const currentRatioForProgress = isScrollMode
     ? scrollLocalRatio
-    : totalPages <= 1
-      ? activeChapterIndex === Math.max(0, chapters.length - 1)
-        ? 1
-        : 0
-      : pageIndex / (totalPages - 1);
-  const overallRatio =
-    chapters.length === 0
-      ? 0
-      : chapters.length === 1
-        ? chapterPctRatio
-        : (activeChapterIndex + chapterPctRatio) / chapters.length;
-  const progressPct = clamp(Math.round(overallRatio * 100), 0, 100);
+    : pageIndexToRatio(pageIndex, totalPages);
+  const { pct: progressPct } = computeBookProgressPct({
+    totalChapters: chapters.length,
+    currentChapter: activeChapterIndex,
+    scrollRatio: currentRatioForProgress,
+  });
 
   // Auto-read countdown pill label
   const countdownPillText = useMemo(() => {
     if (!autoScroll || !settings.autoPageShowCountdown) return null;
-    if (autoPaused) return '自动已暂停';
+    if (autoMenuPaused) return '自动已暂停';
     if (autoCountdownSec === null) return null;
     const secStr = `${autoCountdownSec.toFixed(1)}s`;
     if (settings.autoPageMode === 'chars' && autoDisplayMetrics.visibleChars > 0) {
@@ -1153,7 +1378,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     autoScroll,
     settings.autoPageShowCountdown,
     settings.autoPageMode,
-    autoPaused,
+    autoMenuPaused,
     autoCountdownSec,
     autoDisplayMetrics.visibleChars,
     autoDisplayMetrics.visibleLines,
@@ -1252,7 +1477,8 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
               data-line-block="true"
               style={{
                 marginTop: 0,
-                marginBottom: `${settings.mobileParagraphGap}px`,
+                marginBottom:
+                  idx === paragraphs.length - 1 ? 0 : `${settings.mobileParagraphGap}px`,
                 textIndent: settings.textIndent ? '2em' : '0',
                 textAlign: 'justify',
                 wordBreak: 'break-word',
@@ -1362,17 +1588,101 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     void loadChapter(activeChapterIndex, false, 0);
   };
 
+  const handleErrorOverlayClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement | null)?.closest('button')) return;
+    if (menuVisible || activeOverlay !== null || tocOpen) {
+      handleCloseAllMenus();
+    } else {
+      handleOpenMenus();
+    }
+  };
+
+  const renderErrorOverlay = () => (
+    <div
+      onClick={handleErrorOverlayClick}
+      onPointerDown={(e) => e.stopPropagation()}
+      onPointerMove={(e) => e.stopPropagation()}
+      onPointerUp={(e) => e.stopPropagation()}
+      onPointerCancel={(e) => e.stopPropagation()}
+      className="absolute inset-0 z-20 flex flex-col items-center justify-center px-6 text-center gap-4"
+      style={{ backgroundColor: theme.bg }}
+    >
+      <div
+        className="w-14 h-14 rounded-2xl flex items-center justify-center"
+        style={{ backgroundColor: theme.surface, border: `1px solid ${theme.border}` }}
+      >
+        <AlertCircle size={26} style={{ color: theme.accent }} />
+      </div>
+      <div className="space-y-1.5 max-w-[300px]">
+        <div className="text-[15px] font-semibold" style={{ color: theme.text }}>
+          章节加载失败
+        </div>
+        <div className="text-[12px] leading-relaxed break-words" style={{ color: theme.secondary }}>
+          {chapterError}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+        <button
+          type="button"
+          onClick={handleRetry}
+          className="min-h-[40px] px-5 rounded-full text-[13px] font-medium flex items-center gap-1.5 active:scale-95 transition-transform"
+          style={{ backgroundColor: theme.accent, color: '#FFFFFF' }}
+        >
+          <RefreshCw size={14} />
+          重试
+        </button>
+        <button
+          type="button"
+          onClick={onOpenSources}
+          className="min-h-[40px] px-5 rounded-full text-[13px] font-medium flex items-center gap-1.5 active:scale-95 transition-transform"
+          style={{
+            backgroundColor: theme.surface,
+            color: theme.text,
+            border: `1px solid ${theme.border}`,
+          }}
+        >
+          <Globe size={14} />
+          检查书源
+        </button>
+        <button
+          type="button"
+          onClick={onBackToShelf}
+          className="min-h-[40px] px-5 rounded-full text-[13px] font-medium flex items-center gap-1.5 active:scale-95 transition-transform"
+          style={{
+            backgroundColor: theme.surface,
+            color: theme.text,
+            border: `1px solid ${theme.border}`,
+          }}
+        >
+          返回书架
+        </button>
+      </div>
+    </div>
+  );
+
+  const primaryIsTop = coverLayerState ? coverLayerState.primaryIsTop : true;
+  const coverPrimaryPageIdx = coverLayerState
+    ? primaryIsTop
+      ? coverLayerState.topPageIdx
+      : coverLayerState.underPageIdx
+    : pageIndex;
+  const coverDupPageIdx = coverLayerState
+    ? primaryIsTop
+      ? coverLayerState.underPageIdx
+      : coverLayerState.topPageIdx
+    : pageIndex;
+
   const displayChapterTitle =
     currentChapter?.title ?? chapters[activeChapterIndex]?.title ?? activeBook?.title ?? '阅读';
 
   return (
     <div
-      className="w-screen h-screen relative overflow-hidden select-none flex flex-col"
+      className="w-full h-full relative overflow-hidden select-none flex flex-col"
       style={{ backgroundColor: theme.bg, color: theme.text }}
     >
-      {/* Brightness overlay */}
+      {/* Brightness overlay (above menus/sheets/TOC so entire UI dims consistently) */}
       <div
-        className="pointer-events-none fixed inset-0 z-30"
+        className="pointer-events-none fixed inset-0 z-[70]"
         style={{
           backgroundColor: '#000000',
           opacity: brightnessDimOpacity,
@@ -1392,7 +1702,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
               style={{
                 backgroundColor: theme.surface,
                 border: `1px solid ${theme.border}`,
-                color: autoPaused ? theme.secondary : theme.accent,
+                color: autoMenuPaused ? theme.secondary : theme.accent,
               }}
             >
               {countdownPillText}
@@ -1402,169 +1712,147 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
       </header>
 
       {/* Main reading canvas */}
-      {chapterError && !loadingChapter ? (
-        <div className="flex-1 min-h-0 flex flex-col items-center justify-center px-6 text-center gap-4">
+      {isScrollMode ? (
+        <div className="flex-1 min-h-0 relative overflow-hidden">
           <div
-            className="w-14 h-14 rounded-2xl flex items-center justify-center"
-            style={{ backgroundColor: theme.surface, border: `1px solid ${theme.border}` }}
+            ref={scrollContainerRef}
+            onScroll={handleVerticalScroll}
+            onPointerDown={handleScrollPointerDown}
+            onPointerUp={handleScrollPointerUp}
+            onPointerCancel={handleScrollPointerCancel}
+            className="w-full h-full overflow-y-auto no-scrollbar relative"
+            style={{
+              paddingLeft: `${padX}px`,
+              paddingRight: `${padX}px`,
+              fontFamily: LITERARY_FONT_FAMILY,
+              fontSize: `${settings.mobileFontSize}px`,
+              lineHeight: settings.mobileLineHeight,
+              color: theme.text,
+            }}
           >
-            <AlertCircle size={26} style={{ color: theme.accent }} />
-          </div>
-          <div className="space-y-1.5 max-w-[300px]">
-            <div className="text-[15px] font-semibold" style={{ color: theme.text }}>
-              章节加载失败
-            </div>
-            <div className="text-[12px] leading-relaxed break-words" style={{ color: theme.secondary }}>
-              {chapterError}
-            </div>
-          </div>
-          <div className="flex items-center gap-3 pt-1">
-            <button
-              type="button"
-              onClick={handleRetry}
-              className="min-h-[40px] px-5 rounded-full text-[13px] font-medium flex items-center gap-1.5 active:scale-95 transition-transform"
-              style={{ backgroundColor: theme.accent, color: '#FFFFFF' }}
-            >
-              <RefreshCw size={14} />
-              重试
-            </button>
-            <button
-              type="button"
-              onClick={onOpenSources}
-              className="min-h-[40px] px-5 rounded-full text-[13px] font-medium flex items-center gap-1.5 active:scale-95 transition-transform"
-              style={{
-                backgroundColor: theme.surface,
-                color: theme.text,
-                border: `1px solid ${theme.border}`,
-              }}
-            >
-              <Globe size={14} />
-              检查书源
-            </button>
-          </div>
-        </div>
-      ) : isScrollMode ? (
-        <div
-          ref={scrollContainerRef}
-          onScroll={handleVerticalScroll}
-          onPointerDown={handleScrollPointerDown}
-          onPointerUp={handleScrollPointerUp}
-          className="flex-1 min-h-0 overflow-y-auto no-scrollbar relative"
-          style={{
-            paddingLeft: `${padX}px`,
-            paddingRight: `${padX}px`,
-            fontFamily: LITERARY_FONT_FAMILY,
-            fontSize: `${settings.mobileFontSize}px`,
-            lineHeight: settings.mobileLineHeight,
-            color: theme.text,
-          }}
-        >
-          {loadedChapters.length === 0 && loadingChapter ? (
-            <div className="h-full flex flex-col items-center justify-center gap-2.5">
-              <Loader2 size={24} className="animate-spin" style={{ color: theme.accent }} />
-              <span className="text-[12px]" style={{ color: theme.secondary }}>
-                正在加载章节...
-              </span>
-            </div>
-          ) : (
-            <>
-              {loadingPrev && (
-                <div
-                  className="py-4 flex items-center justify-center gap-2 text-[12px]"
-                  style={{ color: theme.secondary }}
-                >
-                  <Loader2 size={14} className="animate-spin" />
-                  加载上一章中...
-                </div>
-              )}
-
-              {loadedChapters.map((ch) => (
-                <article
-                  key={ch.chapterIndex}
-                  data-chapter-index={ch.chapterIndex}
-                  className="pt-4 pb-8"
-                >
-                  {settings.showChapterTitle && (
-                    <div
-                      data-line-block="true"
+            {loadedChapters.length === 0 && loadingChapter ? (
+              <div className="h-full flex flex-col items-center justify-center gap-2.5">
+                <Loader2 size={24} className="animate-spin" style={{ color: theme.accent }} />
+                <span className="text-[12px]" style={{ color: theme.secondary }}>
+                  正在加载章节...
+                </span>
+              </div>
+            ) : (
+              <>
+                {loadingPrev ? (
+                  <div
+                    className="py-4 flex items-center justify-center gap-2 text-[12px]"
+                    style={{ color: theme.secondary }}
+                  >
+                    <Loader2 size={14} className="animate-spin" style={{ color: theme.accent }} />
+                    加载上一章中...
+                  </div>
+                ) : hasPrevBeforeStream ? (
+                  <div className="pt-4 pb-2 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={handleLoadPrevInStream}
+                      className="min-h-[40px] px-5 rounded-full text-[12px] active:opacity-80 transition-opacity"
                       style={{
-                        fontSize: `${Math.round(settings.mobileFontSize * 1.32)}px`,
-                        lineHeight: 1.4,
-                        fontWeight: 700,
+                        backgroundColor: theme.surface,
+                        border: `1px solid ${theme.border}`,
                         color: theme.text,
-                        marginBottom: `${Math.max(16, Math.round(settings.mobileParagraphGap * 1.35))}px`,
                       }}
                     >
-                      {ch.title}
-                    </div>
-                  )}
-                  {ch.paragraphs.length > 0 ? (
-                    ch.paragraphs.map((text, idx) => (
-                      <p
-                        key={idx}
+                      加载上一章
+                    </button>
+                  </div>
+                ) : null}
+
+                {loadedChapters.map((ch) => (
+                  <article
+                    key={ch.chapterIndex}
+                    data-chapter-index={ch.chapterIndex}
+                    className="pt-4 pb-8"
+                  >
+                    {settings.showChapterTitle && (
+                      <div
                         data-line-block="true"
                         style={{
-                          marginTop: 0,
-                          marginBottom: `${settings.mobileParagraphGap}px`,
-                          textIndent: settings.textIndent ? '2em' : '0',
-                          textAlign: 'justify',
-                          wordBreak: 'break-word',
-                          overflowWrap: 'anywhere',
+                          fontSize: `${Math.round(settings.mobileFontSize * 1.32)}px`,
+                          lineHeight: 1.4,
+                          fontWeight: 700,
+                          color: theme.text,
+                          marginBottom: `${Math.max(16, Math.round(settings.mobileParagraphGap * 1.35))}px`,
                         }}
                       >
-                        {text}
+                        {ch.title}
+                      </div>
+                    )}
+                    {ch.paragraphs.length > 0 ? (
+                      ch.paragraphs.map((text, idx) => (
+                        <p
+                          key={idx}
+                          data-line-block="true"
+                          style={{
+                            marginTop: 0,
+                            marginBottom: `${settings.mobileParagraphGap}px`,
+                            textIndent: settings.textIndent ? '2em' : '0',
+                            textAlign: 'justify',
+                            wordBreak: 'break-word',
+                            overflowWrap: 'anywhere',
+                          }}
+                        >
+                          {text}
+                        </p>
+                      ))
+                    ) : (
+                      <p data-line-block="true" style={{ color: theme.secondary }}>
+                        （本章暂无正文内容）
                       </p>
-                    ))
-                  ) : (
-                    <p data-line-block="true" style={{ color: theme.secondary }}>
-                      （本章暂无正文内容）
-                    </p>
-                  )}
-                </article>
-              ))}
+                    )}
+                  </article>
+                ))}
 
-              {/* Cross-chapter footer */}
-              <div
-                className="py-8 flex flex-col items-center justify-center gap-3 text-[12px]"
-                style={{ color: theme.secondary }}
-              >
-                {loadingNext ? (
-                  <div className="flex items-center gap-2">
-                    <Loader2 size={14} className="animate-spin" style={{ color: theme.accent }} />
-                    正在加载下一章...
-                  </div>
-                ) : streamNextError ? (
-                  <>
-                    <div className="text-center px-4">{streamNextError}</div>
+                {/* Cross-chapter footer */}
+                <div
+                  className="py-8 flex flex-col items-center justify-center gap-3 text-[12px]"
+                  style={{ color: theme.secondary }}
+                >
+                  {loadingNext ? (
+                    <div className="flex items-center gap-2">
+                      <Loader2 size={14} className="animate-spin" style={{ color: theme.accent }} />
+                      正在加载下一章...
+                    </div>
+                  ) : streamNextError ? (
+                    <>
+                      <div className="text-center px-4">{streamNextError}</div>
+                      <button
+                        type="button"
+                        onClick={() => void loadNextInStream()}
+                        className="min-h-[40px] px-5 rounded-full text-[13px] font-medium flex items-center gap-1.5"
+                        style={{ backgroundColor: theme.accent, color: '#FFFFFF' }}
+                      >
+                        <RefreshCw size={13} />
+                        重新加载下一章
+                      </button>
+                    </>
+                  ) : hasMoreAfterStream ? (
                     <button
                       type="button"
                       onClick={() => void loadNextInStream()}
-                      className="min-h-[40px] px-5 rounded-full text-[13px] font-medium flex items-center gap-1.5"
-                      style={{ backgroundColor: theme.accent, color: '#FFFFFF' }}
+                      className="min-h-[40px] px-5 rounded-full text-[12px]"
+                      style={{
+                        backgroundColor: theme.surface,
+                        border: `1px solid ${theme.border}`,
+                        color: theme.text,
+                      }}
                     >
-                      <RefreshCw size={13} />
-                      重新加载下一章
+                      加载下一章
                     </button>
-                  </>
-                ) : hasMoreAfterStream ? (
-                  <button
-                    type="button"
-                    onClick={() => void loadNextInStream()}
-                    className="min-h-[40px] px-5 rounded-full text-[12px]"
-                    style={{
-                      backgroundColor: theme.surface,
-                      border: `1px solid ${theme.border}`,
-                      color: theme.text,
-                    }}
-                  >
-                    加载下一章
-                  </button>
-                ) : loadedChapters.length > 0 ? (
-                  <span>全书完</span>
-                ) : null}
-              </div>
-            </>
-          )}
+                  ) : loadedChapters.length > 0 ? (
+                    <span>全书完</span>
+                  ) : null}
+                </div>
+              </>
+            )}
+          </div>
+          {chapterError && !loadingChapter && renderErrorOverlay()}
         </div>
       ) : (
         <div
@@ -1573,55 +1861,66 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
           onPointerMove={handleHorizontalPointerMove}
           onPointerUp={handleHorizontalPointerUp}
           onPointerCancel={handleHorizontalPointerCancel}
+          onLostPointerCapture={handleHorizontalPointerCancel}
           className="flex-1 min-h-0 relative overflow-hidden"
           style={{ touchAction: 'none' }}
         >
           {currentChapter ? (
             mode === 'cover' ? (
               <>
-                {/* Underlying adjacent page (only mounted during drag/turn animation) */}
+                {/* Secondary adjacent page clone (mounted only during drag/turn animation, opposite z-index) */}
                 {coverLayerState && coverLayerState.showUnder && (
                   <div
-                    key={coverLayerState.primaryIsTop ? 'cover-under-dup' : 'cover-under-primary'}
-                    className="absolute inset-0 overflow-hidden z-0 pointer-events-none"
-                    style={{ backgroundColor: theme.bg }}
-                    aria-hidden={coverLayerState.primaryIsTop}
+                    key="cover-dup"
+                    className="absolute inset-0 overflow-hidden pointer-events-none"
+                    style={{
+                      zIndex: primaryIsTop ? 0 : 10,
+                      backgroundColor: theme.bg,
+                      boxShadow: !primaryIsTop ? COVER_SHADOW : 'none',
+                      transform: !primaryIsTop
+                        ? `translate3d(${coverLayerState.topTranslateX}px, 0, 0)`
+                        : 'translate3d(0, 0, 0)',
+                      transition:
+                        !primaryIsTop && coverLayerState.animateTop
+                          ? `transform ${SLIDE_TRANSITION_MS}ms ${SLIDE_EASING}`
+                          : 'none',
+                      willChange: 'transform',
+                    }}
+                    aria-hidden={primaryIsTop}
                   >
-                    {renderMultiColumnChapter(currentChapter, coverLayerState.underPageIdx, {
-                      isPrimary: !coverLayerState.primaryIsTop,
+                    {renderMultiColumnChapter(currentChapter, coverDupPageIdx, {
+                      isPrimary: false,
                     })}
                   </div>
                 )}
 
-                {/* Top sliding page with right-edge shadow (stays mounted across idle + forward turns) */}
+                {/* Permanently mounted primary layer — toggles z-index & transform without remounting */}
                 <div
-                  key={coverLayerState && !coverLayerState.primaryIsTop ? 'cover-top-dup' : 'cover-top-primary'}
-                  className="absolute inset-0 overflow-hidden z-10 pointer-events-none"
+                  key="cover-primary"
+                  className="absolute inset-0 overflow-hidden pointer-events-none"
                   style={{
+                    zIndex: primaryIsTop ? 10 : 0,
                     backgroundColor: theme.bg,
                     boxShadow:
-                      coverLayerState || (isDragging && Math.abs(dragX) > 0.5)
+                      primaryIsTop && (coverLayerState || (isDragging && Math.abs(dragX) > 0.5))
                         ? COVER_SHADOW
                         : 'none',
-                    transform: `translate3d(${coverLayerState ? coverLayerState.topTranslateX : dragX}px, 0, 0)`,
-                    transition: coverLayerState
-                      ? coverLayerState.animateTop
-                        ? `transform ${SLIDE_TRANSITION_MS}ms ${SLIDE_EASING}`
-                        : 'none'
-                      : slideAnimate && !isDragging
+                    transform: coverLayerState
+                      ? primaryIsTop
+                        ? `translate3d(${coverLayerState.topTranslateX}px, 0, 0)`
+                        : 'translate3d(0, 0, 0)'
+                      : `translate3d(${dragX}px, 0, 0)`,
+                    transition:
+                      coverLayerState && primaryIsTop && coverLayerState.animateTop
                         ? `transform ${SLIDE_TRANSITION_MS}ms ${SLIDE_EASING}`
                         : 'none',
                     willChange: 'transform',
                   }}
-                  aria-hidden={coverLayerState ? !coverLayerState.primaryIsTop : false}
+                  aria-hidden={!primaryIsTop}
                 >
-                  {renderMultiColumnChapter(
-                    currentChapter,
-                    coverLayerState ? coverLayerState.topPageIdx : pageIndex,
-                    {
-                      isPrimary: coverLayerState ? coverLayerState.primaryIsTop : true,
-                    },
-                  )}
+                  {renderMultiColumnChapter(currentChapter, coverPrimaryPageIdx, {
+                    isPrimary: true,
+                  })}
                 </div>
               </>
             ) : (
@@ -1632,6 +1931,9 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
               })
             )
           ) : null}
+
+          {/* Chapter load error overlay (keeps viewportRef & ResizeObserver mounted) */}
+          {chapterError && !loadingChapter && renderErrorOverlay()}
 
           {/* Initial empty loading state */}
           {!currentChapter && loadingChapter && (

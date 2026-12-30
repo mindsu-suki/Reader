@@ -126,7 +126,12 @@ pub fn run() {
     #[cfg(not(desktop))]
     {
         builder = builder.setup(|app| {
-            let app_data_dir = app.path().app_data_dir().ok();
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .or_else(|_| app.path().app_local_data_dir())
+                .or_else(|_| app.path().cache_dir())
+                .ok();
             app.manage(AppState::init(app_data_dir));
             Ok(())
         });
@@ -154,6 +159,8 @@ pub fn run() {
             commands::remove_bookmark,
             commands::remove_book,
             commands::export_book_txt,
+            commands::export_book_txt_mobile,
+            commands::validate_regex_pattern,
             commands::search_in_book,
             commands::search_online_books,
             commands::save_book_sources,

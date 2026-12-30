@@ -17,6 +17,13 @@ export const MobileApp: React.FC = () => {
   const [homeTab, setHomeTab] = useState<HomeTab>('shelf');
   const [discoverSubTab, setDiscoverSubTab] = useState<DiscoverSubTab>('search');
   const pushedReaderStateRef = useRef(false);
+  const readerBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const sourcesBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const suppressNextPopStateRef = useRef<number>(0);
+  const screenRef = useRef<'home' | 'reader'>(screen);
+  const homeTabRef = useRef<HomeTab>(homeTab);
+  screenRef.current = screen;
+  homeTabRef.current = homeTab;
 
   const theme = getMobileTheme(settings.mobileThemeId);
   const chrome = getAppChromeColors(theme.isDark);
@@ -43,14 +50,31 @@ export const MobileApp: React.FC = () => {
     };
   }, []);
 
-  // Support Android hardware Back button returning from Reader -> Bookshelf
+  // Support Android hardware Back button returning through Reader overlays -> Reader -> Bookshelf
   useEffect(() => {
     const onPopState = () => {
-      if (pushedReaderStateRef.current) {
+      if (suppressNextPopStateRef.current > 0) {
+        suppressNextPopStateRef.current -= 1;
+        return;
+      }
+      if (screenRef.current === 'reader') {
+        if (readerBackHandlerRef.current?.()) {
+          try {
+            window.history.pushState({ reader: true }, '');
+            pushedReaderStateRef.current = true;
+          } catch {
+            // ignore history API failures in restricted webviews
+          }
+          return;
+        }
         pushedReaderStateRef.current = false;
         useReaderStore.getState().flushPendingProgress();
         useReaderStore.getState().setAutoScroll(false);
         setScreen('home');
+        return;
+      }
+      if (screenRef.current === 'home' && homeTabRef.current === 'sources') {
+        sourcesBackHandlerRef.current?.();
       }
     };
     window.addEventListener('popstate', onPopState);
@@ -60,8 +84,17 @@ export const MobileApp: React.FC = () => {
   const enterReader = useCallback((bookId: string) => {
     const st = useReaderStore.getState();
     const alreadyLoaded =
-      st.activeBookId === bookId && st.loadedChapters.length > 0 && !st.loadingChapter;
-    if (!alreadyLoaded) {
+      st.activeBookId === bookId &&
+      st.loadedChapters.length > 0 &&
+      !st.loadingChapter &&
+      !st.chapterError;
+    if (alreadyLoaded) {
+      const savedBook = st.books.find((b) => b.id === bookId);
+      useReaderStore.setState({
+        pendingScrollRatio: savedBook?.scrollRatio ?? 0,
+        jumpNonce: st.jumpNonce + 1,
+      });
+    } else {
       void st.openBook(bookId);
     }
     if (!pushedReaderStateRef.current) {
@@ -82,10 +115,11 @@ export const MobileApp: React.FC = () => {
     setScreen('home');
     if (pushedReaderStateRef.current) {
       pushedReaderStateRef.current = false;
+      suppressNextPopStateRef.current += 1;
       try {
         window.history.back();
       } catch {
-        // ignore
+        suppressNextPopStateRef.current = Math.max(0, suppressNextPopStateRef.current - 1);
       }
     }
   }, []);
@@ -105,13 +139,14 @@ export const MobileApp: React.FC = () => {
 
   return (
     <div
-      className="w-screen h-screen relative overflow-hidden flex flex-col"
+      className="w-full h-full relative overflow-hidden flex flex-col"
       style={{ backgroundColor: screen === 'reader' ? theme.bg : chrome.bg, color: chrome.text }}
     >
       {screen === 'reader' ? (
         <MobileReaderView
           onBackToShelf={() => exitReaderToHome('shelf')}
           onOpenSources={() => exitReaderToHome('sources')}
+          backHandlerRef={readerBackHandlerRef}
         />
       ) : (
         <>
@@ -131,7 +166,9 @@ export const MobileApp: React.FC = () => {
                 onGoSources={() => setHomeTab('sources')}
               />
             )}
-            {homeTab === 'sources' && <MobileSourcesView isDark={theme.isDark} />}
+            {homeTab === 'sources' && (
+              <MobileSourcesView isDark={theme.isDark} backHandlerRef={sourcesBackHandlerRef} />
+            )}
             {homeTab === 'profile' && <MobileProfileView isDark={theme.isDark} />}
           </div>
 
@@ -165,10 +202,11 @@ export const MobileApp: React.FC = () => {
 
       {toast && (
         <div
-          className={`fixed left-1/2 -translate-x-1/2 z-[60] px-3.5 py-2 rounded-full shadow-lg text-xs max-w-[88vw] text-center pointer-events-none border ${
-            screen === 'reader' ? 'top-12' : 'bottom-16'
-          }`}
+          className="fixed left-1/2 -translate-x-1/2 z-[60] px-3.5 py-2 rounded-full shadow-lg text-xs max-w-[88vw] text-center pointer-events-none border"
           style={{
+            ...(screen === 'reader'
+              ? { top: 'calc(env(safe-area-inset-top, 0px) + 56px)' }
+              : { bottom: 'calc(4.5rem + env(safe-area-inset-bottom, 0px))' }),
             backgroundColor: toast.kind === 'error' ? '#DC2626' : theme.isDark ? '#2B2E35' : '#1F2329',
             borderColor: toast.kind === 'error' ? '#EF4444' : 'rgba(255,255,255,0.12)',
             color: '#FFFFFF',

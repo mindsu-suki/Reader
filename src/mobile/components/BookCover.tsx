@@ -92,7 +92,7 @@ export const BookCover: React.FC<BookCoverProps> = ({
 
       <div className="relative pl-1 my-auto">
         <div
-          className={`font-semibold tracking-wide ${sz.title}`}
+          className={`font-semibold tracking-wide break-words ${sz.title}`}
           style={{
             fontFamily: "'Noto Serif SC', 'Songti SC', 'STSong', Georgia, serif",
             textShadow: '0 1px 2px rgba(0,0,0,0.35)',

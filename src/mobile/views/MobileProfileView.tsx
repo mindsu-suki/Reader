@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Download,
@@ -9,6 +9,7 @@ import {
   Timer,
   Trash2,
 } from 'lucide-react';
+import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { AutoPageMode, CleanRule, MobilePageTurnMode } from '../../types/reader';
 import { computeAutoPageSchedule, describeAutoReadMode } from '../../utils/autoRead';
@@ -20,18 +21,6 @@ import {
 
 export interface MobileProfileViewProps {
   isDark: boolean;
-}
-
-function validateRegexPattern(raw: string): string | null {
-  try {
-    const re = new RegExp(raw);
-    if (re.test('')) {
-      return '正则不能匹配空字符串（如 .* / ^ / a*）';
-    }
-    return null;
-  } catch (err) {
-    return `正则表达式语法无效: ${err instanceof Error ? err.message : String(err)}`;
-  }
 }
 
 function validateProxyUrl(raw: string): string | null {
@@ -99,19 +88,66 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
 
   // Network & chapter regex drafts
   const [proxyDraft, setProxyDraft] = useState(settings.proxyUrl);
+  const [proxyDirty, setProxyDirty] = useState(false);
   const [proxyErr, setProxyErr] = useState<string | null>(null);
   const [chapterRegexDraft, setChapterRegexDraft] = useState(settings.chapterRegex);
+  const [chapterRegexDirty, setChapterRegexDirty] = useState(false);
   const [chapterRegexErr, setChapterRegexErr] = useState<string | null>(null);
 
-  useEffect(() => {
-    setProxyDraft(settings.proxyUrl);
-    setProxyErr(null);
-  }, [settings.proxyUrl]);
+  const mountedRef = useRef(true);
+  const proxyFlushRef = useRef({ draft: proxyDraft, dirty: proxyDirty });
+  proxyFlushRef.current = { draft: proxyDraft, dirty: proxyDirty };
+  const chapterRegexFlushRef = useRef({ draft: chapterRegexDraft, dirty: chapterRegexDirty });
+  chapterRegexFlushRef.current = { draft: chapterRegexDraft, dirty: chapterRegexDirty };
 
   useEffect(() => {
-    setChapterRegexDraft(settings.chapterRegex);
-    setChapterRegexErr(null);
-  }, [settings.chapterRegex]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const storeState = useReaderStore.getState();
+
+      const proxySnap = proxyFlushRef.current;
+      if (proxySnap.dirty) {
+        const trimmedProxy = proxySnap.draft.trim();
+        if (!validateProxyUrl(trimmedProxy) && trimmedProxy !== storeState.settings.proxyUrl) {
+          void storeState.updateSettings({ proxyUrl: trimmedProxy });
+        }
+      }
+
+      const chapterSnap = chapterRegexFlushRef.current;
+      if (chapterSnap.dirty) {
+        const trimmedRegex = chapterSnap.draft.trim();
+        if (!trimmedRegex) {
+          if (storeState.settings.chapterRegex !== '') {
+            void storeState.updateSettings({ chapterRegex: '' });
+          }
+        } else {
+          void api.validateRegexPattern(trimmedRegex).then((err) => {
+            if (!err) {
+              const latest = useReaderStore.getState();
+              if (trimmedRegex !== latest.settings.chapterRegex) {
+                void latest.updateSettings({ chapterRegex: trimmedRegex });
+              }
+            }
+          });
+        }
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!proxyDirty) {
+      setProxyDraft(settings.proxyUrl);
+      setProxyErr(null);
+    }
+  }, [settings.proxyUrl, proxyDirty]);
+
+  useEffect(() => {
+    if (!chapterRegexDirty) {
+      setChapterRegexDraft(settings.chapterRegex);
+      setChapterRegexErr(null);
+    }
+  }, [settings.chapterRegex, chapterRegexDirty]);
 
   const currentTheme = getMobileTheme(settings.mobileThemeId);
   const enabledSourcesCount = useMemo(
@@ -134,7 +170,8 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
       return;
     }
     if (newRuleRegex) {
-      const err = validateRegexPattern(pattern);
+      const err = await api.validateRegexPattern(pattern);
+      if (!mountedRef.current) return;
       if (err) {
         setNewRuleErr(err);
         notify(err, 'error');
@@ -149,10 +186,11 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
       isRegex: newRuleRegex,
       enabled: true,
     };
+    const latestRules = useReaderStore.getState().settings.customCleanRules;
     const ok = await updateSettings({
-      customCleanRules: [...settings.customCleanRules, rule],
+      customCleanRules: [...latestRules, rule],
     });
-    if (ok) {
+    if (ok && mountedRef.current) {
       setNewRuleName('');
       setNewRulePattern('');
       setNewRuleRegex(false);
@@ -181,23 +219,38 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
       notify(err, 'error');
       return;
     }
-    if (trimmed !== settings.proxyUrl) {
-      const ok = await updateSettings({ proxyUrl: trimmed });
-      if (ok) notify(trimmed ? '代理地址已保存' : '已清除代理地址', 'success');
+    if (trimmed === useReaderStore.getState().settings.proxyUrl) {
+      setProxyDraft(trimmed);
+      setProxyDirty(false);
+      return;
+    }
+    const ok = await updateSettings({ proxyUrl: trimmed });
+    if (ok && mountedRef.current) {
+      setProxyDraft(trimmed);
+      setProxyDirty(false);
+      notify(trimmed ? '代理地址已保存' : '已清除代理地址', 'success');
     }
   };
 
   const commitChapterRegex = async () => {
     const trimmed = chapterRegexDraft.trim();
-    const err = trimmed ? validateRegexPattern(trimmed) : null;
+    const err = trimmed ? await api.validateRegexPattern(trimmed) : null;
+    if (!mountedRef.current) return;
     setChapterRegexErr(err);
     if (err) {
       notify(err, 'error');
       return;
     }
-    if (trimmed !== settings.chapterRegex) {
-      const ok = await updateSettings({ chapterRegex: trimmed });
-      if (ok) notify(trimmed ? '自定义章节正则已保存' : '已恢复默认章节识别', 'success');
+    if (trimmed === useReaderStore.getState().settings.chapterRegex) {
+      setChapterRegexDraft(trimmed);
+      setChapterRegexDirty(false);
+      return;
+    }
+    const ok = await updateSettings({ chapterRegex: trimmed });
+    if (ok && mountedRef.current) {
+      setChapterRegexDraft(trimmed);
+      setChapterRegexDirty(false);
+      notify(trimmed ? '自定义章节正则已保存' : '已恢复默认章节识别', 'success');
     }
   };
 
@@ -206,7 +259,10 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
       className="h-full w-full overflow-y-auto no-scrollbar safe-pt"
       style={{ backgroundColor: c.bg, color: c.text }}
     >
-      <div className="px-3.5 pt-3 pb-20 space-y-3.5">
+      <div
+        className="px-3.5 pt-3 space-y-3.5"
+        style={{ paddingBottom: 'calc(5.25rem + env(safe-area-inset-bottom, 0px))' }}
+      >
         {/* Summary Header Card */}
         <section
           className="rounded-2xl border p-4 space-y-3.5"
@@ -340,7 +396,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
               accent={c.accent}
               labelColor={c.secondary}
               valueColor={c.text}
-              onChange={(v) => void updateSettings({ mobileFontSize: v })}
+              onChange={(v) => void updateSettings({ mobileFontSize: v }, { debounce: true })}
             />
 
             <div className="space-y-2">
@@ -383,11 +439,11 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
               suffix="px"
               min={6}
               max={26}
-              step={1}
+              step={2}
               accent={c.accent}
               labelColor={c.secondary}
               valueColor={c.text}
-              onChange={(v) => void updateSettings({ mobileParagraphGap: v })}
+              onChange={(v) => void updateSettings({ mobileParagraphGap: v }, { debounce: true })}
             />
 
             <MobileRangeRow
@@ -396,11 +452,11 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
               suffix="px"
               min={12}
               max={32}
-              step={1}
+              step={2}
               accent={c.accent}
               labelColor={c.secondary}
               valueColor={c.text}
-              onChange={(v) => void updateSettings({ mobilePaddingX: v })}
+              onChange={(v) => void updateSettings({ mobilePaddingX: v }, { debounce: true })}
             />
           </div>
 
@@ -511,7 +567,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
                 accent={c.accent}
                 labelColor={c.secondary}
                 valueColor={c.text}
-                onChange={(v) => void updateSettings({ autoPageInterval: v })}
+                onChange={(v) => void updateSettings({ autoPageInterval: v }, { debounce: true })}
               />
             )}
 
@@ -527,7 +583,9 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
                   accent={c.accent}
                   labelColor={c.secondary}
                   valueColor={c.text}
-                  onChange={(v) => void updateSettings({ autoPageCharsPerMin: v })}
+                  onChange={(v) =>
+                    void updateSettings({ autoPageCharsPerMin: v }, { debounce: true })
+                  }
                 />
                 <div className="grid grid-cols-4 gap-2">
                   {CHAR_SPEED_PRESETS.map((preset) => {
@@ -563,7 +621,12 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
                 accent={c.accent}
                 labelColor={c.secondary}
                 valueColor={c.text}
-                onChange={(v) => void updateSettings({ autoPageSecPerLine: Number(v.toFixed(1)) })}
+                onChange={(v) =>
+                  void updateSettings(
+                    { autoPageSecPerLine: Number(v.toFixed(1)) },
+                    { debounce: true },
+                  )
+                }
               />
             )}
 
@@ -579,7 +642,9 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
                   accent={c.accent}
                   labelColor={c.secondary}
                   valueColor={c.text}
-                  onChange={(v) => void updateSettings({ autoPageExtraPause: v })}
+                  onChange={(v) =>
+                    void updateSettings({ autoPageExtraPause: v }, { debounce: true })
+                  }
                 />
                 <MobileRangeRow
                   label="单页最短停留（下限）"
@@ -592,10 +657,13 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
                   labelColor={c.secondary}
                   valueColor={c.text}
                   onChange={(v) =>
-                    void updateSettings({
-                      autoPageMinInterval: v,
-                      ...(v > settings.autoPageMaxInterval ? { autoPageMaxInterval: v } : {}),
-                    })
+                    void updateSettings(
+                      {
+                        autoPageMinInterval: v,
+                        ...(v > settings.autoPageMaxInterval ? { autoPageMaxInterval: v } : {}),
+                      },
+                      { debounce: true },
+                    )
                   }
                 />
                 <MobileRangeRow
@@ -609,10 +677,13 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
                   labelColor={c.secondary}
                   valueColor={c.text}
                   onChange={(v) =>
-                    void updateSettings({
-                      autoPageMaxInterval: v,
-                      ...(v < settings.autoPageMinInterval ? { autoPageMinInterval: v } : {}),
-                    })
+                    void updateSettings(
+                      {
+                        autoPageMaxInterval: v,
+                        ...(v < settings.autoPageMinInterval ? { autoPageMinInterval: v } : {}),
+                      },
+                      { debounce: true },
+                    )
                   }
                 />
               </div>
@@ -714,9 +785,14 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
           className="rounded-2xl border p-4 space-y-3.5"
           style={{ backgroundColor: c.card, borderColor: c.border }}
         >
-          <div className="flex items-center gap-2">
-            <Filter className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
-            <h2 className="text-[15px] font-bold">正文去广告净化</h2>
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Filter className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
+              <h2 className="text-[15px] font-bold">正文去广告净化</h2>
+            </div>
+            <p className="text-[11px] leading-relaxed" style={{ color: c.muted }}>
+              规则变更仅对新抓取或刷新的在线章节，以及新导入的本地书籍生效。
+            </p>
           </div>
 
           <MobileToggleRow
@@ -854,71 +930,115 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
             <h2 className="text-[15px] font-bold">网络与高级设置</h2>
           </div>
 
-          <label className="block space-y-1.5">
-            <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
+          <div className="space-y-1.5">
+            <label
+              htmlFor="mobile-proxy-input"
+              className="text-[12px] font-medium block"
+              style={{ color: c.secondary }}
+            >
               HTTP / SOCKS5 代理地址
-            </span>
-            <input
-              value={proxyDraft}
-              onChange={(e) => {
-                setProxyDraft(e.target.value);
-                if (proxyErr) setProxyErr(null);
-              }}
-              onBlur={() => void commitProxyUrl()}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.currentTarget.blur();
-                }
-              }}
-              placeholder="留空直连，如 http://127.0.0.1:7890"
-              className="w-full min-h-[42px] px-3 rounded-xl border font-mono text-[13px] outline-none"
-              style={{
-                backgroundColor: c.input,
-                borderColor: proxyErr ? '#EF4444' : c.border,
-                color: c.text,
-              }}
-            />
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                id="mobile-proxy-input"
+                value={proxyDraft}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setProxyDraft(val);
+                  setProxyDirty(val.trim() !== settings.proxyUrl);
+                  if (proxyErr) setProxyErr(null);
+                }}
+                onBlur={() => void commitProxyUrl()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.currentTarget.blur();
+                  }
+                }}
+                placeholder="留空直连，如 http://127.0.0.1:7890"
+                className="flex-1 min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[13px] outline-none"
+                style={{
+                  backgroundColor: c.input,
+                  borderColor: proxyErr ? '#EF4444' : c.border,
+                  color: c.text,
+                }}
+              />
+              <button
+                type="button"
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => void commitProxyUrl()}
+                disabled={!proxyDirty}
+                className="min-h-[42px] px-3.5 rounded-xl text-[13px] font-semibold shrink-0 whitespace-nowrap disabled:opacity-45"
+                style={{
+                  backgroundColor: proxyDirty ? c.accent : c.input,
+                  color: proxyDirty ? '#FFFFFF' : c.secondary,
+                }}
+              >
+                保存
+              </button>
+            </div>
             {proxyErr ? (
               <span className="block text-[11px] text-red-500">{proxyErr}</span>
             ) : (
               <span className="block text-[11px]" style={{ color: c.muted }}>
-                支持 http / https / socks4 / socks5 / socks5h，失焦或回车自动保存
+                支持 http / https / socks4 / socks5 / socks5h，可点击保存或失焦保存
               </span>
             )}
-          </label>
+          </div>
 
-          <label className="block space-y-1.5">
-            <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
-              自定义 TXT 分章正则
-            </span>
-            <input
-              value={chapterRegexDraft}
-              onChange={(e) => {
-                setChapterRegexDraft(e.target.value);
-                if (chapterRegexErr) setChapterRegexErr(null);
-              }}
-              onBlur={() => void commitChapterRegex()}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.currentTarget.blur();
-                }
-              }}
-              placeholder="留空使用默认识别规则"
-              className="w-full min-h-[42px] px-3 rounded-xl border font-mono text-[13px] outline-none"
-              style={{
-                backgroundColor: c.input,
-                borderColor: chapterRegexErr ? '#EF4444' : c.border,
-                color: c.text,
-              }}
-            />
+          <div className="space-y-1.5">
+            <label
+              htmlFor="mobile-chapter-regex-input"
+              className="text-[12px] font-medium block"
+              style={{ color: c.secondary }}
+            >
+              本地 TXT 自定义分章正则
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                id="mobile-chapter-regex-input"
+                value={chapterRegexDraft}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setChapterRegexDraft(val);
+                  setChapterRegexDirty(val.trim() !== settings.chapterRegex);
+                  if (chapterRegexErr) setChapterRegexErr(null);
+                }}
+                onBlur={() => void commitChapterRegex()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.currentTarget.blur();
+                  }
+                }}
+                placeholder="留空使用默认识别规则"
+                className="flex-1 min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[13px] outline-none"
+                style={{
+                  backgroundColor: c.input,
+                  borderColor: chapterRegexErr ? '#EF4444' : c.border,
+                  color: c.text,
+                }}
+              />
+              <button
+                type="button"
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => void commitChapterRegex()}
+                disabled={!chapterRegexDirty}
+                className="min-h-[42px] px-3.5 rounded-xl text-[13px] font-semibold shrink-0 whitespace-nowrap disabled:opacity-45"
+                style={{
+                  backgroundColor: chapterRegexDirty ? c.accent : c.input,
+                  color: chapterRegexDirty ? '#FFFFFF' : c.secondary,
+                }}
+              >
+                保存
+              </button>
+            </div>
             {chapterRegexErr ? (
               <span className="block text-[11px] text-red-500">{chapterRegexErr}</span>
             ) : (
               <span className="block text-[11px]" style={{ color: c.muted }}>
-                导入本地 TXT 时生效，失焦或回车自动保存
+                导入本地 TXT 时生效，支持 (?i) 等标志，可点击保存或失焦保存
               </span>
             )}
-          </label>
+          </div>
 
           <div className="pt-2 border-t space-y-2" style={{ borderColor: c.border }}>
             <button

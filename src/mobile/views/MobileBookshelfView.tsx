@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Check,
@@ -16,7 +16,7 @@ import { useReaderStore } from '../../store/useReaderStore';
 import { BookMeta } from '../../types/reader';
 import { BookCover } from '../components/BookCover';
 import { MobileSheet } from '../components/MobileSheet';
-import { getAppChromeColors } from '../mobileThemes';
+import { computeBookProgressPct, getAppChromeColors } from '../mobileThemes';
 
 export interface MobileBookshelfViewProps {
   isDark: boolean;
@@ -25,23 +25,6 @@ export interface MobileBookshelfViewProps {
 }
 
 const DEMO_BOOK_ID = 'demo-guide';
-
-function computeProgressPct(book: BookMeta): number {
-  if (book.totalChapters <= 0) return 0;
-  const clampedChapter = Math.max(0, Math.min(book.currentChapter, book.totalChapters - 1));
-  const clampedRatio = Number.isFinite(book.scrollRatio)
-    ? Math.max(0, Math.min(1, book.scrollRatio))
-    : 0;
-  const rawPct = Math.round(((clampedChapter + clampedRatio) / book.totalChapters) * 100);
-  return Math.max(0, Math.min(100, rawPct));
-}
-
-function formatProgressLabel(book: BookMeta): string {
-  const started = book.currentChapter > 0 || book.scrollRatio > 0.01;
-  if (!started) return '未开始';
-  const pct = computeProgressPct(book);
-  return `已读 ${Math.max(1, pct)}%`;
-}
 
 function getSourceBadge(book: BookMeta): string {
   if (book.sourceName && book.sourceName.trim()) return book.sourceName.trim();
@@ -71,7 +54,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
   const books = useReaderStore((s) => s.books);
   const activeBookId = useReaderStore((s) => s.activeBookId);
   const importLocalBrowserFile = useReaderStore((s) => s.importLocalBrowserFile);
-  const deleteBook = useReaderStore((s) => s.deleteBook);
+  const deleteBooks = useReaderStore((s) => s.deleteBooks);
 
   const [managing, setManaging] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
@@ -80,6 +63,31 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
   const [addSheetOpen, setAddSheetOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(books.filter((b) => b.id !== DEMO_BOOK_ID).map((b) => b.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [books]);
 
   const heroBook = useMemo(() => {
     if (books.length === 0) return null;
@@ -105,9 +113,14 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
     if (!file) return;
     setImporting(true);
     try {
-      await importLocalBrowserFile(file);
+      const imported = await importLocalBrowserFile(file, { autoOpen: false });
+      if (imported && mountedRef.current) {
+        onOpenBook(imported.id);
+      }
     } finally {
-      setImporting(false);
+      if (mountedRef.current) {
+        setImporting(false);
+      }
     }
   };
 
@@ -149,13 +162,18 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
     if (ids.length === 0) return;
     setDeleting(true);
     try {
-      for (const id of ids) {
-        await deleteBook(id);
+      const failed = await deleteBooks(ids);
+      if (!mountedRef.current) return;
+      if (failed.length === 0) {
+        setSelectedIds(new Set());
+        setManaging(false);
+      } else {
+        setSelectedIds(new Set(failed));
       }
-      setSelectedIds(new Set());
-      setManaging(false);
     } finally {
-      setDeleting(false);
+      if (mountedRef.current) {
+        setDeleting(false);
+      }
     }
   };
 
@@ -167,12 +185,13 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
     }
   };
 
-  const heroPct = heroBook ? computeProgressPct(heroBook) : 0;
-  const heroChapterDisplay = heroBook
-    ? heroBook.totalChapters > 0
-      ? `第 ${Math.min(heroBook.currentChapter + 1, heroBook.totalChapters)} / ${heroBook.totalChapters} 章`
-      : '暂无章节'
-    : '';
+  const heroProgress = heroBook ? computeBookProgressPct(heroBook) : null;
+  const heroChapterDisplay =
+    heroBook && heroProgress
+      ? heroBook.totalChapters > 0
+        ? `第 ${heroProgress.safeChapter + 1} / ${heroBook.totalChapters} 章`
+        : '暂无章节'
+      : '';
 
   return (
     <div
@@ -182,7 +201,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
       <input
         ref={fileInputRef}
         type="file"
-        accept=".txt,.epub"
+        accept=".txt,.epub,text/plain,application/epub+zip"
         className="hidden"
         onChange={handleFileChange}
       />
@@ -252,9 +271,16 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
       </header>
 
       {/* Main Content */}
-      <div className={`px-4 pt-4 ${managing ? 'pb-36' : 'pb-20'}`}>
+      <div
+        className="px-4 pt-4"
+        style={{
+          paddingBottom: managing
+            ? 'calc(9.5rem + env(safe-area-inset-bottom, 0px))'
+            : 'calc(5.25rem + env(safe-area-inset-bottom, 0px))',
+        }}
+      >
         {/* Continue Reading Hero Card */}
-        {heroBook && !managing && (
+        {heroBook && heroProgress && !managing && (
           <section className="mb-5">
             <button
               type="button"
@@ -274,7 +300,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
                   继续阅读
                 </span>
                 <span className="text-[11px]" style={{ color: c.muted }}>
-                  {formatProgressLabel(heroBook)}
+                  {heroProgress.started ? `已读 ${heroProgress.pct}%` : '未开始'}
                 </span>
               </div>
 
@@ -284,7 +310,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
                   title={heroBook.title}
                   author={heroBook.author}
                   kind={heroBook.kind}
-                  progressPct={heroPct}
+                  progressPct={heroProgress.barPct}
                 />
 
                 <div className="flex-1 min-w-0 flex flex-col justify-between py-0.5">
@@ -327,7 +353,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
                       <div
                         className="h-full rounded-full transition-all duration-300"
                         style={{
-                          width: `${heroPct}%`,
+                          width: `${heroProgress.barPct}%`,
                           backgroundColor: c.accent,
                         }}
                       />
@@ -348,21 +374,23 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
         )}
 
         {/* Section Title */}
-        <div className="flex items-center justify-between mb-3">
-          <span className="text-[13px] font-semibold" style={{ color: c.secondary }}>
-            {managing ? `选择要移除的书籍（已选 ${selectedIds.size}）` : '全部藏书'}
-          </span>
-          {managing && deletableBooks.length === 0 && (
-            <span className="text-[11px]" style={{ color: c.muted }}>
-              内置书籍不可删除
+        {(books.length > 0 || managing) && (
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-[13px] font-semibold" style={{ color: c.secondary }}>
+              {managing ? `选择要移除的书籍（已选 ${selectedIds.size}）` : '全部藏书'}
             </span>
-          )}
-        </div>
+            {managing && deletableBooks.length === 0 && (
+              <span className="text-[11px]" style={{ color: c.muted }}>
+                内置书籍不可删除
+              </span>
+            )}
+          </div>
+        )}
 
         {/* 3-Column Book Grid */}
         <div className="grid grid-cols-3 gap-x-3 gap-y-4">
           {books.map((book) => {
-            const pct = computeProgressPct(book);
+            const progress = computeBookProgressPct(book);
             const isDemo = book.id === DEMO_BOOK_ID;
             const isSelected = selectedIds.has(book.id);
 
@@ -382,7 +410,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
                     title={book.title}
                     author={book.author}
                     kind={book.kind}
-                    progressPct={pct}
+                    progressPct={progress.barPct}
                   />
 
                   {managing && (
@@ -427,7 +455,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
                   className="mt-0.5 text-[11px] truncate"
                   style={{ color: c.muted }}
                 >
-                  {formatProgressLabel(book)}
+                  {progress.started ? `已读 ${progress.pct}%` : '未开始'}
                 </div>
               </button>
             );
@@ -567,10 +595,8 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
               iconBg: isDark ? 'rgba(52, 211, 153, 0.16)' : 'rgba(16, 185, 129, 0.12)',
               iconColor: isDark ? '#34D399' : '#059669',
               action: () => {
+                triggerFilePicker();
                 setAddSheetOpen(false);
-                setTimeout(() => {
-                  triggerFilePicker();
-                }, 60);
               },
             },
             {

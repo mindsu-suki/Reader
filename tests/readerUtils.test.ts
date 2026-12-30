@@ -31,7 +31,12 @@ import {
   ratioToPageIndex,
   resolveSwipeCommit,
 } from '../src/mobile/reader/horizontalPagination';
-import { getBookCoverStyle, getMobileTheme, MOBILE_READING_THEMES } from '../src/mobile/mobileThemes';
+import {
+  computeBookProgressPct,
+  getBookCoverStyle,
+  getMobileTheme,
+  MOBILE_READING_THEMES,
+} from '../src/mobile/mobileThemes';
 
 describe('hotkeys utility', () => {
   test('matches single-key W/S/F11 with strict modifier check and Chinese IME resilience', () => {
@@ -469,7 +474,8 @@ describe('mobile horizontalPagination & themes', () => {
     expect(computeTotalPages(350, 40, 390)).toBe(1);
     expect(computeTotalPages(740, 40, 390)).toBe(2);
     expect(computeTotalPages(1130, 40, 390, 820)).toBe(3);
-    // Sentinel forces page count up if trailing whitespace column exists
+    // Sentinel takes precedence over bloated scrollWidth so trailing margin never creates a blank page
+    expect(computeTotalPages(1130, 40, 390, 740)).toBe(2);
     expect(computeTotalPages(740, 40, 390, 800)).toBe(3);
     expect(computeTotalPages(0, 0, 390)).toBe(1);
   });
@@ -554,5 +560,33 @@ describe('mobile horizontalPagination & themes', () => {
     expect(getMobileTheme('paper-green').name).toBe('豆沙护眼');
     expect(getMobileTheme('non-existent').id).toBe('paper-warm');
     expect(getBookCoverStyle('诡秘之主')).toEqual(getBookCoverStyle('诡秘之主'));
+  });
+
+  test('computeBookProgressPct keeps reader and bookshelf progress consistent', () => {
+    expect(computeBookProgressPct({ totalChapters: 0, currentChapter: 0, scrollRatio: 0 })).toEqual({
+      pct: 0,
+      barPct: 0,
+      started: false,
+      safeChapter: 0,
+    });
+    // 1-chapter book just opened stays 0%
+    expect(computeBookProgressPct({ totalChapters: 1, currentChapter: 0, scrollRatio: 0 }).pct).toBe(0);
+    // Multi-chapter book on last single-page chapter (ratio 0) shows 100%
+    expect(computeBookProgressPct({ totalChapters: 3, currentChapter: 2, scrollRatio: 0 })).toEqual({
+      pct: 100,
+      barPct: 100,
+      started: true,
+      safeChapter: 2,
+    });
+    // Started long book never shows 0% bar width when started
+    expect(computeBookProgressPct({ totalChapters: 1000, currentChapter: 0, scrollRatio: 0.05 })).toEqual({
+      pct: 1,
+      barPct: 1,
+      started: true,
+      safeChapter: 0,
+    });
+    // Negative / out-of-range chapter index clamped safely
+    expect(computeBookProgressPct({ totalChapters: 3, currentChapter: 99, scrollRatio: Number.NaN }).safeChapter).toBe(2);
+    expect(computeBookProgressPct({ totalChapters: 3, currentChapter: -5, scrollRatio: 0 }).safeChapter).toBe(0);
   });
 });

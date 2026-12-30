@@ -89,7 +89,10 @@ interface ReaderStore {
 
   init: (loadContent?: boolean) => Promise<void>;
   notify: (text: string, kind?: 'info' | 'success' | 'error') => void;
-  updateSettings: (patch: Partial<AppSettings>) => Promise<boolean>;
+  updateSettings: (
+    patch: Partial<AppSettings>,
+    options?: { debounce?: boolean },
+  ) => Promise<boolean>;
   applyPreset: (presetId: string) => Promise<void>;
 
   // Dual-window silent sync handlers (from Rust events)
@@ -114,16 +117,29 @@ interface ReaderStore {
 
   importLocalFile: () => Promise<void>;
   importLocalPath: (path: string) => Promise<void>;
-  importLocalBrowserFile: (file: File) => Promise<void>;
-  addOnlineBookToShelf: (payload: {
-    sourceId: string;
-    title: string;
-    author: string;
-    bookUrl: string;
-  }) => Promise<void>;
-  addSmartUrlBookToShelf: (tocUrl: string) => Promise<void>;
-  upsertBookFromExternal: (book: BookMeta) => Promise<void>;
+  importLocalBrowserFile: (
+    file: File,
+    options?: { autoOpen?: boolean },
+  ) => Promise<BookMeta | null>;
+  addOnlineBookToShelf: (
+    payload: {
+      sourceId: string;
+      title: string;
+      author: string;
+      bookUrl: string;
+    },
+    options?: { autoOpen?: boolean },
+  ) => Promise<BookMeta>;
+  addSmartUrlBookToShelf: (
+    tocUrl: string,
+    options?: { autoOpen?: boolean },
+  ) => Promise<BookMeta>;
+  upsertBookFromExternal: (
+    book: BookMeta,
+    options?: { autoOpen?: boolean },
+  ) => Promise<void>;
   deleteBook: (bookId: string) => Promise<void>;
+  deleteBooks: (bookIds: string[]) => Promise<string[]>;
   exportActiveBook: () => Promise<void>;
 
   createBookmark: (scrollRatio: number) => Promise<void>;
@@ -145,6 +161,13 @@ let chapterLoadSeq = 0;
 let chaptersRefreshSeq = 0;
 let streamNextSeq = 0;
 let streamPrevSeq = 0;
+let settingsSaveSeq = 0;
+let sourcesSaveSeq = 0;
+
+let settingsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingSettingsSnapshot: AppSettings | null = null;
+let pendingSettingsSeq = 0;
+let pendingSettingsRollback: AppSettings | null = null;
 
 function cancelPendingProgress(bookId?: string) {
   if (!pendingProgress) return;
@@ -309,6 +332,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   syncExternalSources(sources) {
+    sourcesSaveSeq++;
     set({ sources });
   },
 
@@ -321,9 +345,11 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     });
   },
 
-  async updateSettings(patch) {
+  async updateSettings(patch, options) {
     const prev = get().settings;
     const next = { ...prev, ...patch };
+    const mySeq = ++settingsSaveSeq;
+
     set({ settings: next });
     applyBlendTheme(next);
     if (!isPanelWindow()) {
@@ -334,13 +360,68 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         void api.windowSetSkipTaskbar(patch.skipTaskbar);
       }
     }
+
+    if (options?.debounce) {
+      if (!pendingSettingsRollback) {
+        pendingSettingsRollback = prev;
+      }
+      pendingSettingsSnapshot = next;
+      pendingSettingsSeq = mySeq;
+      if (settingsSaveTimer) clearTimeout(settingsSaveTimer);
+      settingsSaveTimer = setTimeout(() => {
+        settingsSaveTimer = null;
+        const snap = pendingSettingsSnapshot;
+        const seq = pendingSettingsSeq;
+        const rb = pendingSettingsRollback ?? prev;
+        pendingSettingsSnapshot = null;
+        if (!snap) return;
+        void (async () => {
+          try {
+            await api.saveSettings(snap);
+            if (seq === settingsSaveSeq) {
+              pendingSettingsRollback = null;
+            }
+          } catch (err) {
+            if (seq === settingsSaveSeq) {
+              pendingSettingsRollback = null;
+              set({ settings: rb });
+              applyBlendTheme(rb);
+              if (!isPanelWindow()) {
+                void api.windowSetAlwaysOnTop(rb.alwaysOnTop);
+                void api.windowSetSkipTaskbar(rb.skipTaskbar);
+              }
+              get().notify(`保存设置失败: ${String(err)}`, 'error');
+            }
+          }
+        })();
+      }, 220);
+      return true;
+    }
+
+    if (settingsSaveTimer) {
+      clearTimeout(settingsSaveTimer);
+      settingsSaveTimer = null;
+    }
+    pendingSettingsSnapshot = null;
+    pendingSettingsRollback = null;
+
     try {
       await api.saveSettings(next);
       return true;
     } catch (err) {
-      set({ settings: prev });
-      applyBlendTheme(prev);
-      get().notify(`保存设置失败: ${String(err)}`, 'error');
+      if (mySeq === settingsSaveSeq) {
+        set({ settings: prev });
+        applyBlendTheme(prev);
+        if (!isPanelWindow()) {
+          if (patch.alwaysOnTop !== undefined) {
+            void api.windowSetAlwaysOnTop(prev.alwaysOnTop);
+          }
+          if (patch.skipTaskbar !== undefined) {
+            void api.windowSetSkipTaskbar(prev.skipTaskbar);
+          }
+        }
+        get().notify(`保存设置失败: ${String(err)}`, 'error');
+      }
       return false;
     }
   },
@@ -394,6 +475,33 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
   flushPendingProgress() {
     flushProgressInternal();
+    if (settingsSaveTimer && pendingSettingsSnapshot) {
+      clearTimeout(settingsSaveTimer);
+      settingsSaveTimer = null;
+      const snap = pendingSettingsSnapshot;
+      const seq = pendingSettingsSeq;
+      const rb = pendingSettingsRollback ?? get().settings;
+      pendingSettingsSnapshot = null;
+      void (async () => {
+        try {
+          await api.saveSettings(snap);
+          if (seq === settingsSaveSeq) {
+            pendingSettingsRollback = null;
+          }
+        } catch (err) {
+          if (seq === settingsSaveSeq) {
+            pendingSettingsRollback = null;
+            set({ settings: rb });
+            applyBlendTheme(rb);
+            if (!isPanelWindow()) {
+              void api.windowSetAlwaysOnTop(rb.alwaysOnTop);
+              void api.windowSetSkipTaskbar(rb.skipTaskbar);
+            }
+            get().notify(`保存设置失败: ${String(err)}`, 'error');
+          }
+        }
+      })();
+    }
   },
 
   async loadBookChaptersOnly(bookId) {
@@ -732,62 +840,73 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     }
   },
 
-  async importLocalBrowserFile(file) {
+  async importLocalBrowserFile(file, options) {
     if (!isTauriRuntime()) {
       get().notify('浏览器预览模式不支持导入本地文件，请在客户端使用。', 'info');
-      return;
+      return null;
     }
     const maxBytes = 64 * 1024 * 1024;
     if (file.size <= 0) {
       get().notify('所选文件为空', 'error');
-      return;
+      return null;
     }
     if (file.size > maxBytes) {
       get().notify('文件超过 64 MB 大小上限', 'error');
-      return;
+      return null;
     }
     try {
       get().notify(`正在导入《${file.name}》...`, 'info');
       const buf = new Uint8Array(await file.arrayBuffer());
-      const book = await api.importLocalBookBytes(file.name, Array.from(buf));
-      await get().upsertBookFromExternal(book);
+      const book = await api.importLocalBookBytes(file.name, buf);
+      await get().upsertBookFromExternal(book, { autoOpen: options?.autoOpen ?? false });
       get().notify(`已导入《${book.title}》（${book.totalChapters} 章）`, 'success');
+      return book;
     } catch (err) {
       get().notify(`导入失败: ${String(err)}`, 'error');
+      return null;
     }
   },
 
-  async addOnlineBookToShelf(payload) {
+  async addOnlineBookToShelf(payload, options) {
     try {
+      const autoOpen = options?.autoOpen ?? true;
       get().notify(`正在抓取《${payload.title}》目录...`, 'info');
       const book = await api.addOnlineBook(payload);
-      await get().upsertBookFromExternal(book);
-      if (!isPanelWindow()) get().setActiveModal(null);
+      await get().upsertBookFromExternal(book, { autoOpen });
+      if (!isPanelWindow() && autoOpen) get().setActiveModal(null);
       get().notify(`已加入阅读：《${book.title}》（${book.totalChapters} 章）`, 'success');
+      return book;
     } catch (err) {
       get().notify(`拉取失败: ${String(err)}`, 'error');
       throw err;
     }
   },
 
-  async addSmartUrlBookToShelf(tocUrl) {
+  async addSmartUrlBookToShelf(tocUrl, options) {
     try {
+      const autoOpen = options?.autoOpen ?? true;
       get().notify('正在智能提取目录与编码...', 'info');
       const book = await api.addSmartUrlBook(tocUrl);
-      await get().upsertBookFromExternal(book);
-      if (!isPanelWindow()) get().setActiveModal(null);
+      await get().upsertBookFromExternal(book, { autoOpen });
+      if (!isPanelWindow() && autoOpen) get().setActiveModal(null);
       get().notify(`直连成功：《${book.title}》（${book.totalChapters} 章）`, 'success');
+      return book;
     } catch (err) {
       get().notify(`智能提取失败: ${String(err)}`, 'error');
       throw err;
     }
   },
 
-  async upsertBookFromExternal(book) {
+  async upsertBookFromExternal(book, options) {
     const exists = get().books.some((b) => b.id === book.id);
     const books = exists
       ? get().books.map((b) => (b.id === book.id ? book : b))
       : [book, ...get().books];
+    const autoOpen = options?.autoOpen ?? true;
+    if (!autoOpen) {
+      set({ books, activeBookId: book.id });
+      return;
+    }
     set({ books });
     await get().openBook(book.id, book.currentChapter, book.scrollRatio);
   },
@@ -825,10 +944,81 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     }
   },
 
+  async deleteBooks(bookIds) {
+    const targets = Array.from(new Set(bookIds)).filter((id) => id && id !== 'demo-guide');
+    if (targets.length === 0) return [];
+
+    const deletedIds: string[] = [];
+    const failedIds: string[] = [];
+    for (const id of targets) {
+      try {
+        await api.removeBook(id);
+        deletedIds.push(id);
+      } catch {
+        failedIds.push(id);
+      }
+    }
+
+    if (deletedIds.length > 0) {
+      const deletedSet = new Set(deletedIds);
+      for (const id of deletedIds) {
+        cancelPendingProgress(id);
+      }
+      const prevActive = get().activeBookId;
+      const deletedWasActive = prevActive !== null && deletedSet.has(prevActive);
+      const books = get().books.filter((b) => !deletedSet.has(b.id));
+      set({ books });
+
+      if (deletedWasActive) {
+        const nextActive = books[0]?.id ?? null;
+        await get().updateSettings({ activeBookId: nextActive });
+        if (nextActive) {
+          if (isMobileRuntime()) {
+            set({
+              chaptersBookId: null,
+              chapters: [],
+              loadedChapters: [],
+              loadingChapter: false,
+              loadingNext: false,
+              loadingPrev: false,
+              chapterError: null,
+              streamNextError: null,
+            });
+            await get().loadBookChaptersOnly(nextActive);
+          } else {
+            await get().openBook(nextActive);
+          }
+        } else {
+          set({
+            activeBookId: null,
+            chaptersBookId: null,
+            chapters: [],
+            loadedChapters: [],
+            loadingChapter: false,
+            loadingNext: false,
+            loadingPrev: false,
+            chapterError: null,
+            streamNextError: null,
+          });
+        }
+      }
+    }
+
+    if (failedIds.length > 0 && deletedIds.length > 0) {
+      get().notify(`已移除 ${deletedIds.length} 本书，${failedIds.length} 本移除失败`, 'error');
+    } else if (failedIds.length > 0) {
+      get().notify(`移除失败（共 ${failedIds.length} 本）`, 'error');
+    } else {
+      get().notify(`已移除 ${deletedIds.length} 本书`, 'info');
+    }
+
+    return failedIds;
+  },
+
   async exportActiveBook() {
     if (get().exportingBook) return;
     if (!isTauriRuntime()) {
-      get().notify('浏览器预览模式不支持导出 TXT，请在桌面端使用。', 'info');
+      get().notify('浏览器预览模式不支持导出 TXT，请在客户端使用。', 'info');
       return;
     }
     const book = get().books.find((b) => b.id === get().activeBookId);
@@ -838,6 +1028,26 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     }
     set({ exportingBook: true });
     try {
+      if (isMobileRuntime()) {
+        const res = await api.exportBookTxtMobile(book.id);
+        if (res.content && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+          try {
+            const file = new File([res.content], res.filename, {
+              type: 'text/plain;charset=utf-8',
+            });
+            if (navigator.canShare?.({ files: [file] })) {
+              await navigator.share({ files: [file], title: res.filename });
+            }
+          } catch (shareErr) {
+            const errName = shareErr instanceof Error ? shareErr.name : '';
+            if (errName !== 'AbortError') {
+              // File is already exported to res.path; ignore Web Share failures
+            }
+          }
+        }
+        get().notify(`已导出 ${res.chapterCount} 章（${res.filename}）`, 'success');
+        return;
+      }
       const target = await api.pickSaveTxtFile(book.title);
       if (!target) return;
       const count = await api.exportBookTxt(book.id, target);
@@ -894,21 +1104,27 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
   async setSources(sources) {
     const prev = get().sources;
+    const mySeq = ++sourcesSaveSeq;
     set({ sources });
     try {
       await api.saveBookSources(sources);
       return true;
     } catch (err) {
-      set({ sources: prev });
-      get().notify(`保存书源失败: ${String(err)}`, 'error');
+      if (mySeq === sourcesSaveSeq) {
+        set({ sources: prev });
+        get().notify(`保存书源失败: ${String(err)}`, 'error');
+      }
       return false;
     }
   },
 
   async resetSources() {
+    const mySeq = ++sourcesSaveSeq;
     try {
       const sources = await api.resetPresetSources();
-      set({ sources });
+      if (mySeq === sourcesSaveSeq) {
+        set({ sources });
+      }
       get().notify(`已恢复 ${sources.length} 套预设书源`, 'success');
     } catch (err) {
       get().notify(`重置书源失败: ${String(err)}`, 'error');
@@ -916,8 +1132,11 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   async importSources(json) {
+    const mySeq = ++sourcesSaveSeq;
     const sources = await api.importSourcesJson(json);
-    set({ sources });
+    if (mySeq === sourcesSaveSeq) {
+      set({ sources });
+    }
     get().notify(`已导入书源，当前共 ${sources.length} 个`, 'success');
     return sources.length;
   },

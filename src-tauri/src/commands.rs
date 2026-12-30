@@ -11,13 +11,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::menu::MenuItem;
 #[cfg(desktop)]
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use percent_encoding::percent_decode_str;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 #[cfg(desktop)]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::sync::Semaphore;
 
 use crate::books::epub::parse_epub_file;
-use crate::books::txt::{build_chapter_content, parse_txt_file};
+use crate::books::txt::{build_chapter_content, parse_txt_file_with_title};
 use crate::crawler::engine::{
     check_source_health, fetch_online_chapter_content, fetch_online_chapters, search_all_sources,
     test_rule_on_url,
@@ -40,6 +43,42 @@ use crate::storage::{
 
 const MAX_HEALTH_CONCURRENCY: usize = 8;
 const MAX_IMPORT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MOBILE_EXPORT_CONTENT_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileExportResult {
+    pub path: String,
+    pub filename: String,
+    pub chapter_count: usize,
+    pub content: Option<String>,
+}
+
+fn emit_books_sync(app: &AppHandle, books: &[BookMeta]) {
+    #[cfg(desktop)]
+    let _ = app.emit("sync:books", books);
+    #[cfg(not(desktop))]
+    let _ = (app, books);
+}
+
+fn emit_sources_sync(app: &AppHandle, sources: &[BookSource]) {
+    #[cfg(desktop)]
+    let _ = app.emit("sync:sources", sources);
+    #[cfg(not(desktop))]
+    let _ = (app, sources);
+}
+
+fn short_sha256_hex8(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(8);
+    for b in &digest[..4] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    hex
+}
 
 pub fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -317,6 +356,9 @@ pub fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<(), String> {
+    let mut settings = settings;
+    settings.sanitize();
+
     #[cfg(desktop)]
     let (old_hotkey, new_hotkey, hotkey_changed) = {
         let old = lock_unpoisoned(&state.settings).boss_hotkey.clone();
@@ -370,6 +412,81 @@ pub fn toggle_window_visibility(app: AppHandle) {
     toggle_main_window(&app);
 }
 
+fn sanitize_safe_stem(raw_stem: &str, fallback: &str) -> String {
+    let cleaned_stem: String = raw_stem
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if c.is_alphanumeric()
+                || matches!(c, ' ' | '-' | '_' | '.' | '(' | ')' | '（' | '）')
+            {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned_stem.trim_matches(|c: char| c == ' ' || c == '.');
+    let mut safe_stem: String = if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed
+            .chars()
+            .take(80)
+            .collect::<String>()
+            .trim_end_matches(|c: char| c == ' ' || c == '.')
+            .to_string()
+    };
+    if safe_stem.is_empty() {
+        safe_stem = fallback.to_string();
+    }
+    let head = safe_stem
+        .split('.')
+        .next()
+        .unwrap_or(&safe_stem)
+        .to_ascii_uppercase();
+    let is_reserved = matches!(
+        head.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        safe_stem = format!("_{safe_stem}");
+    }
+    safe_stem
+}
+
+fn extract_display_stem(raw: &str) -> Option<String> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let (raw_stem, _) = base.rsplit_once('.')?;
+    let trimmed = raw_stem.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn sanitize_import_filename(raw: &str) -> Result<(String, String), String> {
     let base = raw
         .rsplit(['/', '\\'])
@@ -386,28 +503,7 @@ fn sanitize_import_filename(raw: &str) -> Result<(String, String), String> {
     if ext != "txt" && ext != "epub" {
         return Err(format!("暂不支持的文件格式: .{ext}（支持 .txt / .epub）"));
     }
-    let cleaned_stem: String = raw_stem
-        .chars()
-        .filter(|c| !c.is_control())
-        .map(|c| {
-            if c.is_alphanumeric()
-                || matches!(c, ' ' | '-' | '_' | '.' | '(' | ')' | '（' | '）')
-            {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = cleaned_stem.trim_matches(|c: char| c == ' ' || c == '.');
-    let mut safe_stem: String = if trimmed.is_empty() {
-        "imported_book".to_string()
-    } else {
-        trimmed.chars().take(80).collect()
-    };
-    if safe_stem.is_empty() {
-        safe_stem = "imported_book".to_string();
-    }
+    let safe_stem = sanitize_safe_stem(raw_stem, "imported_book");
     Ok((safe_stem, ext))
 }
 
@@ -415,6 +511,7 @@ fn import_local_book_impl(
     app: &AppHandle,
     state: &AppState,
     path: String,
+    title_override: Option<String>,
 ) -> Result<BookMeta, String> {
     let pb = PathBuf::from(&path);
     if !pb.exists() {
@@ -429,8 +526,9 @@ fn import_local_book_impl(
     let (kind, parsed) = match ext.as_str() {
         "txt" => (
             BookKind::Txt,
-            parse_txt_file(
+            parse_txt_file_with_title(
                 &pb,
+                title_override.as_deref(),
                 &settings.chapter_regex,
                 settings.enable_builtin_ad_clean,
                 &settings.custom_clean_rules,
@@ -450,79 +548,116 @@ fn import_local_book_impl(
     let book_id = format!("local-{}", stable_id(&normalize_local_path_key(&path)));
     let total_chapters = parsed.chapters.len();
 
+    // Clear stale chapter files after parsing succeeds so re-imports never leave orphaned chapters.
+    let _ = state.storage.clear_book_cache(&book_id);
+
     let mut chapter_metas = Vec::with_capacity(total_chapters);
     for ch in parsed.chapters {
         let meta = ch.meta.clone();
         let content = build_chapter_content(&book_id, ch);
-        state.storage.save_cached_chapter(&content)?;
+        state.storage.save_cached_chapter_fast(&content)?;
         chapter_metas.push(meta);
     }
     state.storage.save_chapters_meta(&book_id, &chapter_metas)?;
 
     let now = chrono::Local::now().to_rfc3339();
-    let mut books = lock_unpoisoned(&state.books);
-    let book_meta = if let Some(existing) = books.iter_mut().find(|b| b.id == book_id) {
-        existing.title = parsed.title;
-        existing.author = parsed.author;
-        existing.total_chapters = total_chapters;
-        existing.current_chapter = existing
-            .current_chapter
-            .min(total_chapters.saturating_sub(1));
-        existing.path_or_url = path;
-        existing.last_read_at = now;
-        existing.clone()
-    } else {
-        let meta = BookMeta {
-            id: book_id.clone(),
-            title: parsed.title.clone(),
-            author: parsed.author,
-            kind,
-            path_or_url: path,
-            source_id: None,
-            source_name: Some("本地文件".into()),
-            disguise_filename: pick_disguise_filename(&parsed.title),
-            total_chapters,
-            current_chapter: 0,
-            scroll_ratio: 0.0,
-            last_read_at: now,
-            bookmarks: vec![],
-            legado_server: None,
+    let (book_meta, snapshot) = {
+        let mut books = lock_unpoisoned(&state.books);
+        let meta = if let Some(existing) = books.iter_mut().find(|b| b.id == book_id) {
+            existing.title = parsed.title;
+            existing.author = parsed.author;
+            existing.total_chapters = total_chapters;
+            existing.current_chapter = existing
+                .current_chapter
+                .min(total_chapters.saturating_sub(1));
+            existing.path_or_url = path;
+            existing.last_read_at = now;
+            existing.clone()
+        } else {
+            let meta = BookMeta {
+                id: book_id.clone(),
+                title: parsed.title.clone(),
+                author: parsed.author,
+                kind,
+                path_or_url: path,
+                source_id: None,
+                source_name: Some("本地文件".into()),
+                disguise_filename: pick_disguise_filename(&parsed.title),
+                total_chapters,
+                current_chapter: 0,
+                scroll_ratio: 0.0,
+                last_read_at: now,
+                bookmarks: vec![],
+                legado_server: None,
+            };
+            books.insert(0, meta.clone());
+            meta
         };
-        books.insert(0, meta.clone());
-        meta
+        state.storage.save_books(&books)?;
+        (meta, books.clone())
     };
-    state.storage.save_books(&books)?;
-    let _ = app.emit("sync:books", books.clone());
+    emit_books_sync(app, &snapshot);
     Ok(book_meta)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn import_local_book(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
 ) -> Result<BookMeta, String> {
-    import_local_book_impl(&app, &state, path)
+    import_local_book_impl(&app, &state, path, None)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn import_local_book_bytes(
     app: AppHandle,
     state: State<'_, AppState>,
-    filename: String,
-    bytes: Vec<u8>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<BookMeta, String> {
-    if bytes.is_empty() {
-        return Err("文件内容为空".to_string());
-    }
-    if bytes.len() > MAX_IMPORT_BYTES {
-        return Err("文件超过 64 MB 大小上限".to_string());
-    }
-    let (safe_stem, ext) = sanitize_import_filename(&filename)?;
-    let target_path = state.storage.imports_dir().join(format!("{safe_stem}.{ext}"));
-    write_bytes_atomic(&target_path, &bytes)
+    let raw_bytes: Vec<u8> = match request.body() {
+        tauri::ipc::InvokeBody::Raw(b) => {
+            if b.is_empty() {
+                return Err("文件内容为空".to_string());
+            }
+            if b.len() > MAX_IMPORT_BYTES {
+                return Err("文件超过 64 MB 大小上限".to_string());
+            }
+            b.clone()
+        }
+        _ => return Err("预期原始二进制文件数据".to_string()),
+    };
+    let raw_filename = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| percent_decode_str(s).decode_utf8_lossy().into_owned())
+        .ok_or_else(|| "缺少 x-file-name 请求头".to_string())?;
+
+    let title_override = extract_display_stem(&raw_filename);
+    let (safe_stem, ext) = sanitize_import_filename(&raw_filename)?;
+    let hash8 = short_sha256_hex8(&raw_bytes);
+    let target_path = state
+        .storage
+        .imports_dir()
+        .join(format!("{safe_stem}_{hash8}.{ext}"));
+    let target_str = target_path.to_string_lossy().to_string();
+    let target_key = normalize_local_path_key(&target_str);
+    let already_referenced = lock_unpoisoned(&state.books)
+        .iter()
+        .any(|b| normalize_local_path_key(&b.path_or_url) == target_key);
+
+    write_bytes_atomic(&target_path, &raw_bytes)
         .map_err(|e| format!("保存导入文件失败: {e}"))?;
-    import_local_book_impl(&app, &state, target_path.to_string_lossy().to_string())
+    match import_local_book_impl(&app, &state, target_str, title_override) {
+        Ok(meta) => Ok(meta),
+        Err(e) => {
+            if !already_referenced {
+                let _ = std::fs::remove_file(&target_path);
+            }
+            Err(e)
+        }
+    }
 }
 
 #[tauri::command]
@@ -550,36 +685,39 @@ pub async fn add_online_book(
     state.storage.save_chapters_meta(&book_id, &chapters)?;
 
     let now = chrono::Local::now().to_rfc3339();
-    let mut books = lock_unpoisoned(&state.books);
-    let book_meta = if let Some(existing) = books.iter_mut().find(|b| b.id == book_id) {
-        existing.total_chapters = chapters.len();
-        existing.current_chapter = existing
-            .current_chapter
-            .min(chapters.len().saturating_sub(1));
-        existing.last_read_at = now;
-        existing.clone()
-    } else {
-        let meta = BookMeta {
-            id: book_id,
-            title: title.clone(),
-            author,
-            kind: BookKind::Online,
-            path_or_url: book_url,
-            source_id: Some(source.id),
-            source_name: Some(source.name),
-            disguise_filename: pick_disguise_filename(&title),
-            total_chapters: chapters.len(),
-            current_chapter: 0,
-            scroll_ratio: 0.0,
-            last_read_at: now,
-            bookmarks: vec![],
-            legado_server: None,
+    let (book_meta, snapshot) = {
+        let mut books = lock_unpoisoned(&state.books);
+        let meta = if let Some(existing) = books.iter_mut().find(|b| b.id == book_id) {
+            existing.total_chapters = chapters.len();
+            existing.current_chapter = existing
+                .current_chapter
+                .min(chapters.len().saturating_sub(1));
+            existing.last_read_at = now;
+            existing.clone()
+        } else {
+            let meta = BookMeta {
+                id: book_id,
+                title: title.clone(),
+                author,
+                kind: BookKind::Online,
+                path_or_url: book_url,
+                source_id: Some(source.id),
+                source_name: Some(source.name),
+                disguise_filename: pick_disguise_filename(&title),
+                total_chapters: chapters.len(),
+                current_chapter: 0,
+                scroll_ratio: 0.0,
+                last_read_at: now,
+                bookmarks: vec![],
+                legado_server: None,
+            };
+            books.insert(0, meta.clone());
+            meta
         };
-        books.insert(0, meta.clone());
-        meta
+        state.storage.save_books(&books)?;
+        (meta, books.clone())
     };
-    state.storage.save_books(&books)?;
-    let _ = app.emit("sync:books", books.clone());
+    emit_books_sync(&app, &snapshot);
     Ok(book_meta)
 }
 
@@ -600,36 +738,39 @@ pub async fn add_smart_url_book(
     state.storage.save_chapters_meta(&book_id, &smart.chapters)?;
 
     let now = chrono::Local::now().to_rfc3339();
-    let mut books = lock_unpoisoned(&state.books);
-    let book_meta = if let Some(existing) = books.iter_mut().find(|b| b.id == book_id) {
-        existing.total_chapters = smart.chapters.len();
-        existing.current_chapter = existing
-            .current_chapter
-            .min(smart.chapters.len().saturating_sub(1));
-        existing.last_read_at = now;
-        existing.clone()
-    } else {
-        let meta = BookMeta {
-            id: book_id,
-            title: smart.title.clone(),
-            author: smart.author,
-            kind: BookKind::SmartUrl,
-            path_or_url: resp.final_url,
-            source_id: None,
-            source_name: Some("智能直连".into()),
-            disguise_filename: pick_disguise_filename(&smart.title),
-            total_chapters: smart.chapters.len(),
-            current_chapter: 0,
-            scroll_ratio: 0.0,
-            last_read_at: now,
-            bookmarks: vec![],
-            legado_server: None,
+    let (book_meta, snapshot) = {
+        let mut books = lock_unpoisoned(&state.books);
+        let meta = if let Some(existing) = books.iter_mut().find(|b| b.id == book_id) {
+            existing.total_chapters = smart.chapters.len();
+            existing.current_chapter = existing
+                .current_chapter
+                .min(smart.chapters.len().saturating_sub(1));
+            existing.last_read_at = now;
+            existing.clone()
+        } else {
+            let meta = BookMeta {
+                id: book_id,
+                title: smart.title.clone(),
+                author: smart.author,
+                kind: BookKind::SmartUrl,
+                path_or_url: resp.final_url,
+                source_id: None,
+                source_name: Some("智能直连".into()),
+                disguise_filename: pick_disguise_filename(&smart.title),
+                total_chapters: smart.chapters.len(),
+                current_chapter: 0,
+                scroll_ratio: 0.0,
+                last_read_at: now,
+                bookmarks: vec![],
+                legado_server: None,
+            };
+            books.insert(0, meta.clone());
+            meta
         };
-        books.insert(0, meta.clone());
-        meta
+        state.storage.save_books(&books)?;
+        (meta, books.clone())
     };
-    state.storage.save_books(&books)?;
-    let _ = app.emit("sync:books", books.clone());
+    emit_books_sync(&app, &snapshot);
     Ok(book_meta)
 }
 
@@ -710,7 +851,7 @@ pub async fn refresh_book_chapters(
         let _ = state.storage.save_books(&books);
         books.clone()
     };
-    let _ = app.emit("sync:books", snapshot);
+    emit_books_sync(&app, &snapshot);
     Ok(chapters)
 }
 
@@ -748,7 +889,7 @@ pub async fn get_chapter_content(
 
     let chapters = state
         .storage
-        .load_chapters_meta(&book_id)
+        .load_chapters_meta_raw(&book_id)
         .ok_or_else(|| "章节目录缺失".to_string())?;
     let chapter = chapters
         .get(chapter_index)
@@ -832,7 +973,7 @@ fn spawn_prefetch_next(state: &State<'_, AppState>, book_id: &str, current_index
         return;
     }
 
-    let Some(chapters) = state.storage.load_chapters_meta(book_id) else {
+    let Some(chapters) = state.storage.load_chapters_meta_raw(book_id) else {
         return;
     };
     let Some(next_chapter) = chapters.get(next_index).cloned() else {
@@ -955,6 +1096,11 @@ pub async fn update_book_progress(
     let _ = &app;
 
     if let Some((srv_opt, name, author)) = legado_sync_info {
+        let remote_idx = state
+            .storage
+            .load_chapters_meta_raw(&book_id)
+            .and_then(|list| list.get(resolved_chapter).and_then(|c| c.remote_index))
+            .unwrap_or(resolved_chapter);
         let settings = lock_unpoisoned(&state.settings).clone();
         let srv = srv_opt.unwrap_or(settings.legado_server_url);
         let ch_title = chapter_title.unwrap_or_default();
@@ -975,7 +1121,7 @@ pub async fn update_book_progress(
                 &srv,
                 &name,
                 &author,
-                resolved_chapter,
+                remote_idx,
                 &ch_title,
                 &settings.proxy_url,
             )
@@ -1018,13 +1164,16 @@ pub fn add_bookmark(
         snippet,
         created_at: now,
     };
-    let mut books = lock_unpoisoned(&state.books);
-    let Some(b) = books.iter_mut().find(|b| b.id == book_id) else {
-        return Err("书籍不存在".to_string());
+    let snapshot = {
+        let mut books = lock_unpoisoned(&state.books);
+        let Some(b) = books.iter_mut().find(|b| b.id == book_id) else {
+            return Err("书籍不存在".to_string());
+        };
+        b.bookmarks.insert(0, bm.clone());
+        state.storage.save_books(&books)?;
+        books.clone()
     };
-    b.bookmarks.insert(0, bm.clone());
-    state.storage.save_books(&books)?;
-    let _ = app.emit("sync:books", books.clone());
+    emit_books_sync(&app, &snapshot);
     Ok(bm)
 }
 
@@ -1035,17 +1184,20 @@ pub fn remove_bookmark(
     book_id: String,
     bookmark_id: String,
 ) -> Result<(), String> {
-    let mut books = lock_unpoisoned(&state.books);
-    let Some(b) = books.iter_mut().find(|b| b.id == book_id) else {
-        return Err("书籍不存在".to_string());
+    let snapshot = {
+        let mut books = lock_unpoisoned(&state.books);
+        let Some(b) = books.iter_mut().find(|b| b.id == book_id) else {
+            return Err("书籍不存在".to_string());
+        };
+        let before = b.bookmarks.len();
+        b.bookmarks.retain(|m| m.id != bookmark_id);
+        if b.bookmarks.len() == before {
+            return Err("书签不存在".to_string());
+        }
+        state.storage.save_books(&books)?;
+        books.clone()
     };
-    let before = b.bookmarks.len();
-    b.bookmarks.retain(|m| m.id != bookmark_id);
-    if b.bookmarks.len() == before {
-        return Err("书签不存在".to_string());
-    }
-    state.storage.save_books(&books)?;
-    let _ = app.emit("sync:books", books.clone());
+    emit_books_sync(&app, &snapshot);
     Ok(())
 }
 
@@ -1054,32 +1206,45 @@ pub fn remove_book(app: AppHandle, state: State<'_, AppState>, book_id: String) 
     if book_id != "demo-guide" {
         validate_book_id(&book_id)?;
     }
-    let snapshot = {
+    let (snapshot, orphan_import_path) = {
         let mut books = lock_unpoisoned(&state.books);
+        let removed_path = books
+            .iter()
+            .find(|b| b.id == book_id)
+            .filter(|b| matches!(b.kind, BookKind::Txt | BookKind::Epub))
+            .map(|b| b.path_or_url.clone())
+            .filter(|p| !p.trim().is_empty());
         books.retain(|b| b.id != book_id);
         state.storage.save_books(&books)?;
-        books.clone()
+        let orphan = removed_path.filter(|p| {
+            let key = normalize_local_path_key(p);
+            !books
+                .iter()
+                .any(|b| normalize_local_path_key(&b.path_or_url) == key)
+        });
+        (books.clone(), orphan)
     };
     let _ = state.storage.clear_book_cache(&book_id);
-    let _ = app.emit("sync:books", snapshot);
+    if let Some(path) = orphan_import_path {
+        if let (Ok(canon_file), Ok(canon_imports)) = (
+            std::fs::canonicalize(&path),
+            std::fs::canonicalize(state.storage.imports_dir()),
+        ) {
+            if canon_file.starts_with(&canon_imports) {
+                let _ = std::fs::remove_file(&canon_file);
+            }
+        }
+    }
+    emit_books_sync(&app, &snapshot);
     Ok(())
 }
 
-#[tauri::command]
-pub fn export_book_txt(
-    state: State<'_, AppState>,
-    book_id: String,
-    target_path: String,
-) -> Result<usize, String> {
-    if book_id != "demo-guide" {
-        validate_book_id(&book_id)?;
-    }
+fn collect_exported_txt(storage: &Storage, book_id: &str) -> Result<(String, usize), String> {
     let chapters = if book_id == "demo-guide" {
         demo_chapters_meta()
     } else {
-        state
-            .storage
-            .load_chapters_meta(&book_id)
+        storage
+            .load_chapters_meta_raw(book_id)
             .ok_or_else(|| "未找到章节目录".to_string())?
     };
 
@@ -1089,7 +1254,7 @@ pub fn export_book_txt(
         let content = if book_id == "demo-guide" {
             Some(demo_chapter_content(ch.index))
         } else {
-            state.storage.load_cached_chapter(&book_id, ch.index)
+            storage.load_cached_chapter(book_id, ch.index)
         };
         if let Some(c) = content {
             out.push_str(&c.title);
@@ -1106,12 +1271,70 @@ pub fn export_book_txt(
     if exported == 0 {
         return Err("没有可导出的已缓存章节，请先在线阅读缓存部分章节后再导出。".to_string());
     }
+    Ok((out, exported))
+}
+
+#[tauri::command(async)]
+pub fn export_book_txt(
+    state: State<'_, AppState>,
+    book_id: String,
+    target_path: String,
+) -> Result<usize, String> {
+    if book_id != "demo-guide" {
+        validate_book_id(&book_id)?;
+    }
+    let (out, exported) = collect_exported_txt(&state.storage, &book_id)?;
     write_text_atomic(&PathBuf::from(&target_path), &out)
         .map_err(|e| format!("写入导出文件失败: {e}"))?;
     Ok(exported)
 }
 
+#[tauri::command(async)]
+pub fn export_book_txt_mobile(
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<MobileExportResult, String> {
+    if book_id != "demo-guide" {
+        validate_book_id(&book_id)?;
+    }
+    let raw_title = lock_unpoisoned(&state.books)
+        .iter()
+        .find(|b| b.id == book_id)
+        .map(|b| b.title.clone())
+        .unwrap_or_else(|| "exported_book".to_string());
+    let (out, exported) = collect_exported_txt(&state.storage, &book_id)?;
+    let safe_stem = sanitize_safe_stem(&raw_title, "exported_book");
+    let filename = format!("{safe_stem}.txt");
+    let target_path = state.storage.exports_dir().join(&filename);
+    write_text_atomic(&target_path, &out)
+        .map_err(|e| format!("写入导出文件失败: {e}"))?;
+    let content = if out.len() <= MAX_MOBILE_EXPORT_CONTENT_BYTES {
+        Some(out)
+    } else {
+        None
+    };
+    Ok(MobileExportResult {
+        path: target_path.to_string_lossy().to_string(),
+        filename,
+        chapter_count: exported,
+        content,
+    })
+}
+
 #[tauri::command]
+pub fn validate_regex_pattern(pattern: String) -> Result<(), String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err("正则表达式不能为空".to_string());
+    }
+    let re = regex::Regex::new(trimmed).map_err(|e| format!("正则表达式无效: {e}"))?;
+    if re.is_match("") {
+        return Err("正则表达式不能匹配空字符串（如 .* / ^ / a*）".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
 pub fn search_in_book(
     state: State<'_, AppState>,
     book_id: String,
@@ -1128,7 +1351,10 @@ pub fn search_in_book(
     let chapters = if book_id == "demo-guide" {
         demo_chapters_meta()
     } else {
-        state.storage.load_chapters_meta(&book_id).unwrap_or_default()
+        state
+            .storage
+            .load_chapters_meta_raw(&book_id)
+            .unwrap_or_default()
     };
 
     let mut hits = Vec::new();
@@ -1192,7 +1418,7 @@ pub fn save_book_sources(
 ) -> Result<(), String> {
     state.storage.save_sources(&sources)?;
     *lock_unpoisoned(&state.sources) = sources.clone();
-    let _ = app.emit("sync:sources", &sources);
+    emit_sources_sync(&app, &sources);
     Ok(())
 }
 
@@ -1204,7 +1430,7 @@ pub fn reset_preset_sources(
     let presets = builtin_presets();
     state.storage.save_sources(&presets)?;
     *lock_unpoisoned(&state.sources) = presets.clone();
-    let _ = app.emit("sync:sources", &presets);
+    emit_sources_sync(&app, &presets);
     Ok(presets)
 }
 
@@ -1231,7 +1457,7 @@ pub fn import_sources_json(
     };
     state.storage.save_sources(&merged)?;
     *lock_unpoisoned(&state.sources) = merged.clone();
-    let _ = app.emit("sync:sources", &merged);
+    emit_sources_sync(&app, &merged);
     Ok(merged)
 }
 
@@ -1301,38 +1527,41 @@ pub async fn legado_add_book(
 
     let now = chrono::Local::now().to_rfc3339();
     let target_ch = item.dur_chapter_index.min(chapters.len().saturating_sub(1));
-    let mut books = lock_unpoisoned(&state.books);
-    let meta = if let Some(existing) = books.iter_mut().find(|b| b.id == book_id) {
-        existing.total_chapters = chapters.len();
-        if existing.current_chapter != target_ch {
-            existing.current_chapter = target_ch;
-            existing.scroll_ratio = 0.0;
-        }
-        existing.legado_server = Some(normalized);
-        existing.last_read_at = now;
-        existing.clone()
-    } else {
-        let m = BookMeta {
-            id: book_id,
-            title: item.name.clone(),
-            author: item.author,
-            kind: BookKind::Legado,
-            path_or_url: item.book_url,
-            source_id: None,
-            source_name: Some("Legado 同步".into()),
-            disguise_filename: pick_disguise_filename(&item.name),
-            total_chapters: chapters.len(),
-            current_chapter: target_ch,
-            scroll_ratio: 0.0,
-            last_read_at: now,
-            bookmarks: vec![],
-            legado_server: Some(normalized),
+    let (meta, snapshot) = {
+        let mut books = lock_unpoisoned(&state.books);
+        let m = if let Some(existing) = books.iter_mut().find(|b| b.id == book_id) {
+            existing.total_chapters = chapters.len();
+            if existing.current_chapter != target_ch {
+                existing.current_chapter = target_ch;
+                existing.scroll_ratio = 0.0;
+            }
+            existing.legado_server = Some(normalized);
+            existing.last_read_at = now;
+            existing.clone()
+        } else {
+            let m = BookMeta {
+                id: book_id,
+                title: item.name.clone(),
+                author: item.author,
+                kind: BookKind::Legado,
+                path_or_url: item.book_url,
+                source_id: None,
+                source_name: Some("Legado 同步".into()),
+                disguise_filename: pick_disguise_filename(&item.name),
+                total_chapters: chapters.len(),
+                current_chapter: target_ch,
+                scroll_ratio: 0.0,
+                last_read_at: now,
+                bookmarks: vec![],
+                legado_server: Some(normalized),
+            };
+            books.insert(0, m.clone());
+            m
         };
-        books.insert(0, m.clone());
-        m
+        state.storage.save_books(&books)?;
+        (m, books.clone())
     };
-    state.storage.save_books(&books)?;
-    let _ = app.emit("sync:books", books.clone());
+    emit_books_sync(&app, &snapshot);
     Ok(meta)
 }
 
@@ -1345,7 +1574,7 @@ mod tests {
 
     #[cfg(desktop)]
     use super::normalize_global_shortcut;
-    use super::{sanitize_import_filename, sanitize_scroll_ratio};
+    use super::{sanitize_import_filename, sanitize_scroll_ratio, validate_regex_pattern};
     use crate::models::AppSettings;
 
     #[cfg(desktop)]
@@ -1420,5 +1649,97 @@ mod tests {
         assert_eq!(sanitize_scroll_ratio(-0.5), 0.0);
         assert_eq!(sanitize_scroll_ratio(1.5), 1.0);
         assert_eq!(sanitize_scroll_ratio(0.42), 0.42);
+    }
+
+    #[test]
+    fn app_settings_sanitize_clamps_non_finite_and_invalid_modes() {
+        let mut s = AppSettings {
+            bg_opacity: f32::NAN,
+            text_opacity: 0.01,
+            font_size: 99.0,
+            line_height: f32::INFINITY,
+            letter_spacing: -9.0,
+            paragraph_gap: 100.0,
+            padding_x: 200,
+            padding_y: 999,
+            auto_scroll_speed: 0,
+            auto_page_interval: 0.0,
+            auto_page_chars_per_min: 10,
+            auto_page_sec_per_line: 99.0,
+            auto_page_min_interval: 80.0,
+            auto_page_max_interval: 10.0,
+            auto_page_extra_pause: f32::NEG_INFINITY,
+            mobile_font_size: 2.0,
+            mobile_line_height: 5.0,
+            mobile_paragraph_gap: -3.0,
+            mobile_padding_x: 100,
+            mobile_brightness: 2.5,
+            auto_page_mode: "bogus".to_string(),
+            mobile_page_turn_mode: "curl".to_string(),
+            prefix_style: "dash".to_string(),
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        let d = AppSettings::default();
+        assert_eq!(s.bg_opacity, d.bg_opacity);
+        assert_eq!(s.text_opacity, 0.15);
+        assert_eq!(s.font_size, 28.0);
+        assert_eq!(s.line_height, d.line_height);
+        assert_eq!(s.letter_spacing, -1.0);
+        assert_eq!(s.paragraph_gap, 40.0);
+        assert_eq!(s.padding_x, 64);
+        assert_eq!(s.padding_y, 64);
+        assert_eq!(s.auto_scroll_speed, 1);
+        assert_eq!(s.auto_page_interval, 0.5);
+        assert_eq!(s.auto_page_chars_per_min, 60);
+        assert_eq!(s.auto_page_sec_per_line, 10.0);
+        assert_eq!(s.auto_page_min_interval, 80.0);
+        assert_eq!(s.auto_page_max_interval, 80.0);
+        assert_eq!(s.auto_page_extra_pause, d.auto_page_extra_pause);
+        assert_eq!(s.mobile_font_size, 12.0);
+        assert_eq!(s.mobile_line_height, 3.0);
+        assert_eq!(s.mobile_paragraph_gap, 0.0);
+        assert_eq!(s.mobile_padding_x, 48);
+        assert_eq!(s.mobile_brightness, 1.0);
+        assert_eq!(s.auto_page_mode, "fixed");
+        assert_eq!(s.mobile_page_turn_mode, "slide");
+        assert_eq!(s.prefix_style, "none");
+    }
+
+    #[test]
+    fn validate_regex_pattern_accepts_rust_flags_and_rejects_empty_or_lookahead() {
+        assert!(validate_regex_pattern(r"(?i)chapter\s+\d+".to_string()).is_ok());
+        assert!(validate_regex_pattern(r"^第[0-9一二三]+章".to_string()).is_ok());
+        assert!(validate_regex_pattern("".to_string()).is_err());
+        assert!(validate_regex_pattern("   ".to_string()).is_err());
+        assert!(validate_regex_pattern(".*".to_string()).is_err());
+        assert!(validate_regex_pattern(r"(?=abc)abc".to_string()).is_err());
+    }
+
+    #[test]
+    fn sanitize_import_filename_handles_reserved_names_and_trailing_dots() {
+        assert_eq!(
+            sanitize_import_filename("CON.txt").unwrap(),
+            ("_CON".to_string(), "txt".to_string())
+        );
+        assert_eq!(
+            sanitize_import_filename("lpt9.part2.epub").unwrap(),
+            ("_lpt9.part2".to_string(), "epub".to_string())
+        );
+        assert_eq!(
+            sanitize_import_filename("nul.TXT").unwrap(),
+            ("_nul".to_string(), "txt".to_string())
+        );
+        let long_name = format!("{}. .txt", "a".repeat(79));
+        let (stem, ext) = sanitize_import_filename(&long_name).unwrap();
+        assert_eq!(ext, "txt");
+        assert_eq!(stem, "a".repeat(79));
+        assert!(!stem.ends_with('.') && !stem.ends_with(' '));
+        let long_dot_name = format!("{}.... .txt", "b".repeat(79));
+        let (stem2, _) = sanitize_import_filename(&long_dot_name).unwrap();
+        assert_eq!(stem2, "b".repeat(79));
+        let cut_dot_name = format!("{}. .z.txt", "c".repeat(78));
+        let (stem3, _) = sanitize_import_filename(&cut_dot_name).unwrap();
+        assert_eq!(stem3, "c".repeat(78));
     }
 }

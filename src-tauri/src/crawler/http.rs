@@ -15,8 +15,10 @@ use url::Url;
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_HTML_BYTES: usize = 16 * 1024 * 1024;
 
-static CLIENT_CACHE: Lazy<Mutex<HashMap<(String, u64), Client>>> =
+static CLIENT_CACHE: Lazy<Mutex<HashMap<(bool, String, u64), Client>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+const MAX_CLIENT_CACHE_ENTRIES: usize = 16;
 
 static CONTENT_TYPE_CHARSET_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"(?i)(?:^|[;\s])charset\s*=\s*["']?([a-z0-9_-]+)"#).unwrap());
@@ -24,9 +26,14 @@ static CONTENT_TYPE_CHARSET_RE: Lazy<Regex> =
 static HTML_META_CHARSET_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"(?i)<meta\b[^>]*charset\s*=\s*["']?([a-z0-9_-]+)"#).unwrap());
 
-pub fn build_client(proxy_url: &str, timeout_secs: u64) -> Result<Client, String> {
+fn build_client_internal(
+    is_legado: bool,
+    proxy_url: &str,
+    timeout_secs: u64,
+    allow_private_redirects: bool,
+) -> Result<Client, String> {
     let p = proxy_url.trim().to_string();
-    let key = (p.clone(), timeout_secs);
+    let key = (is_legado, p.clone(), timeout_secs);
     if let Some(existing) = CLIENT_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -47,10 +54,24 @@ pub fn build_client(proxy_url: &str, timeout_secs: u64) -> Result<Client, String
         HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"),
     );
 
+    let redirect_policy = if allow_private_redirects {
+        reqwest::redirect::Policy::limited(6)
+    } else {
+        reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 6 {
+                return attempt.error("too many redirects");
+            }
+            match validate_public_http_url(attempt.url().as_str()) {
+                Ok(_) => attempt.follow(),
+                Err(e) => attempt.error(e),
+            }
+        })
+    };
+
     let mut builder = Client::builder()
         .default_headers(headers)
         .cookie_store(true)
-        .redirect(reqwest::redirect::Policy::limited(6))
+        .redirect(redirect_policy)
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(timeout_secs.min(10)));
 
@@ -62,11 +83,66 @@ pub fn build_client(proxy_url: &str, timeout_secs: u64) -> Result<Client, String
     let client = builder
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
-    CLIENT_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, client.clone());
+    let mut cache = CLIENT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_CLIENT_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(key, client.clone());
     Ok(client)
+}
+
+pub fn build_client(proxy_url: &str, timeout_secs: u64) -> Result<Client, String> {
+    build_client_internal(false, proxy_url, timeout_secs, false)
+}
+
+pub fn build_client_for_legado(
+    proxy_url: &str,
+    timeout_secs: u64,
+    target_url: &str,
+) -> Result<Client, String> {
+    if is_private_or_loopback_url(target_url) {
+        build_client_internal(true, "", timeout_secs, true)
+    } else {
+        build_client_internal(false, proxy_url, timeout_secs, false)
+    }
+}
+
+pub fn is_private_or_loopback_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+    {
+        return true;
+    }
+    let bare = lower_host.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    mapped.is_loopback()
+                        || mapped.is_private()
+                        || mapped.is_link_local()
+                        || mapped.is_unspecified()
+                } else {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                }
+            }
+        };
+    }
+    false
 }
 
 /// Validate external HTTP/HTTPS URLs and reject loopback / link-local / cloud metadata SSRF targets.
@@ -96,9 +172,13 @@ pub fn validate_public_http_url(raw: &str) -> Result<Url, String> {
                 v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
             }
             IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    mapped.is_loopback() || mapped.is_link_local() || mapped.is_unspecified()
+                } else {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                }
             }
         };
         if blocked {
@@ -366,5 +446,28 @@ mod tests {
         assert!(validate_public_http_url("http://127.0.0.1:8080/a").is_err());
         assert!(validate_public_http_url("http://169.254.169.254/latest").is_err());
         assert!(validate_public_http_url("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn validate_public_http_url_blocks_ipv4_mapped_ipv6() {
+        assert!(validate_public_http_url("http://[::ffff:127.0.0.1]:8080/").is_err());
+        assert!(validate_public_http_url("http://[::ffff:169.254.169.254]/latest").is_err());
+        assert!(validate_public_http_url("http://[::ffff:0.0.0.0]/").is_err());
+        assert!(validate_public_http_url("http://[::1]:1122/").is_err());
+        assert!(validate_public_http_url("http://[fe80::1]/").is_err());
+    }
+
+    #[test]
+    fn is_private_or_loopback_url_detects_lan() {
+        assert!(is_private_or_loopback_url("http://192.168.1.100:1122/getBookshelf"));
+        assert!(is_private_or_loopback_url("http://10.0.0.5:1122/"));
+        assert!(is_private_or_loopback_url("http://172.16.0.12:1122/"));
+        assert!(is_private_or_loopback_url("http://127.0.0.1:1122/"));
+        assert!(is_private_or_loopback_url("http://localhost:1122/"));
+        assert!(is_private_or_loopback_url("http://phone.local:1122/"));
+        assert!(is_private_or_loopback_url("http://[fd00::1]:1122/"));
+        assert!(is_private_or_loopback_url("http://[::ffff:192.168.1.10]:1122/"));
+        assert!(!is_private_or_loopback_url("https://example.com/books"));
+        assert!(!is_private_or_loopback_url("https://8.8.8.8/"));
     }
 }

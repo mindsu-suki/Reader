@@ -1,10 +1,36 @@
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::cleaner::clean_novel_text_with_options;
-use crate::crawler::http::build_client;
+use crate::crawler::http::build_client_for_legado;
 use crate::models::{ChapterContent, ChapterMeta, CleanRule};
+
+const MAX_LEGADO_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_legado_json<T: DeserializeOwned>(
+    mut resp: reqwest::Response,
+    label: &str,
+) -> Result<T, String> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_LEGADO_BYTES {
+            return Err(format!("{label}响应体过大 ({len} bytes)"));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取{label}响应失败: {e}"))?
+    {
+        if buf.len() + chunk.len() > MAX_LEGADO_BYTES {
+            return Err(format!("{label}响应体超过上限 ({MAX_LEGADO_BYTES} bytes)"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("解析{label}失败: {e}"))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,7 +106,7 @@ pub async fn fetch_legado_bookshelf(
     proxy_url: &str,
 ) -> Result<Vec<LegadoShelfItem>, String> {
     let base = normalize_server_url(server_url)?;
-    let client = build_client(proxy_url, 10)?;
+    let client = build_client_for_legado(proxy_url, 10, &base)?;
     let url = format!("{base}/getBookshelf");
     let http_resp = client
         .get(&url)
@@ -90,10 +116,8 @@ pub async fn fetch_legado_bookshelf(
     if !http_resp.status().is_success() {
         return Err(format!("Legado 服务返回 HTTP {}", http_resp.status().as_u16()));
     }
-    let resp: LegadoResp<Vec<LegadoShelfItem>> = http_resp
-        .json()
-        .await
-        .map_err(|e| format!("解析 Legado 书架 JSON 失败: {e}"))?;
+    let resp: LegadoResp<Vec<LegadoShelfItem>> =
+        read_legado_json(http_resp, "Legado 书架 JSON").await?;
 
     if !resp.is_success {
         return Err(if resp.error_msg.trim().is_empty() {
@@ -111,7 +135,7 @@ pub async fn fetch_legado_chapters(
     proxy_url: &str,
 ) -> Result<Vec<ChapterMeta>, String> {
     let base = normalize_server_url(server_url)?;
-    let client = build_client(proxy_url, 12)?;
+    let client = build_client_for_legado(proxy_url, 12, &base)?;
     let enc = utf8_percent_encode(book_url, NON_ALPHANUMERIC);
     let url = format!("{base}/getChapterList?url={enc}");
     let http_resp = client
@@ -125,10 +149,8 @@ pub async fn fetch_legado_chapters(
             http_resp.status().as_u16()
         ));
     }
-    let resp: LegadoResp<Vec<LegadoChapter>> = http_resp
-        .json()
-        .await
-        .map_err(|e| format!("解析 Legado 目录失败: {e}"))?;
+    let resp: LegadoResp<Vec<LegadoChapter>> =
+        read_legado_json(http_resp, "Legado 目录").await?;
 
     if !resp.is_success {
         return Err(if resp.error_msg.trim().is_empty() {
@@ -167,7 +189,7 @@ pub async fn fetch_legado_content(
     custom_clean_rules: &[CleanRule],
 ) -> Result<ChapterContent, String> {
     let base = normalize_server_url(server_url)?;
-    let client = build_client(proxy_url, 15)?;
+    let client = build_client_for_legado(proxy_url, 15, &base)?;
     let enc = utf8_percent_encode(book_url, NON_ALPHANUMERIC);
     let remote_idx = chapter.remote_index.unwrap_or(chapter.index);
     let url = format!("{base}/getBookContent?url={enc}&index={remote_idx}");
@@ -182,10 +204,7 @@ pub async fn fetch_legado_content(
             http_resp.status().as_u16()
         ));
     }
-    let resp: LegadoResp<String> = http_resp
-        .json()
-        .await
-        .map_err(|e| format!("解析 Legado 正文失败: {e}"))?;
+    let resp: LegadoResp<String> = read_legado_json(http_resp, "Legado 正文").await?;
 
     if !resp.is_success {
         return Err(if resp.error_msg.trim().is_empty() {
@@ -223,7 +242,7 @@ pub async fn sync_legado_progress(
     proxy_url: &str,
 ) -> Result<(), String> {
     let base = normalize_server_url(server_url)?;
-    let client = build_client(proxy_url, 6)?;
+    let client = build_client_for_legado(proxy_url, 6, &base)?;
     let payload = serde_json::json!({
         "name": name,
         "author": author,
@@ -244,7 +263,9 @@ pub async fn sync_legado_progress(
             http_resp.status().as_u16()
         ));
     }
-    if let Ok(resp) = http_resp.json::<LegadoResp<serde_json::Value>>().await {
+    if let Ok(resp) =
+        read_legado_json::<LegadoResp<serde_json::Value>>(http_resp, "Legado 同步响应").await
+    {
         if !resp.is_success {
             return Err(if resp.error_msg.trim().is_empty() {
                 "Legado 同步进度返回失败".into()

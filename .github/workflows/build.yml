@@ -32,8 +32,8 @@ jobs:
       - name: Run frontend unit tests
         run: bun test
 
-      - name: TypeScript check & Vite build
-        run: bun run build
+      - name: TypeScript type check
+        run: bunx tsc --noEmit
 
       - name: Run Rust unit tests
         working-directory: src-tauri
@@ -105,8 +105,11 @@ jobs:
       - name: Install frontend dependencies
         run: bun install
 
-      - name: TypeScript check & Vite build
-        run: bun run build
+      - name: Run frontend unit tests
+        run: bun test
+
+      - name: TypeScript type check
+        run: bunx tsc --noEmit
 
       - name: Initialize Tauri Android project
         run: bun run tauri android init --ci
@@ -121,7 +124,6 @@ jobs:
               assert '<application' in text, 'Missing <application tag'
               text = text.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
           if 'android.permission.INTERNET' not in text:
-              text = text.replace('<manifest ', '<manifest ', 1)
               assert '<application' in text
               text = text.replace('<application', '<uses-permission android:name="android.permission.INTERNET" />\n    <application', 1)
           manifest.write_text(text, encoding="utf-8")
@@ -132,12 +134,23 @@ jobs:
         run: bun run tauri android build --apk --target aarch64 --ci
 
       - name: Align, sign, and verify APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           set -euo pipefail
           VER="$(bun -e "console.log(require('./package.json').version)")"
           echo "Found APKs:"
           find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | sort
-          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*release*.apk" | sort | head -n 1)"
+          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*-arm64-release-unsigned.apk" | sort | head -n 1)"
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*arm64*release*.apk" | sort | head -n 1)"
+          fi
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*release*.apk" | sort | head -n 1)"
+          fi
           if [ -z "$RAW_APK" ]; then
             echo "ERROR: No release APK found"
             exit 1
@@ -145,13 +158,24 @@ jobs:
           echo "Signing source APK: $RAW_APK"
 
           KEYSTORE="$RUNNER_TEMP/reader-release.jks"
-          KS_PASS="reader-$(date +%s)-$$"
-          keytool -genkeypair -v \
-            -keystore "$KEYSTORE" \
-            -alias reader \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass "$KS_PASS" -keypass "$KS_PASS" \
-            -dname "CN=Reader, OU=Mobile, O=Reader, L=Local, ST=Local, C=CN"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASS:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASS:-}" ]; then
+            echo "Using persistent release keystore from GitHub Secrets"
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+            KS_PASS="$ANDROID_KEYSTORE_PASS"
+            KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            KEY_PASS="$ANDROID_KEY_PASS"
+          else
+            echo "No persistent keystore secrets configured; generating ephemeral keystore"
+            KS_PASS="reader-$(date +%s)-$$"
+            KEY_ALIAS="reader"
+            KEY_PASS="$KS_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=Reader, OU=Mobile, O=Reader, L=Local, ST=Local, C=CN"
+          fi
 
           BUILD_TOOLS="${ANDROID_HOME}/build-tools/34.0.0"
           mkdir -p release_android
@@ -161,9 +185,10 @@ jobs:
           "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
           "$BUILD_TOOLS/apksigner" sign \
             --ks "$KEYSTORE" \
-            --ks-key-alias reader \
+            --ks-key-alias "$KEY_ALIAS" \
             --ks-pass "pass:$KS_PASS" \
-            --key-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --v4-signing-enabled false \
             --out "$OUT_APK" \
             "$ALIGNED_APK"
           "$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK"

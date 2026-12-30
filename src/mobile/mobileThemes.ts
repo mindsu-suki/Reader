@@ -156,3 +156,30 @@ export function getBookCoverStyle(seed: string): BookCoverStyle {
   const idx = Math.abs(hash) % COVER_PALETTES.length;
   return COVER_PALETTES[idx];
 }
+
+export function computeBookProgressPct(book: {
+  totalChapters: number;
+  currentChapter: number;
+  scrollRatio: number;
+}): { pct: number; barPct: number; started: boolean; safeChapter: number } {
+  const total = Number.isFinite(book.totalChapters) ? Math.floor(book.totalChapters) : 0;
+  if (total <= 0) {
+    return { pct: 0, barPct: 0, started: false, safeChapter: 0 };
+  }
+  const rawChapter = Number.isFinite(book.currentChapter) ? Math.floor(book.currentChapter) : 0;
+  const safeChapter = Math.max(0, Math.min(rawChapter, total - 1));
+  const ratio = Number.isFinite(book.scrollRatio)
+    ? Math.max(0, Math.min(1, book.scrollRatio))
+    : 0;
+  const started = safeChapter > 0 || ratio > 0.001;
+
+  let pct: number;
+  if (safeChapter === total - 1 && (ratio >= 0.98 || (total > 1 && ratio === 0))) {
+    pct = 100;
+  } else {
+    pct = Math.max(0, Math.min(100, Math.round(((safeChapter + ratio) / total) * 100)));
+  }
+
+  const barPct = started ? Math.max(1, pct) : 0;
+  return { pct: barPct, barPct, started, safeChapter };
+}

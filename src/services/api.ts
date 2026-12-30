@@ -244,9 +244,12 @@ export const api = {
 
   async pickSaveTxtFile(defaultName: string): Promise<string | null> {
     if (!isTauriRuntime()) return null;
+    const safeName = defaultName.replace(/[/\\:*?"<>|]/g, '').trim() || 'export';
     return save({
-      defaultPath: `${defaultName}.txt`,
-      filters: [{ name: '纯文本文件', extensions: ['txt'] }],
+      defaultPath: `${safeName}.txt`,
+      ...(isMobileRuntime()
+        ? {}
+        : { filters: [{ name: '纯文本文件', extensions: ['txt'] }] }),
     });
   },
 
@@ -257,11 +260,13 @@ export const api = {
     return invoke<BookMeta>('import_local_book', { path });
   },
 
-  async importLocalBookBytes(filename: string, bytes: number[]): Promise<BookMeta> {
+  async importLocalBookBytes(filename: string, bytes: Uint8Array): Promise<BookMeta> {
     if (!isTauriRuntime()) {
       throw new Error('浏览器预览模式不支持导入本地文件，请在客户端使用。');
     }
-    return invoke<BookMeta>('import_local_book_bytes', { filename, bytes });
+    return invoke<BookMeta>('import_local_book_bytes', bytes, {
+      headers: { 'x-file-name': encodeURIComponent(filename) },
+    });
   },
 
   async addOnlineBook(payload: {
@@ -353,6 +358,43 @@ export const api = {
     return invoke<number>('export_book_txt', { bookId, targetPath });
   },
 
+  async exportBookTxtMobile(
+    bookId: string,
+  ): Promise<{ path: string; filename: string; chapterCount: number; content?: string | null }> {
+    if (!isTauriRuntime()) {
+      throw new Error('浏览器预览模式不支持导出 TXT，请在客户端使用。');
+    }
+    return invoke<{
+      path: string;
+      filename: string;
+      chapterCount: number;
+      content?: string | null;
+    }>('export_book_txt_mobile', { bookId });
+  },
+
+  async validateRegexPattern(pattern: string): Promise<string | null> {
+    const trimmed = pattern.trim();
+    if (!trimmed) return null;
+    if (isTauriRuntime()) {
+      try {
+        await invoke<void>('validate_regex_pattern', { pattern: trimmed });
+        return null;
+      } catch (err) {
+        return err instanceof Error ? err.message : String(err);
+      }
+    }
+    try {
+      const previewPat = trimmed.replace(/^\(\?[imsxU-]+\)/, '');
+      const re = new RegExp(previewPat);
+      if (re.test('')) {
+        return '正则不能匹配空字符串';
+      }
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  },
+
   async searchInBook(bookId: string, keyword: string): Promise<TextSearchHit[]> {
     if (!isTauriRuntime()) {
       return MOCK_CHAPTERS.flatMap((ch) => {
@@ -389,7 +431,68 @@ export const api = {
   },
 
   async importSourcesJson(jsonContent: string): Promise<BookSource[]> {
-    if (!isTauriRuntime()) return MOCK_SOURCES;
+    if (!isTauriRuntime()) {
+      const trimmed = jsonContent.trim();
+      if (!trimmed) {
+        throw new Error('书源 JSON 内容不能为空');
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        throw new Error(
+          `书源 JSON 格式无效：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed !== null && typeof parsed === 'object'
+          ? [parsed]
+          : null;
+      if (!list || list.length === 0) {
+        throw new Error('书源 JSON 必须为非空数组或有效的书源对象');
+      }
+      const str = (v: unknown) => (typeof v === 'string' ? v : '');
+      return list.map((item, idx): BookSource => {
+        if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+          throw new Error(`第 ${idx + 1} 条书源必须是对象`);
+        }
+        const rec = item as Record<string, unknown>;
+        const name = str(rec.name).trim() || str(rec.bookSourceName).trim();
+        const host = str(rec.host).trim() || str(rec.bookSourceUrl).trim() || str(rec.url).trim();
+        if (!name && !host) {
+          throw new Error(`第 ${idx + 1} 条书源缺少 name/host 字段`);
+        }
+        return {
+          id: str(rec.id).trim() || `preview-import-${Date.now()}-${idx}`,
+          name: name || host,
+          host,
+          group: str(rec.group) || '导入书源',
+          enabled: typeof rec.enabled === 'boolean' ? rec.enabled : true,
+          searchUrl: str(rec.searchUrl),
+          searchMethod: str(rec.searchMethod) || 'GET',
+          searchParams: str(rec.searchParams),
+          charset: str(rec.charset) || 'utf-8',
+          bookNameRule: str(rec.bookNameRule),
+          bookUrlRule: str(rec.bookUrlRule),
+          bookAuthorRule: str(rec.bookAuthorRule),
+          chapterPageRule: str(rec.chapterPageRule),
+          chapterTitleRule: str(rec.chapterTitleRule),
+          chapterUrlRule: str(rec.chapterUrlRule),
+          chapterNextUrlRule: str(rec.chapterNextUrlRule),
+          chapterNextKeywordRule:
+            typeof rec.chapterNextKeywordRule === 'string' ? rec.chapterNextKeywordRule : undefined,
+          chapterNextKeyword:
+            typeof rec.chapterNextKeyword === 'string' ? rec.chapterNextKeyword : undefined,
+          contentRule: str(rec.contentRule),
+          contentNextUrlRule: str(rec.contentNextUrlRule),
+          contentNextKeywordRule:
+            typeof rec.contentNextKeywordRule === 'string' ? rec.contentNextKeywordRule : undefined,
+          contentNextKeyword: str(rec.contentNextKeyword),
+          contentFilterRegex: str(rec.contentFilterRegex),
+        };
+      });
+    }
     return invoke<BookSource[]>('import_sources_json', { jsonContent });
   },
 
