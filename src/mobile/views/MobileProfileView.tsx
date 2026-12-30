@@ -433,6 +433,46 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
               </div>
             </div>
 
+            <div className="space-y-2">
+              <span className="text-[13px] block" style={{ color: c.secondary }}>
+                段首缩进
+              </span>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { label: '不缩进', indent: false, skipFirst: false },
+                    { label: '全段空两格', indent: true, skipFirst: false },
+                    { label: '首段不空', indent: true, skipFirst: true },
+                  ] as const
+                ).map((opt) => {
+                  const active =
+                    settings.textIndent === opt.indent &&
+                    (opt.indent ? settings.mobileSkipFirstIndent === opt.skipFirst : true);
+                  return (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() =>
+                        void updateSettings({
+                          textIndent: opt.indent,
+                          mobileSkipFirstIndent: opt.skipFirst,
+                        })
+                      }
+                      className="min-h-[40px] rounded-xl border text-[12px] font-medium whitespace-nowrap"
+                      style={{
+                        backgroundColor: active ? c.accentSoft : c.input,
+                        borderColor: active ? c.accent : c.border,
+                        color: active ? c.accent : c.secondary,
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <MobileRangeRow
               label="段落间距"
               value={settings.mobileParagraphGap}
@@ -462,15 +502,6 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({ isDark }) 
 
           {/* Appearance Toggles */}
           <div className="divide-y border-t" style={{ borderColor: c.border }}>
-            <MobileToggleRow
-              label="首行缩进"
-              checked={settings.textIndent}
-              isDark={isDark}
-              accent={c.accent}
-              borderColor={c.border}
-              textColor={c.text}
-              onChange={(v) => void updateSettings({ textIndent: v })}
-            />
             <MobileToggleRow
               label="显示章节标题"
               checked={settings.showChapterTitle}

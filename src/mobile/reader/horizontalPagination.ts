@@ -1,5 +1,9 @@
 import { countEffectiveChars } from '../../utils/linePagination';
 
+export function stripLeadingParagraphSpaces(text: string): string {
+  return text.replace(/^[\s\u00A0\u2000-\u200B\u202F\u205F\u3000\uFEFF]+/, '');
+}
+
 export interface ColumnGeometry {
   stride: number;
   columnWidth: number;

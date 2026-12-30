@@ -8,6 +8,12 @@ import { MobileDiscoverView } from './views/MobileDiscoverView';
 import { MobileProfileView } from './views/MobileProfileView';
 import { MobileSourcesView } from './views/MobileSourcesView';
 
+declare global {
+  interface Window {
+    __READER_HANDLE_BACK__?: () => boolean;
+  }
+}
+
 type HomeTab = 'shelf' | 'discover' | 'sources' | 'profile';
 type DiscoverSubTab = 'search' | 'smart-url' | 'legado';
 
@@ -18,8 +24,10 @@ export const MobileApp: React.FC = () => {
   const [discoverSubTab, setDiscoverSubTab] = useState<DiscoverSubTab>('search');
   const pushedReaderStateRef = useRef(false);
   const readerBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const shelfBackHandlerRef = useRef<(() => boolean) | null>(null);
   const sourcesBackHandlerRef = useRef<(() => boolean) | null>(null);
   const suppressNextPopStateRef = useRef<number>(0);
+  const lastBackExitAtRef = useRef<number>(0);
   const screenRef = useRef<'home' | 'reader'>(screen);
   const homeTabRef = useRef<HomeTab>(homeTab);
   screenRef.current = screen;
@@ -50,7 +58,57 @@ export const MobileApp: React.FC = () => {
     };
   }, []);
 
-  // Support Android hardware Back button returning through Reader overlays -> Reader -> Bookshelf
+  // Unified Android native back button handler (called by MainActivity.kt via evaluateJavascript)
+  const handleHardwareBack = useCallback((): boolean => {
+    const st = useReaderStore.getState();
+    if (screenRef.current === 'reader') {
+      if (readerBackHandlerRef.current?.()) {
+        lastBackExitAtRef.current = 0;
+        return true;
+      }
+      pushedReaderStateRef.current = false;
+      lastBackExitAtRef.current = 0;
+      st.flushPendingProgress();
+      st.setAutoScroll(false);
+      setScreen('home');
+      return true;
+    }
+
+    if (homeTabRef.current === 'shelf' && shelfBackHandlerRef.current?.()) {
+      lastBackExitAtRef.current = 0;
+      return true;
+    }
+    if (homeTabRef.current === 'sources' && sourcesBackHandlerRef.current?.()) {
+      lastBackExitAtRef.current = 0;
+      return true;
+    }
+    if (homeTabRef.current !== 'shelf') {
+      lastBackExitAtRef.current = 0;
+      setHomeTab('shelf');
+      return true;
+    }
+
+    const now = Date.now();
+    if (now - lastBackExitAtRef.current < 2000) {
+      lastBackExitAtRef.current = 0;
+      st.flushPendingProgress();
+      return false;
+    }
+    lastBackExitAtRef.current = now;
+    st.notify('再按一次返回键退出 Reader', 'info');
+    return true;
+  }, []);
+
+  useEffect(() => {
+    window.__READER_HANDLE_BACK__ = handleHardwareBack;
+    return () => {
+      if (window.__READER_HANDLE_BACK__ === handleHardwareBack) {
+        delete window.__READER_HANDLE_BACK__;
+      }
+    };
+  }, [handleHardwareBack]);
+
+  // Support browser popstate (?mobile=1 web preview) without conflicting with native __READER_HANDLE_BACK__
   useEffect(() => {
     const onPopState = () => {
       if (suppressNextPopStateRef.current > 0) {
@@ -73,7 +131,9 @@ export const MobileApp: React.FC = () => {
         setScreen('home');
         return;
       }
-      if (screenRef.current === 'home' && homeTabRef.current === 'sources') {
+      if (homeTabRef.current === 'shelf') {
+        shelfBackHandlerRef.current?.();
+      } else if (homeTabRef.current === 'sources') {
         sourcesBackHandlerRef.current?.();
       }
     };
@@ -156,6 +216,7 @@ export const MobileApp: React.FC = () => {
                 isDark={theme.isDark}
                 onOpenBook={enterReader}
                 onGoDiscover={handleGoDiscover}
+                backHandlerRef={shelfBackHandlerRef}
               />
             )}
             {homeTab === 'discover' && (

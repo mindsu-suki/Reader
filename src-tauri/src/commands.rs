@@ -1626,6 +1626,7 @@ mod tests {
         assert_eq!(parsed.mobile_padding_x, 20);
         assert!((parsed.mobile_brightness - 1.0).abs() < f32::EPSILON);
         assert!(parsed.mobile_keep_screen_on);
+        assert!(!parsed.mobile_skip_first_indent);
     }
 
     #[test]

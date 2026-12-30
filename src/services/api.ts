@@ -89,6 +89,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   mobilePaddingX: 20,
   mobileBrightness: 1.0,
   mobileKeepScreenOn: true,
+  mobileSkipFirstIndent: false,
   enableBuiltinAdClean: true,
   customCleanRules: [],
   chapterRegex: '',

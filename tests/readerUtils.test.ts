@@ -30,6 +30,7 @@ import {
   pageIndexToRatio,
   ratioToPageIndex,
   resolveSwipeCommit,
+  stripLeadingParagraphSpaces,
 } from '../src/mobile/reader/horizontalPagination';
 import {
   computeBookProgressPct,
@@ -588,5 +589,11 @@ describe('mobile horizontalPagination & themes', () => {
     // Negative / out-of-range chapter index clamped safely
     expect(computeBookProgressPct({ totalChapters: 3, currentChapter: 99, scrollRatio: Number.NaN }).safeChapter).toBe(2);
     expect(computeBookProgressPct({ totalChapters: 3, currentChapter: -5, scrollRatio: 0 }).safeChapter).toBe(0);
+  });
+
+  test('stripLeadingParagraphSpaces removes stray Unicode indents cleanly', () => {
+    expect(stripLeadingParagraphSpaces('\u3000\u3000第一章 开头')).toBe('第一章 开头');
+    expect(stripLeadingParagraphSpaces('\u00A0\u2003\u200B\uFEFF  正文内容  ')).toBe('正文内容  ');
+    expect(stripLeadingParagraphSpaces('没有前导空格')).toBe('没有前导空格');
   });
 });

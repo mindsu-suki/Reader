@@ -677,6 +677,47 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
             </div>
           </div>
 
+          {/* Paragraph Indent 3-way Switch */}
+          <div className="flex items-center gap-3">
+            <span className="text-xs w-10 shrink-0" style={{ color: theme.secondary }}>
+              缩进
+            </span>
+            <div className="flex-1 grid grid-cols-3 gap-2 min-w-0">
+              {(
+                [
+                  { label: '不缩进', indent: false, skipFirst: false },
+                  { label: '全段空两格', indent: true, skipFirst: false },
+                  { label: '首段不空', indent: true, skipFirst: true },
+                ] as const
+              ).map((opt) => {
+                const active =
+                  settings.textIndent === opt.indent &&
+                  (opt.indent ? settings.mobileSkipFirstIndent === opt.skipFirst : true);
+                return (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() =>
+                      void updateSettings({
+                        textIndent: opt.indent,
+                        mobileSkipFirstIndent: opt.skipFirst,
+                      })
+                    }
+                    className="min-h-[40px] rounded-xl text-xs font-medium border transition-colors active:opacity-80 whitespace-nowrap"
+                    style={{
+                      backgroundColor: active ? theme.accent : subtleBtnBg,
+                      borderColor: active ? theme.accent : 'transparent',
+                      color: active ? '#FFFFFF' : theme.text,
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Paragraph Gap & Horizontal Margin */}
           <div className="space-y-3">
             <div className="flex items-center gap-3">
@@ -790,16 +831,6 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
             className="rounded-2xl overflow-hidden border"
             style={{ backgroundColor: subtleCardBg, borderColor: theme.border }}
           >
-            <ToggleRow
-              label="首行缩进"
-              checked={settings.textIndent}
-              onChange={(val) => void updateSettings({ textIndent: val })}
-              accentColor={theme.accent}
-              borderColor={theme.border}
-              textColor={theme.text}
-              secondaryColor={theme.secondary}
-              isDark={theme.isDark}
-            />
             <ToggleRow
               label="显示章节标题"
               checked={settings.showChapterTitle}

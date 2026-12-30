@@ -114,10 +114,12 @@ jobs:
       - name: Initialize Tauri Android project
         run: bun run tauri android init --ci
 
-      - name: Enable cleartext HTTP traffic in AndroidManifest.xml
+      - name: Patch AndroidManifest.xml and MainActivity back handler
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          import re
+
           manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
           text = manifest.read_text(encoding="utf-8")
           if 'android:usesCleartextTraffic=' not in text:
@@ -128,6 +130,66 @@ jobs:
               text = text.replace('<application', '<uses-permission android:name="android.permission.INTERNET" />\n    <application', 1)
           manifest.write_text(text, encoding="utf-8")
           print("Patched AndroidManifest.xml successfully")
+
+          java_root = Path("src-tauri/gen/android/app/src/main/java")
+          matches = list(java_root.rglob("MainActivity.kt"))
+          assert matches, f"MainActivity.kt not found under {java_root}"
+          main_kt = matches[0]
+          orig = main_kt.read_text(encoding="utf-8")
+          pkg_match = re.search(r'^package\s+[^\s]+', orig, re.MULTILINE)
+          assert pkg_match, f"Missing package declaration in {main_kt}"
+          pkg_line = pkg_match.group(0)
+
+          patched = f"""{pkg_line}
+
+          import android.os.Bundle
+          import android.webkit.WebView
+          import androidx.activity.OnBackPressedCallback
+          import androidx.activity.enableEdgeToEdge
+
+          class MainActivity : TauriActivity() {{
+            private var appWebView: WebView? = null
+            private var backCallback: OnBackPressedCallback? = null
+
+            private fun installBackHandler() {{
+              backCallback?.remove()
+              val cb = object : OnBackPressedCallback(true) {{
+                override fun handleOnBackPressed() {{
+                  val wv = appWebView
+                  if (wv == null) {{
+                    finish()
+                    return
+                  }}
+                  wv.evaluateJavascript(
+                    "(function(){{ try {{ return typeof window.__READER_HANDLE_BACK__ === 'function' ? String(window.__READER_HANDLE_BACK__()) : 'false'; }} catch(e) {{ return 'false'; }} }})()"
+                  ) {{ raw ->
+                    val handled = raw == "\\"true\\"" || raw == "true"
+                    if (!handled) {{
+                      runOnUiThread {{ finish() }}
+                    }}
+                  }}
+                }}
+              }}
+              backCallback = cb
+              onBackPressedDispatcher.addCallback(this, cb)
+            }}
+
+            override fun onCreate(savedInstanceState: Bundle?) {{
+              enableEdgeToEdge()
+              super.onCreate(savedInstanceState)
+              installBackHandler()
+            }}
+
+            override fun onWebViewCreate(webView: WebView) {{
+              super.onWebViewCreate(webView)
+              appWebView = webView
+              // Re-register on top of OnBackPressedDispatcher LIFO stack above WryActivity
+              installBackHandler()
+            }}
+          }}
+          """
+          main_kt.write_text(patched, encoding="utf-8")
+          print(f"Patched {main_kt} successfully")
           PY
 
       - name: Build Android release APK (arm64-v8a)

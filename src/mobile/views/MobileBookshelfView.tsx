@@ -22,6 +22,7 @@ export interface MobileBookshelfViewProps {
   isDark: boolean;
   onOpenBook: (bookId: string) => void;
   onGoDiscover: (subTab?: 'search' | 'smart-url' | 'legado') => void;
+  backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }
 
 const DEMO_BOOK_ID = 'demo-guide';
@@ -48,6 +49,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
   isDark,
   onOpenBook,
   onGoDiscover,
+  backHandlerRef,
 }) => {
   const c = getAppChromeColors(isDark);
 
@@ -71,6 +73,25 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    backHandlerRef.current = () => {
+      if (addSheetOpen) {
+        setAddSheetOpen(false);
+        return true;
+      }
+      if (managing) {
+        setManaging(false);
+        setSelectedIds(new Set());
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [backHandlerRef, addSheetOpen, managing]);
 
   useEffect(() => {
     setSelectedIds((prev) => {

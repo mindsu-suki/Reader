@@ -12,6 +12,7 @@ import {
   pageIndexToRatio,
   ratioToPageIndex,
   resolveSwipeCommit,
+  stripLeadingParagraphSpaces,
 } from './horizontalPagination';
 import { MobileReaderMenus, type ReaderOverlayKind } from './MobileReaderMenus';
 import { MobileTocDrawer } from './MobileTocDrawer';
@@ -22,11 +23,11 @@ export interface MobileReaderViewProps {
   backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }
 
-interface CoverTransition {
+interface PageTransition {
   direction: 'next' | 'prev';
-  targetX: number;
-  animate: boolean;
+  phase: 'init' | 'animating';
   commit: boolean;
+  fromDragX: number;
 }
 
 interface GestureState {
@@ -162,8 +163,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [dragX, setDragX] = useState(0);
   const [rawDragX, setRawDragX] = useState(0);
-  const [slideAnimate, setSlideAnimate] = useState(false);
-  const [coverTransition, setCoverTransition] = useState<CoverTransition | null>(null);
+  const [pageTransition, setPageTransition] = useState<PageTransition | null>(null);
 
   const gestureRef = useRef<GestureState>({
     active: false,
@@ -178,11 +178,11 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     captured: false,
     maxDist: 0,
   });
-  const coverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const coverRafRef = useRef<number | null>(null);
-  const coverRaf2Ref = useRef<number | null>(null);
-  const coverTransitionRef = useRef<CoverTransition | null>(null);
-  coverTransitionRef.current = coverTransition;
+  const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const transitionRafRef = useRef<number | null>(null);
+  const transitionRaf2Ref = useRef<number | null>(null);
+  const pageTransitionRef = useRef<PageTransition | null>(null);
+  pageTransitionRef.current = pageTransition;
   const totalPagesRef = useRef<number>(totalPages);
   totalPagesRef.current = totalPages;
   const pageIndexRef = useRef<number>(pageIndex);
@@ -219,7 +219,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   }>({ visibleChars: 0, visibleLines: 0 });
 
   const autoMenuPaused = menuVisible || activeOverlay !== null || tocOpen || docHidden;
-  const autoPaused = autoMenuPaused || isDragging || coverTransition !== null;
+  const autoPaused = autoMenuPaused || isDragging || pageTransition !== null;
 
   const setPageFromTurn = useCallback((updater: (prev: number) => number) => {
     pinToLastPageRef.current = false;
@@ -236,37 +236,36 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   const colHeight = Math.max(100, viewportSize.height - VERTICAL_COL_PAD * 2);
 
   // Clear animation timers helper
-  const clearCoverTimers = useCallback(() => {
-    if (coverTimerRef.current !== null) {
-      clearTimeout(coverTimerRef.current);
-      coverTimerRef.current = null;
+  const clearTransitionTimers = useCallback(() => {
+    if (transitionTimerRef.current !== null) {
+      clearTimeout(transitionTimerRef.current);
+      transitionTimerRef.current = null;
     }
-    if (coverRafRef.current !== null) {
-      cancelAnimationFrame(coverRafRef.current);
-      coverRafRef.current = null;
+    if (transitionRafRef.current !== null) {
+      cancelAnimationFrame(transitionRafRef.current);
+      transitionRafRef.current = null;
     }
-    if (coverRaf2Ref.current !== null) {
-      cancelAnimationFrame(coverRaf2Ref.current);
-      coverRaf2Ref.current = null;
+    if (transitionRaf2Ref.current !== null) {
+      cancelAnimationFrame(transitionRaf2Ref.current);
+      transitionRaf2Ref.current = null;
     }
   }, []);
 
-  useEffect(() => clearCoverTimers, [clearCoverTimers]);
+  useEffect(() => clearTransitionTimers, [clearTransitionTimers]);
 
-  // Reset cover transition & drag state when resizing, switching modes, or changing chapters
+  // Reset page transition & drag state when resizing, switching modes, or changing chapters
   useEffect(() => {
-    clearCoverTimers();
-    coverTransitionRef.current = null;
-    setCoverTransition(null);
+    clearTransitionTimers();
+    pageTransitionRef.current = null;
+    setPageTransition(null);
     setIsDragging(false);
     setDragX(0);
     setRawDragX(0);
-    setSlideAnimate(false);
     gestureRef.current.active = false;
     gestureRef.current.captured = false;
     gestureRef.current.lockedAxis = 'none';
     gestureRef.current.maxDist = 0;
-  }, [viewportSize.width, viewportSize.height, mode, activeChapterIndex, clearCoverTimers]);
+  }, [viewportSize.width, viewportSize.height, mode, activeChapterIndex, clearTransitionTimers]);
 
   // Live clock HH:MM updater
   useEffect(() => {
@@ -395,6 +394,18 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     return measureCurrentColumnMetrics(cEl, vpEl.getBoundingClientRect());
   }, [isScrollMode, settings.mobileFontSize, settings.mobileLineHeight]);
 
+  const getSentinelOffsetLeft = useCallback((): number | undefined => {
+    const sEl = sentinelRef.current;
+    const cEl = contentRef.current;
+    if (!sEl || !cEl) return undefined;
+    const cRect = cEl.getBoundingClientRect();
+    const sRect = sEl.getBoundingClientRect();
+    if (cRect.width <= 0 && sRect.width <= 0 && sRect.height <= 0) {
+      return sEl.offsetLeft;
+    }
+    return Math.max(0, sRect.left - cRect.left);
+  }, []);
+
   // Measure total pages & handle restoration (chapter jump, prev-chapter last page, font/resize reflow)
   useLayoutEffect(() => {
     if (isScrollMode || !viewportReady) return;
@@ -402,7 +413,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     if (!cEl || !currentChapter || loadingChapter) return;
     if (viewportSize.width <= 0 || viewportSize.height <= 0) return;
 
-    const sentinelLeft = sentinelRef.current?.offsetLeft;
+    const sentinelLeft = getSentinelOffsetLeft();
     const computedTotal = computeTotalPages(cEl.scrollWidth, columnGap, stride, sentinelLeft);
     const totalChanged = computedTotal !== totalPagesRef.current;
     totalPagesRef.current = computedTotal;
@@ -426,7 +437,6 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
       lastProgressRatioRef.current = pageIndexToRatio(targetIdx, computedTotal);
       isUserTurnRef.current = false;
       skipNextProgressReportRef.current = true;
-      setSlideAnimate(false);
       setPageIndex(targetIdx);
       clearPendingScrollRatio();
       return;
@@ -437,7 +447,6 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
       anchorRatioRef.current = 0;
       lastProgressRatioRef.current = 0;
       isUserTurnRef.current = false;
-      setSlideAnimate(false);
       setPageIndex(0);
       return;
     }
@@ -449,7 +458,6 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
       : ratioToPageIndex(anchorRatioRef.current, computedTotal);
     const nextIdx =
       pageIndexRef.current >= computedTotal ? Math.max(0, computedTotal - 1) : reflowIdx;
-    setSlideAnimate(false);
     if (nextIdx !== pageIndexRef.current) {
       skipNextProgressReportRef.current = true;
       setPageIndex(nextIdx);
@@ -471,11 +479,13 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     settings.mobilePaddingX,
     settings.showChapterTitle,
     settings.textIndent,
+    settings.mobileSkipFirstIndent,
     mode,
     jumpNonce,
     pendingScrollRatio,
     activeChapterIndex,
     clearPendingScrollRatio,
+    getSentinelOffsetLeft,
   ]);
 
   // Re-measure totalPages once fonts finish settling in case webfont changed column count
@@ -490,7 +500,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         cEl.scrollWidth,
         columnGap,
         stride,
-        sentinelRef.current?.offsetLeft,
+        getSentinelOffsetLeft(),
       );
       if (nextTotal !== totalPagesRef.current) {
         totalPagesRef.current = nextTotal;
@@ -522,7 +532,9 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     settings.mobileLineHeight,
     settings.mobileParagraphGap,
     settings.textIndent,
+    settings.mobileSkipFirstIndent,
     settings.showChapterTitle,
+    getSentinelOffsetLeft,
   ]);
 
   // Preserve scroll position when a previous chapter is prepended in scroll mode
@@ -668,39 +680,46 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     settings.mobilePaddingX,
     settings.showChapterTitle,
     settings.textIndent,
+    settings.mobileSkipFirstIndent,
     mode,
     measureMetricsNow,
   ]);
 
-  // Cover animation kickoff helper
-  const runCoverTransition = useCallback(
-    (direction: 'next' | 'prev', commit: boolean, fromTap: boolean) => {
-      clearCoverTimers();
-      setSlideAnimate(false);
-      const vpW = Math.max(1, viewportSize.width);
-      const startX = direction === 'next' ? 0 : -vpW;
-      const endX = direction === 'next' ? -vpW : 0;
-      const targetX = commit ? endX : startX;
+  // Unified dual-frame page transition helper for BOTH 'slide' (ViewPager) and 'cover' modes
+  const runPageTransition = useCallback(
+    (direction: 'next' | 'prev', commit: boolean, fromDragX: number | null) => {
+      clearTransitionTimers();
+      const startDrag = fromDragX ?? 0;
 
-      if (fromTap) {
-        const initState: CoverTransition = { direction, targetX: startX, animate: false, commit };
-        coverTransitionRef.current = initState;
-        setCoverTransition(initState);
-        coverRafRef.current = requestAnimationFrame(() => {
-          coverRaf2Ref.current = requestAnimationFrame(() => {
-            const animState: CoverTransition = { direction, targetX, animate: true, commit };
-            coverTransitionRef.current = animState;
-            setCoverTransition(animState);
+      if (fromDragX === null) {
+        const initState: PageTransition = { direction, phase: 'init', commit, fromDragX: 0 };
+        pageTransitionRef.current = initState;
+        setPageTransition(initState);
+        transitionRafRef.current = requestAnimationFrame(() => {
+          transitionRaf2Ref.current = requestAnimationFrame(() => {
+            const animState: PageTransition = {
+              direction,
+              phase: 'animating',
+              commit,
+              fromDragX: 0,
+            };
+            pageTransitionRef.current = animState;
+            setPageTransition(animState);
           });
         });
       } else {
-        const animState: CoverTransition = { direction, targetX, animate: true, commit };
-        coverTransitionRef.current = animState;
-        setCoverTransition(animState);
+        const animState: PageTransition = {
+          direction,
+          phase: 'animating',
+          commit,
+          fromDragX: startDrag,
+        };
+        pageTransitionRef.current = animState;
+        setPageTransition(animState);
       }
 
-      coverTimerRef.current = setTimeout(() => {
-        coverTimerRef.current = null;
+      transitionTimerRef.current = setTimeout(() => {
+        transitionTimerRef.current = null;
         if (commit) {
           setPageFromTurn((prev) =>
             direction === 'next'
@@ -708,27 +727,22 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
               : Math.max(0, prev - 1),
           );
         }
-        coverTransitionRef.current = null;
-        setCoverTransition(null);
-        setSlideAnimate(false);
+        pageTransitionRef.current = null;
+        setPageTransition(null);
         setDragX(0);
         setRawDragX(0);
       }, SLIDE_TRANSITION_MS + 24);
     },
-    [clearCoverTimers, viewportSize.width, setPageFromTurn],
+    [clearTransitionTimers, setPageFromTurn],
   );
 
-  // Page navigation actions (read coverTransition via ref to keep auto-read stable)
+  // Page navigation actions (read pageTransition via ref to keep auto-read stable)
   const goNextPage = useCallback((): boolean => {
-    if (loadingChapter || !currentChapter || coverTransitionRef.current) return false;
+    if (loadingChapter || !currentChapter || pageTransitionRef.current) return false;
     if (pageIndex < totalPages - 1) {
-      if (mode === 'cover') {
-        runCoverTransition('next', true, true);
-      } else if (mode === 'slide') {
-        setSlideAnimate(true);
-        setPageFromTurn((prev) => Math.min(totalPages - 1, prev + 1));
+      if (mode === 'cover' || mode === 'slide') {
+        runPageTransition('next', true, null);
       } else {
-        setSlideAnimate(false);
         setPageFromTurn((prev) => Math.min(totalPages - 1, prev + 1));
       }
       return true;
@@ -745,7 +759,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     pageIndex,
     totalPages,
     mode,
-    runCoverTransition,
+    runPageTransition,
     setPageFromTurn,
     hasNextChapter,
     loadChapter,
@@ -754,15 +768,11 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   ]);
 
   const goPrevPage = useCallback((): boolean => {
-    if (loadingChapter || !currentChapter || coverTransitionRef.current) return false;
+    if (loadingChapter || !currentChapter || pageTransitionRef.current) return false;
     if (pageIndex > 0) {
-      if (mode === 'cover') {
-        runCoverTransition('prev', true, true);
-      } else if (mode === 'slide') {
-        setSlideAnimate(true);
-        setPageFromTurn((prev) => Math.max(0, prev - 1));
+      if (mode === 'cover' || mode === 'slide') {
+        runPageTransition('prev', true, null);
       } else {
-        setSlideAnimate(false);
         setPageFromTurn((prev) => Math.max(0, prev - 1));
       }
       return true;
@@ -778,7 +788,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     currentChapter,
     pageIndex,
     mode,
-    runCoverTransition,
+    runPageTransition,
     setPageFromTurn,
     hasPrevChapter,
     loadChapter,
@@ -999,7 +1009,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   // Unified pointer/touch handlers for horizontal modes
   const handleHorizontalPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    if (coverTransitionRef.current) return;
+    if (pageTransitionRef.current) return;
     if (gestureRef.current.active) return;
 
     const now = performance.now();
@@ -1040,7 +1050,6 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         } catch {
           // Ignore environments that reject pointer capture
         }
-        setSlideAnimate(false);
         setIsDragging(true);
       } else {
         g.lockedAxis = 'y';
@@ -1150,16 +1159,16 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
 
     setIsDragging(false);
 
-    if (mode === 'cover') {
+    if (mode === 'cover' || mode === 'slide') {
       const canNextInCh = rawDx < 0 && pageIndex < totalPages - 1;
       const canPrevInCh = rawDx > 0 && pageIndex > 0;
 
       if (action === 'next-page' && canNextInCh) {
-        runCoverTransition('next', true, false);
+        runPageTransition('next', true, rawDx);
         return;
       }
       if (action === 'prev-page' && canPrevInCh) {
-        runCoverTransition('prev', true, false);
+        runPageTransition('prev', true, rawDx);
         return;
       }
       if (action === 'next-chapter') {
@@ -1175,36 +1184,29 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         return;
       }
       if (canNextInCh) {
-        runCoverTransition('next', false, false);
+        runPageTransition('next', false, rawDx);
         return;
       }
       if (canPrevInCh) {
-        runCoverTransition('prev', false, false);
+        runPageTransition('prev', false, rawDx);
         return;
       }
-      setSlideAnimate(false);
       setDragX(0);
       setRawDragX(0);
       return;
     }
 
-    // 'slide' & 'none'
+    // 'none'
     setDragX(0);
     setRawDragX(0);
     if (action === 'next-page') {
-      setSlideAnimate(mode === 'slide');
       setPageFromTurn((prev) => Math.min(totalPages - 1, prev + 1));
     } else if (action === 'prev-page') {
-      setSlideAnimate(mode === 'slide');
       setPageFromTurn((prev) => Math.max(0, prev - 1));
     } else if (action === 'next-chapter') {
-      setSlideAnimate(false);
       void loadChapter(activeChapterIndex + 1, false, 0);
     } else if (action === 'prev-chapter') {
-      setSlideAnimate(false);
       void loadChapter(activeChapterIndex - 1, false, 1);
-    } else if (mode === 'slide') {
-      setSlideAnimate(true);
     }
   };
 
@@ -1215,7 +1217,6 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     setIsDragging(false);
     setDragX(0);
     setRawDragX(0);
-    if (mode === 'slide') setSlideAnimate(true);
   };
 
   // Vertical 'scroll' mode handlers
@@ -1405,25 +1406,21 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     return null;
   }, [isScrollMode, isDragging, rawDragX, viewportSize.width, pageIndex, totalPages, hasNextChapter, hasPrevChapter]);
 
-  // Multi-column chapter renderer (shared between primary layer and temporary cover underlay)
+  // Multi-column chapter renderer positioned via plain `left` (NO GPU transform/willChange on the
+  // multi-column node itself — avoids Chromium / Android WebView multi-column compositing bugs).
   const renderMultiColumnChapter = (
     chapter: ChapterContent,
     targetPageIndex: number,
-    options: {
-      isPrimary: boolean;
-      extraOffsetX?: number;
-      animateSlide?: boolean;
-    },
+    options: { isPrimary: boolean },
   ) => {
     const paragraphs = chapter.paragraphs;
-    const translateX = -targetPageIndex * stride + (options.extraOffsetX ?? 0);
     return (
       <div
         ref={options.isPrimary ? contentRef : undefined}
         style={{
           position: 'absolute',
           top: VERTICAL_COL_PAD,
-          left: padX,
+          left: padX - targetPageIndex * stride,
           width: `${columnWidth}px`,
           height: `${colHeight}px`,
           columnWidth: `${columnWidth}px`,
@@ -1434,11 +1431,6 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
           fontSize: `${settings.mobileFontSize}px`,
           lineHeight: settings.mobileLineHeight,
           color: theme.text,
-          transform: `translate3d(${translateX}px, 0, 0)`,
-          transition: options.animateSlide
-            ? `transform ${SLIDE_TRANSITION_MS}ms ${SLIDE_EASING}`
-            : 'none',
-          willChange: 'transform',
         }}
       >
         {settings.showChapterTitle && (
@@ -1471,38 +1463,43 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
           </div>
         )}
         {paragraphs.length > 0 ? (
-          paragraphs.map((text, idx) => (
-            <p
-              key={idx}
-              data-line-block="true"
-              style={{
-                marginTop: 0,
-                marginBottom:
-                  idx === paragraphs.length - 1 ? 0 : `${settings.mobileParagraphGap}px`,
-                textIndent: settings.textIndent ? '2em' : '0',
-                textAlign: 'justify',
-                wordBreak: 'break-word',
-                overflowWrap: 'anywhere',
-                orphans: 1,
-                widows: 1,
-              }}
-            >
-              {text}
-              {options.isPrimary && idx === paragraphs.length - 1 && (
-                <span
-                  ref={sentinelRef}
-                  aria-hidden="true"
-                  style={{
-                    display: 'inline-block',
-                    width: 0,
-                    height: 0,
-                    overflow: 'hidden',
-                    verticalAlign: 'baseline',
-                  }}
-                />
-              )}
-            </p>
-          ))
+          paragraphs.map((rawText, idx) => {
+            const text = stripLeadingParagraphSpaces(rawText);
+            const shouldIndent =
+              settings.textIndent && !(settings.mobileSkipFirstIndent && idx === 0);
+            return (
+              <p
+                key={idx}
+                data-line-block="true"
+                style={{
+                  marginTop: 0,
+                  marginBottom:
+                    idx === paragraphs.length - 1 ? 0 : `${settings.mobileParagraphGap}px`,
+                  textIndent: shouldIndent ? '2em' : '0',
+                  textAlign: 'justify',
+                  wordBreak: 'break-word',
+                  overflowWrap: 'anywhere',
+                  orphans: 1,
+                  widows: 1,
+                }}
+              >
+                {text}
+                {options.isPrimary && idx === paragraphs.length - 1 && (
+                  <span
+                    ref={sentinelRef}
+                    aria-hidden="true"
+                    style={{
+                      display: 'inline-block',
+                      width: 0,
+                      height: 0,
+                      overflow: 'hidden',
+                      verticalAlign: 'baseline',
+                    }}
+                  />
+                )}
+              </p>
+            );
+          })
         ) : (
           <p
             data-line-block="true"
@@ -1531,54 +1528,134 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     );
   };
 
-  // Determine cover mode dual-layer geometry
-  const coverLayerState = useMemo(() => {
-    if (mode !== 'cover' || !currentChapter) return null;
+  // Unified dual-frame geometry for BOTH 'slide' (ViewPager) and 'cover' modes
+  const frameState = useMemo(() => {
+    if ((mode !== 'cover' && mode !== 'slide') || !currentChapter) return null;
     const vpW = Math.max(1, viewportSize.width);
 
-    if (coverTransition) {
-      const { direction, targetX, animate, commit } = coverTransition;
-      const topPageIdx = direction === 'next' ? pageIndex : Math.max(0, pageIndex - 1);
-      const underPageIdx =
-        direction === 'next' ? Math.min(totalPages - 1, pageIndex + 1) : pageIndex;
+    if (pageTransition) {
+      const { direction, phase, commit } = pageTransition;
+      const isNext = direction === 'next';
+      const hasAdj = isNext ? pageIndex + 1 < totalPages : pageIndex > 0;
+      const animate = phase === 'animating';
+
+      if (mode === 'slide') {
+        const primaryX =
+          phase === 'init'
+            ? 0
+            : commit
+              ? isNext
+                ? -vpW
+                : vpW
+              : 0;
+        const dupX = isNext ? vpW + primaryX : -vpW + primaryX;
+        return {
+          showDup: hasAdj,
+          primaryPageIdx: pageIndex,
+          dupPageIdx: isNext ? Math.min(totalPages - 1, pageIndex + 1) : Math.max(0, pageIndex - 1),
+          primaryZ: 10,
+          dupZ: 5,
+          primaryX,
+          dupX,
+          animatePrimary: animate,
+          animateDup: animate,
+          primaryShadow: false,
+          dupShadow: false,
+          primaryHidden: false,
+          dupHidden: false,
+        };
+      }
+
+      // mode === 'cover'
+      const primaryIsTop = isNext;
+      const topTargetX = isNext
+        ? phase === 'init'
+          ? 0
+          : commit
+            ? -vpW
+            : 0
+        : phase === 'init'
+          ? -vpW
+          : commit
+            ? 0
+            : -vpW;
       return {
-        topPageIdx,
-        underPageIdx,
-        topTranslateX: targetX,
-        animateTop: animate,
-        primaryIsTop: direction === 'next',
-        showUnder: direction === 'next' ? pageIndex + 1 < totalPages : pageIndex > 0,
-        commit,
+        showDup: hasAdj,
+        primaryPageIdx: pageIndex,
+        dupPageIdx: isNext ? Math.min(totalPages - 1, pageIndex + 1) : Math.max(0, pageIndex - 1),
+        primaryZ: primaryIsTop ? 10 : 0,
+        dupZ: primaryIsTop ? 0 : 10,
+        primaryX: primaryIsTop ? topTargetX : 0,
+        dupX: primaryIsTop ? 0 : topTargetX,
+        animatePrimary: primaryIsTop && animate,
+        animateDup: !primaryIsTop && animate,
+        primaryShadow: primaryIsTop,
+        dupShadow: !primaryIsTop,
+        primaryHidden: !primaryIsTop,
+        dupHidden: primaryIsTop,
       };
     }
 
-    if (isDragging) {
+    if (isDragging && Math.abs(dragX) > 0.5) {
+      if (mode === 'slide') {
+        const isNext = dragX < 0;
+        const hasAdj = isNext ? pageIndex + 1 < totalPages : pageIndex > 0;
+        return {
+          showDup: hasAdj,
+          primaryPageIdx: pageIndex,
+          dupPageIdx: isNext ? pageIndex + 1 : pageIndex - 1,
+          primaryZ: 10,
+          dupZ: 5,
+          primaryX: dragX,
+          dupX: isNext ? vpW + dragX : -vpW + dragX,
+          animatePrimary: false,
+          animateDup: false,
+          primaryShadow: false,
+          dupShadow: false,
+          primaryHidden: false,
+          dupHidden: false,
+        };
+      }
+
+      // mode === 'cover'
       if (dragX < 0 && pageIndex < totalPages - 1) {
         return {
-          topPageIdx: pageIndex,
-          underPageIdx: pageIndex + 1,
-          topTranslateX: Math.max(-vpW, dragX),
-          animateTop: false,
-          primaryIsTop: true,
-          showUnder: true,
-          commit: false,
+          showDup: true,
+          primaryPageIdx: pageIndex,
+          dupPageIdx: pageIndex + 1,
+          primaryZ: 10,
+          dupZ: 0,
+          primaryX: Math.max(-vpW, dragX),
+          dupX: 0,
+          animatePrimary: false,
+          animateDup: false,
+          primaryShadow: true,
+          dupShadow: false,
+          primaryHidden: false,
+          dupHidden: true,
         };
       }
       if (dragX > 0 && pageIndex > 0) {
         return {
-          topPageIdx: pageIndex - 1,
-          underPageIdx: pageIndex,
-          topTranslateX: Math.min(0, -vpW + dragX),
-          animateTop: false,
-          primaryIsTop: false,
-          showUnder: true,
-          commit: false,
+          showDup: true,
+          primaryPageIdx: pageIndex,
+          dupPageIdx: pageIndex - 1,
+          primaryZ: 0,
+          dupZ: 10,
+          primaryX: 0,
+          dupX: Math.min(0, -vpW + dragX),
+          animatePrimary: false,
+          animateDup: false,
+          primaryShadow: false,
+          dupShadow: true,
+          primaryHidden: true,
+          dupHidden: false,
         };
       }
     }
 
     return null;
-  }, [mode, currentChapter, viewportSize.width, coverTransition, isDragging, dragX, pageIndex, totalPages]);
+  }, [mode, currentChapter, viewportSize.width, pageTransition, isDragging, dragX, pageIndex, totalPages]);
 
   const handleRetry = () => {
     if (chapters.length === 0 && activeBookId) {
@@ -1659,18 +1736,6 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
       </div>
     </div>
   );
-
-  const primaryIsTop = coverLayerState ? coverLayerState.primaryIsTop : true;
-  const coverPrimaryPageIdx = coverLayerState
-    ? primaryIsTop
-      ? coverLayerState.topPageIdx
-      : coverLayerState.underPageIdx
-    : pageIndex;
-  const coverDupPageIdx = coverLayerState
-    ? primaryIsTop
-      ? coverLayerState.underPageIdx
-      : coverLayerState.topPageIdx
-    : pageIndex;
 
   const displayChapterTitle =
     currentChapter?.title ?? chapters[activeChapterIndex]?.title ?? activeBook?.title ?? '阅读';
@@ -1785,22 +1850,27 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
                       </div>
                     )}
                     {ch.paragraphs.length > 0 ? (
-                      ch.paragraphs.map((text, idx) => (
-                        <p
-                          key={idx}
-                          data-line-block="true"
-                          style={{
-                            marginTop: 0,
-                            marginBottom: `${settings.mobileParagraphGap}px`,
-                            textIndent: settings.textIndent ? '2em' : '0',
-                            textAlign: 'justify',
-                            wordBreak: 'break-word',
-                            overflowWrap: 'anywhere',
-                          }}
-                        >
-                          {text}
-                        </p>
-                      ))
+                      ch.paragraphs.map((rawText, idx) => {
+                        const text = stripLeadingParagraphSpaces(rawText);
+                        const shouldIndent =
+                          settings.textIndent && !(settings.mobileSkipFirstIndent && idx === 0);
+                        return (
+                          <p
+                            key={idx}
+                            data-line-block="true"
+                            style={{
+                              marginTop: 0,
+                              marginBottom: `${settings.mobileParagraphGap}px`,
+                              textIndent: shouldIndent ? '2em' : '0',
+                              textAlign: 'justify',
+                              wordBreak: 'break-word',
+                              overflowWrap: 'anywhere',
+                            }}
+                          >
+                            {text}
+                          </p>
+                        );
+                      })
                     ) : (
                       <p data-line-block="true" style={{ color: theme.secondary }}>
                         （本章暂无正文内容）
@@ -1866,69 +1936,60 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
           style={{ touchAction: 'none' }}
         >
           {currentChapter ? (
-            mode === 'cover' ? (
+            mode === 'cover' || mode === 'slide' ? (
               <>
-                {/* Secondary adjacent page clone (mounted only during drag/turn animation, opposite z-index) */}
-                {coverLayerState && coverLayerState.showUnder && (
+                {/* Secondary adjacent full-viewport page frame (only mounted during drag/turn animation) */}
+                {frameState && frameState.showDup && (
                   <div
-                    key="cover-dup"
+                    key="page-dup"
                     className="absolute inset-0 overflow-hidden pointer-events-none"
                     style={{
-                      zIndex: primaryIsTop ? 0 : 10,
+                      zIndex: frameState.dupZ,
                       backgroundColor: theme.bg,
-                      boxShadow: !primaryIsTop ? COVER_SHADOW : 'none',
-                      transform: !primaryIsTop
-                        ? `translate3d(${coverLayerState.topTranslateX}px, 0, 0)`
-                        : 'translate3d(0, 0, 0)',
-                      transition:
-                        !primaryIsTop && coverLayerState.animateTop
-                          ? `transform ${SLIDE_TRANSITION_MS}ms ${SLIDE_EASING}`
-                          : 'none',
-                      willChange: 'transform',
+                      boxShadow: frameState.dupShadow ? COVER_SHADOW : 'none',
+                      transform: `translate3d(${frameState.dupX}px, 0, 0)`,
+                      transition: frameState.animateDup
+                        ? `transform ${SLIDE_TRANSITION_MS}ms ${SLIDE_EASING}`
+                        : 'none',
                     }}
-                    aria-hidden={primaryIsTop}
+                    aria-hidden={frameState.dupHidden}
                   >
-                    {renderMultiColumnChapter(currentChapter, coverDupPageIdx, {
+                    {renderMultiColumnChapter(currentChapter, frameState.dupPageIdx, {
                       isPrimary: false,
                     })}
                   </div>
                 )}
 
-                {/* Permanently mounted primary layer — toggles z-index & transform without remounting */}
+                {/* Permanently mounted full-viewport primary page frame (zero transform on multi-column child) */}
                 <div
-                  key="cover-primary"
+                  key="page-primary"
                   className="absolute inset-0 overflow-hidden pointer-events-none"
                   style={{
-                    zIndex: primaryIsTop ? 10 : 0,
+                    zIndex: frameState ? frameState.primaryZ : 10,
                     backgroundColor: theme.bg,
-                    boxShadow:
-                      primaryIsTop && (coverLayerState || (isDragging && Math.abs(dragX) > 0.5))
-                        ? COVER_SHADOW
-                        : 'none',
-                    transform: coverLayerState
-                      ? primaryIsTop
-                        ? `translate3d(${coverLayerState.topTranslateX}px, 0, 0)`
-                        : 'translate3d(0, 0, 0)'
-                      : `translate3d(${dragX}px, 0, 0)`,
-                    transition:
-                      coverLayerState && primaryIsTop && coverLayerState.animateTop
-                        ? `transform ${SLIDE_TRANSITION_MS}ms ${SLIDE_EASING}`
-                        : 'none',
-                    willChange: 'transform',
+                    boxShadow: frameState?.primaryShadow ? COVER_SHADOW : 'none',
+                    transform: `translate3d(${frameState ? frameState.primaryX : 0}px, 0, 0)`,
+                    transition: frameState?.animatePrimary
+                      ? `transform ${SLIDE_TRANSITION_MS}ms ${SLIDE_EASING}`
+                      : 'none',
                   }}
-                  aria-hidden={!primaryIsTop}
+                  aria-hidden={frameState ? frameState.primaryHidden : false}
                 >
-                  {renderMultiColumnChapter(currentChapter, coverPrimaryPageIdx, {
-                    isPrimary: true,
-                  })}
+                  {renderMultiColumnChapter(
+                    currentChapter,
+                    frameState ? frameState.primaryPageIdx : pageIndex,
+                    { isPrimary: true },
+                  )}
                 </div>
               </>
             ) : (
-              renderMultiColumnChapter(currentChapter, pageIndex, {
-                isPrimary: true,
-                extraOffsetX: mode === 'slide' ? dragX : 0,
-                animateSlide: mode === 'slide' && slideAnimate && !isDragging,
-              })
+              <div
+                key="page-primary"
+                className="absolute inset-0 overflow-hidden pointer-events-none"
+                style={{ backgroundColor: theme.bg }}
+              >
+                {renderMultiColumnChapter(currentChapter, pageIndex, { isPrimary: true })}
+              </div>
             )
           ) : null}
 

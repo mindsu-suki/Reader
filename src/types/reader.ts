@@ -176,6 +176,7 @@ export interface AppSettings {
   mobilePaddingX: number;
   mobileBrightness: number;
   mobileKeepScreenOn: boolean;
+  mobileSkipFirstIndent: boolean;
   enableBuiltinAdClean: boolean;
   customCleanRules: CleanRule[];
   chapterRegex: string;

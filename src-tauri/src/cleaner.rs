@@ -40,7 +40,8 @@ static BUILTIN_AD_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
 static ZERO_WIDTH_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[\u{200B}\u{200E}\u{200F}\u{FEFF}\u{00AD}\u{2060}]").unwrap());
 
-static MULTI_SPACE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t\u{00A0}\u{3000}]+").unwrap());
+static MULTI_SPACE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"[ \t\u{00A0}\u{2000}-\u{200A}\u{202F}\u{205F}\u{3000}]+").unwrap());
 
 pub struct CleanOutput {
     pub paragraphs: Vec<String>,
