@@ -164,7 +164,12 @@ interface ReaderStore {
   syncBookMemory: (
     bookId: string,
     chapterIndices: number[],
-    options?: { force?: boolean; silent?: boolean; fetchUncached?: boolean },
+    options?: {
+      force?: boolean;
+      silent?: boolean;
+      fetchUncached?: boolean;
+      onError?: (message: string) => void;
+    },
   ) => Promise<AiMemorySyncResult | null>;
   clearBookMemory: (bookId: string) => Promise<void>;
   clearAllAiCache: () => Promise<void>;
@@ -1480,8 +1485,10 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       }
       return res;
     } catch (err) {
+      const msg = String(err);
+      options?.onError?.(msg);
       if (!options?.silent) {
-        get().notify(`记忆同步失败: ${String(err)}`, 'error');
+        get().notify(`记忆同步失败: ${msg}`, 'error');
       } else {
         console.debug('[ai] silent syncBookMemory failed:', err);
       }

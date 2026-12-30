@@ -40,6 +40,12 @@ import {
 } from '../../utils/aiHelpers';
 import { computeAutoPageSchedule, describeAutoReadMode } from '../../utils/autoRead';
 import {
+  BURN_IN_PRESETS,
+  describeBurnInProtection,
+  getBurnInPresetPatch,
+} from '../../utils/burnInProtection';
+import { PixelRefreshOverlay } from '../../components/common/PixelRefreshOverlay';
+import {
   MOBILE_READING_THEMES,
   getAppChromeColors,
   getMobileTheme,
@@ -52,12 +58,13 @@ export interface MobileProfileViewProps {
   backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }
 
-type ProfileSubPage = 'ai' | 'reading' | 'autoread' | 'cleaner' | 'advanced';
+type ProfileSubPage = 'ai' | 'reading' | 'autoread' | 'oled' | 'cleaner' | 'advanced';
 
 const SUB_PAGE_TITLES: Record<ProfileSubPage, string> = {
   ai: 'AI 伴读与网关设置',
   reading: '阅读外观与翻页',
   autoread: '自动阅读策略',
+  oled: 'OLED 防烧屏保护',
   cleaner: '正文去广告净化',
   advanced: '网络、分章正则与导出',
 };
@@ -168,6 +175,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
   // Navigation state: null = root hub; otherwise dedicated full-screen slide-over sub-page
   const [activeSubPage, setActiveSubPage] = useState<ProfileSubPage | null>(null);
   const [subPageEntered, setSubPageEntered] = useState(false);
+  const [pixelRefreshOpen, setPixelRefreshOpen] = useState(false);
 
   // AI settings drafts
   const [aiBaseUrlDraft, setAiBaseUrlDraft] = useState(settings.aiBaseUrl);
@@ -398,14 +406,18 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
     [refreshAiUsage],
   );
 
-  // Android hardware Back handler for layered sheets / inline confirm / active sub-page
+  // Android hardware Back handler for pixel refresh / layered sheets / inline confirm / active sub-page
   useEffect(() => {
     if (!backHandlerRef) return;
-    if (!activeSubPage) {
+    if (!activeSubPage && !pixelRefreshOpen) {
       backHandlerRef.current = null;
       return;
     }
     backHandlerRef.current = () => {
+      if (pixelRefreshOpen) {
+        setPixelRefreshOpen(false);
+        return true;
+      }
       if (modelPickerTarget !== null) {
         setModelPickerTarget(null);
         return true;
@@ -418,13 +430,24 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
         setConfirmClearCache(false);
         return true;
       }
-      closeSubPage();
-      return true;
+      if (activeSubPage) {
+        closeSubPage();
+        return true;
+      }
+      return false;
     };
     return () => {
       backHandlerRef.current = null;
     };
-  }, [backHandlerRef, activeSubPage, modelPickerTarget, presetPickerOpen, confirmClearCache, closeSubPage]);
+  }, [
+    backHandlerRef,
+    activeSubPage,
+    pixelRefreshOpen,
+    modelPickerTarget,
+    presetPickerOpen,
+    confirmClearCache,
+    closeSubPage,
+  ]);
 
   // Derived summaries for clean hub rows
   const currentTheme = getMobileTheme(settings.mobileThemeId);
@@ -497,6 +520,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
 
   const readingRowSubtitle = `${currentTheme.shortName} · ${pageTurnLabel} · ${settings.mobileFontSize}px · ${indentLabel}`;
   const autoReadRowSubtitle = describeAutoReadMode(settings);
+  const oledRowSubtitle = describeBurnInProtection(settings);
   const cleanerRowSubtitle = `${settings.enableBuiltinAdClean ? '内置净化已开' : '内置净化已关'} · ${settings.customCleanRules.length} 条自定义规则`;
   const advancedRowSubtitle = `${settings.proxyUrl ? '已配置代理' : '网络直连'}${
     activeBook ? ` · 可导出《${activeBook.title}》` : ''
@@ -955,7 +979,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                     className="text-[10.5px] font-mono font-semibold px-1.5 py-0.5 rounded-full shrink-0"
                     style={{ backgroundColor: c.input, color: c.secondary }}
                   >
-                    v4.4.1
+                    v4.4.2
                   </span>
                 </div>
                 <p className="text-[12px] mt-0.5 truncate" style={{ color: c.muted }}>
@@ -1050,6 +1074,20 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
               onClick={() => openSubPage('autoread')}
             />
             <ProfileNavRow
+              icon={<Shield className="w-[18px] h-[18px]" />}
+              iconBg={isDark ? 'rgba(244, 114, 182, 0.16)' : 'rgba(236, 72, 153, 0.12)'}
+              iconColor={isDark ? '#F472B6' : '#DB2777'}
+              title="OLED 防烧屏保护"
+              subtitle={oledRowSubtitle}
+              badgeText={settings.mobileBurnInEnabled ? '已开启' : '已关闭'}
+              badgeTone={settings.mobileBurnInEnabled ? 'ok' : 'muted'}
+              borderColor={c.border}
+              textColor={c.text}
+              mutedColor={c.muted}
+              inputBg={c.input}
+              onClick={() => openSubPage('oled')}
+            />
+            <ProfileNavRow
               icon={<Filter className="w-[18px] h-[18px]" />}
               iconBg={isDark ? 'rgba(52, 211, 153, 0.16)' : 'rgba(16, 185, 129, 0.12)'}
               iconColor={isDark ? '#34D399' : '#059669'}
@@ -1096,7 +1134,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
           <span className="truncate font-mono min-w-0" title={dataDir}>
             {dataDir ? `数据目录：${dataDir}` : '本地存储已就绪'}
           </span>
-          <span className="shrink-0 font-mono whitespace-nowrap">v4.4.1</span>
+          <span className="shrink-0 font-mono whitespace-nowrap">v4.4.2</span>
         </footer>
       </div>
 
@@ -2438,6 +2476,291 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
               </section>
             )}
 
+            {/* ================= Sub-Page: OLED 防烧屏保护 ================= */}
+            {activeSubPage === 'oled' && (
+              <>
+                <section
+                  className="rounded-2xl border px-4 py-1"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
+                >
+                  <MobileToggleRow
+                    label="启用 OLED 防烧屏保护"
+                    subtitle={oledRowSubtitle}
+                    checked={settings.mobileBurnInEnabled}
+                    isDark={isDark}
+                    accent={c.accent}
+                    borderColor={c.border}
+                    textColor={c.text}
+                    subtitleColor={c.muted}
+                    onChange={(v) => void updateSettings({ mobileBurnInEnabled: v })}
+                  />
+                </section>
+
+                <section
+                  className="rounded-2xl border p-4 space-y-3"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
+                >
+                  <div className="text-[13.5px] font-semibold" style={{ color: c.text }}>
+                    保护档位预设
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {BURN_IN_PRESETS.map((preset) => {
+                      const active =
+                        settings.mobileBurnInEnabled && settings.mobileBurnInPreset === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => void updateSettings(getBurnInPresetPatch(preset.id))}
+                          className="min-h-[60px] px-2 py-2.5 rounded-xl border text-center flex flex-col items-center justify-center gap-1 transition-colors"
+                          style={{
+                            backgroundColor: active ? c.accentSoft : c.input,
+                            borderColor: active ? c.accent : c.border,
+                            color: active ? c.accent : c.text,
+                          }}
+                        >
+                          <span className="text-[12.5px] font-semibold leading-tight">
+                            {preset.label}
+                          </span>
+                          <span
+                            className="text-[10px] leading-tight"
+                            style={{ color: active ? c.accent : c.muted }}
+                          >
+                            {preset.desc}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                <section
+                  className="rounded-2xl border p-4 space-y-3"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
+                >
+                  <MobileToggleRow
+                    label="像素微偏移"
+                    subtitle="按 16 点零均值轨道缓慢微移正文与状态栏，均衡子像素发光"
+                    checked={settings.mobileBurnInPixelShift}
+                    isDark={isDark}
+                    accent={c.accent}
+                    borderColor={c.border}
+                    textColor={c.text}
+                    subtitleColor={c.muted}
+                    onChange={(v) =>
+                      void updateSettings({
+                        mobileBurnInPixelShift: v,
+                        mobileBurnInPreset: 'custom',
+                      })
+                    }
+                  />
+                  {settings.mobileBurnInPixelShift && (
+                    <div className="pt-2 border-t space-y-3" style={{ borderColor: c.border }}>
+                      <MobileRangeRow
+                        label="偏移幅度"
+                        value={settings.mobileBurnInShiftAmplitudePx}
+                        suffix="px"
+                        min={1}
+                        max={8}
+                        step={1}
+                        accent={c.accent}
+                        labelColor={c.secondary}
+                        valueColor={c.text}
+                        onChange={(v) =>
+                          void updateSettings(
+                            {
+                              mobileBurnInShiftAmplitudePx: v,
+                              mobileBurnInPreset: 'custom',
+                            },
+                            { debounce: true },
+                          )
+                        }
+                      />
+                      <MobileRangeRow
+                        label="移动周期"
+                        value={Math.min(180, settings.mobileBurnInShiftIntervalSec)}
+                        suffix="s"
+                        min={15}
+                        max={180}
+                        step={15}
+                        accent={c.accent}
+                        labelColor={c.secondary}
+                        valueColor={c.text}
+                        onChange={(v) =>
+                          void updateSettings(
+                            {
+                              mobileBurnInShiftIntervalSec: v,
+                              mobileBurnInPreset: 'custom',
+                            },
+                            { debounce: true },
+                          )
+                        }
+                      />
+                    </div>
+                  )}
+                </section>
+
+                <section
+                  className="rounded-2xl border p-4 space-y-3"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
+                >
+                  <MobileToggleRow
+                    label="沉浸全屏"
+                    subtitle="阅读时隐藏 Android 系统状态栏与底部导航条（边缘滑动可呼出）"
+                    checked={settings.mobileBurnInImmersive}
+                    isDark={isDark}
+                    accent={c.accent}
+                    borderColor={c.border}
+                    textColor={c.text}
+                    subtitleColor={c.muted}
+                    onChange={(v) =>
+                      void updateSettings({
+                        mobileBurnInImmersive: v,
+                        mobileBurnInPreset: 'custom',
+                      })
+                    }
+                  />
+                  <div className="pt-2 border-t space-y-2" style={{ borderColor: c.border }}>
+                    <div className="text-[12.5px]" style={{ color: c.secondary }}>
+                      阅读页眉 / 页脚状态栏
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(
+                        [
+                          { label: '常规显示', hide: false, dim: false },
+                          { label: '自动淡化', hide: false, dim: true },
+                          { label: '完全隐藏', hide: true, dim: true },
+                        ] as const
+                      ).map((opt) => {
+                        const active = settings.mobileBurnInHideStatusBar
+                          ? opt.hide
+                          : !opt.hide && settings.mobileBurnInDimChrome === opt.dim;
+                        return (
+                          <button
+                            key={opt.label}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() =>
+                              void updateSettings({
+                                mobileBurnInHideStatusBar: opt.hide,
+                                mobileBurnInDimChrome: opt.dim,
+                                mobileBurnInPreset: 'custom',
+                              })
+                            }
+                            className="min-h-[40px] rounded-xl text-[12px] font-medium border transition-colors"
+                            style={{
+                              backgroundColor: active ? c.accentSoft : c.input,
+                              borderColor: active ? c.accent : c.border,
+                              color: active ? c.accent : c.text,
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </section>
+
+                <section
+                  className="rounded-2xl border p-4 space-y-3"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
+                >
+                  <MobileToggleRow
+                    label="静止自动降亮与释放常亮锁"
+                    subtitle="阅读无操作超时后自动压暗屏幕并释放常亮锁，防止睡着整晚常亮"
+                    checked={settings.mobileBurnInIdleDimEnabled}
+                    isDark={isDark}
+                    accent={c.accent}
+                    borderColor={c.border}
+                    textColor={c.text}
+                    subtitleColor={c.muted}
+                    onChange={(v) =>
+                      void updateSettings({
+                        mobileBurnInIdleDimEnabled: v,
+                        mobileBurnInPreset: 'custom',
+                      })
+                    }
+                  />
+                  {settings.mobileBurnInIdleDimEnabled && (
+                    <div className="pt-2 border-t space-y-3" style={{ borderColor: c.border }}>
+                      <MobileRangeRow
+                        label="静止超时"
+                        value={Math.min(15, settings.mobileBurnInIdleMinutes)}
+                        suffix=" 分钟"
+                        min={1}
+                        max={15}
+                        step={1}
+                        accent={c.accent}
+                        labelColor={c.secondary}
+                        valueColor={c.text}
+                        onChange={(v) =>
+                          void updateSettings(
+                            {
+                              mobileBurnInIdleMinutes: v,
+                              mobileBurnInPreset: 'custom',
+                            },
+                            { debounce: true },
+                          )
+                        }
+                      />
+                      <MobileRangeRow
+                        label="遮罩深度"
+                        value={Math.round(
+                          Math.max(0.4, Math.min(0.9, settings.mobileBurnInIdleDimOpacity)) * 100,
+                        )}
+                        suffix="%"
+                        min={40}
+                        max={90}
+                        step={5}
+                        accent={c.accent}
+                        labelColor={c.secondary}
+                        valueColor={c.text}
+                        onChange={(v) =>
+                          void updateSettings(
+                            {
+                              mobileBurnInIdleDimOpacity: Number((v / 100).toFixed(2)),
+                              mobileBurnInPreset: 'custom',
+                            },
+                            { debounce: true },
+                          )
+                        }
+                      />
+                    </div>
+                  )}
+                  <div className="pt-2 border-t" style={{ borderColor: c.border }}>
+                    <MobileToggleRow
+                      label="OLED 柔和峰值对比度"
+                      subtitle="轻度柔化高对比高光文字，减缓长期阅读子像素衰减"
+                      checked={settings.mobileBurnInOledSoftContrast}
+                      isDark={isDark}
+                      accent={c.accent}
+                      borderColor={c.border}
+                      textColor={c.text}
+                      subtitleColor={c.muted}
+                      onChange={(v) =>
+                        void updateSettings({
+                          mobileBurnInOledSoftContrast: v,
+                          mobileBurnInPreset: 'custom',
+                        })
+                      }
+                    />
+                  </div>
+                </section>
+
+                <button
+                  type="button"
+                  onClick={() => setPixelRefreshOpen(true)}
+                  className="w-full min-h-[48px] px-4 rounded-2xl text-[14px] font-semibold text-white flex items-center justify-center gap-2 active:opacity-85 transition-opacity"
+                  style={{ backgroundColor: c.accent }}
+                >
+                  <Shield className="w-4 h-4" />
+                  <span>启动像素养护 / 残影舒缓（30s）</span>
+                </button>
+              </>
+            )}
+
             {/* ================= Sub-Page 5: 网络、分章正则与导出 ================= */}
             {activeSubPage === 'advanced' && (
               <>
@@ -2863,6 +3186,14 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
           </div>
         </div>
       </MobileSheet>
+
+      <PixelRefreshOverlay
+        open={pixelRefreshOpen}
+        onClose={(done) => {
+          setPixelRefreshOpen(false);
+          if (done) notify('OLED 像素养护已完成', 'success');
+        }}
+      />
     </div>
   );
 };

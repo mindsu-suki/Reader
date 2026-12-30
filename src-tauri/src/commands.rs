@@ -23,7 +23,7 @@ use crate::ai::client::{
 };
 use crate::ai::memory::{
     build_memory_context, filter_memory_for_chapter, recap_recent_chapters,
-    summarize_single_chapter, sync_chapters_batch, MemoryClearGuard,
+    summarize_single_chapter, sync_chapters_batch_with_progress, MemoryClearGuard,
 };
 use crate::ai::rag::{load_local_chapter, search_book_bm25};
 use crate::ai::source_gen::generate_source_rules;
@@ -1716,6 +1716,7 @@ pub fn ai_get_book_memory(
 
 #[tauri::command]
 pub async fn ai_sync_book_memory(
+    app: AppHandle,
     book_id: String,
     chapter_indices: Vec<usize>,
     force: bool,
@@ -1784,7 +1785,35 @@ pub async fn ai_sync_book_memory(
         }
     }
 
-    sync_chapters_batch(
+    let last_emit = Arc::new(Mutex::new(
+        std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(250))
+            .unwrap_or_else(std::time::Instant::now),
+    ));
+    let app_for_emit = app.clone();
+    let bid_for_emit = book_id.clone();
+    let progress_cb: Arc<dyn Fn(usize) + Send + Sync> = Arc::new(move |chars: usize| {
+        let should_emit = {
+            let mut guard = lock_unpoisoned(&last_emit);
+            if guard.elapsed() >= std::time::Duration::from_millis(200) {
+                *guard = std::time::Instant::now();
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            let _ = app_for_emit.emit(
+                "ai:memory-stream-progress",
+                serde_json::json!({
+                    "bookId": bid_for_emit,
+                    "receivedChars": chars,
+                }),
+            );
+        }
+    });
+
+    sync_chapters_batch_with_progress(
         &state.storage,
         &settings,
         &book_id,
@@ -1792,6 +1821,7 @@ pub async fn ai_sync_book_memory(
         chapter_indices,
         force,
         Some(clear_guard),
+        Some(progress_cb),
     )
     .await
 }

@@ -6,6 +6,8 @@ export type AutoPageMode = 'fixed' | 'chars' | 'lines';
 
 export type MobilePageTurnMode = 'slide' | 'cover' | 'scroll' | 'none';
 
+export type BurnInPreset = 'gentle' | 'balanced' | 'strong' | 'custom';
+
 export interface Bookmark {
   id: string;
   chapterIndex: number;
@@ -177,6 +179,18 @@ export interface AppSettings {
   mobileBrightness: number;
   mobileKeepScreenOn: boolean;
   mobileSkipFirstIndent: boolean;
+  mobileBurnInEnabled: boolean;
+  mobileBurnInPreset: BurnInPreset;
+  mobileBurnInPixelShift: boolean;
+  mobileBurnInShiftIntervalSec: number;
+  mobileBurnInShiftAmplitudePx: number;
+  mobileBurnInHideStatusBar: boolean;
+  mobileBurnInDimChrome: boolean;
+  mobileBurnInImmersive: boolean;
+  mobileBurnInIdleDimEnabled: boolean;
+  mobileBurnInIdleMinutes: number;
+  mobileBurnInIdleDimOpacity: number;
+  mobileBurnInOledSoftContrast: boolean;
   enableBuiltinAdClean: boolean;
   customCleanRules: CleanRule[];
   chapterRegex: string;

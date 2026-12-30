@@ -143,13 +143,37 @@ jobs:
           patched = f"""{pkg_line}
 
           import android.os.Bundle
+          import android.webkit.JavascriptInterface
           import android.webkit.WebView
           import androidx.activity.OnBackPressedCallback
           import androidx.activity.enableEdgeToEdge
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
 
           class MainActivity : TauriActivity() {{
             private var appWebView: WebView? = null
             private var backCallback: OnBackPressedCallback? = null
+            private var immersiveEnabled: Boolean = false
+
+            private fun applyImmersiveMode(enabled: Boolean) {{
+              immersiveEnabled = enabled
+              val controller = WindowCompat.getInsetsController(window, window.decorView)
+              controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+              if (enabled) {{
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+              }} else {{
+                controller.show(WindowInsetsCompat.Type.systemBars())
+              }}
+            }}
+
+            private inner class ReaderAndroidBridge {{
+              @JavascriptInterface
+              fun setImmersive(enabled: Boolean) {{
+                runOnUiThread {{ applyImmersiveMode(enabled) }}
+              }}
+            }}
 
             private fun installBackHandler() {{
               backCallback?.remove()
@@ -183,8 +207,16 @@ jobs:
             override fun onWebViewCreate(webView: WebView) {{
               super.onWebViewCreate(webView)
               appWebView = webView
+              webView.addJavascriptInterface(ReaderAndroidBridge(), "ReaderAndroid")
               // Re-register on top of OnBackPressedDispatcher LIFO stack above WryActivity
               installBackHandler()
+            }}
+
+            override fun onWindowFocusChanged(hasFocus: Boolean) {{
+              super.onWindowFocusChanged(hasFocus)
+              if (hasFocus && immersiveEnabled) {{
+                applyImmersiveMode(true)
+              }}
             }}
           }}
           """

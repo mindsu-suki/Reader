@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::ai::client::{chat_completion, extract_json_block, truncate_chars};
+use crate::ai::client::{
+    chat_completion, chat_completion_stream_with_progress, extract_json_block, truncate_chars,
+    AI_STREAM_IDLE_TIMEOUT_SECS, AI_STREAM_TOTAL_TIMEOUT_SECS,
+};
 use crate::ai::rag::load_local_chapter;
 use crate::models::{
     AiChapterSummaryResult, AiChatTurn, AiMemorySyncResult, AiTextResult, AppSettings,
@@ -586,10 +589,11 @@ fn build_existing_entities_hint(memory: &BookAiMemory, max_chapter: usize) -> St
     parts.join("\n")
 }
 
-/// Sync up to multiple chapters into persistent `memory.json` (packing up to 5 chapters per LLM call).
+/// Sync up to multiple chapters into persistent `memory.json` (packing up to 5 chapters per LLM call)
+/// using SSE streaming so long multi-chapter batches do not trigger non-stream idle timeouts / HTTP 499.
 /// Respects `force = false` (skips already memorized chapters) and skips uncached online chapters.
 #[allow(clippy::too_many_arguments)]
-pub async fn sync_chapters_batch(
+pub async fn sync_chapters_batch_with_progress(
     storage: &Storage,
     settings: &AppSettings,
     book_id: &str,
@@ -597,6 +601,7 @@ pub async fn sync_chapters_batch(
     chapter_indices: Vec<usize>,
     force: bool,
     clear_guard: Option<MemoryClearGuard>,
+    on_stream_progress: Option<Arc<dyn Fn(usize) + Send + Sync>>,
 ) -> Result<AiMemorySyncResult, String> {
     let model = resolve_memory_model(settings);
     let mut unique_indices: Vec<usize> = chapter_indices;
@@ -708,20 +713,29 @@ pub async fn sync_chapters_batch(
         } else {
             0.2
         };
-        let (reply, usage) = chat_completion(
+        let max_tokens = if batch.len() > 1 { 4096 } else { 2400 };
+        let out = chat_completion_stream_with_progress(
             storage,
             &settings.ai_base_url,
             &settings.ai_api_key,
             &settings.proxy_url,
             &model,
             messages,
-            2400,
+            max_tokens,
             temperature,
             settings.ai_daily_call_limit,
             true,
+            AI_STREAM_IDLE_TIMEOUT_SECS,
+            AI_STREAM_TOTAL_TIMEOUT_SECS,
+            |chars| {
+                if let Some(cb) = &on_stream_progress {
+                    cb(chars);
+                }
+            },
         )
         .await?;
-        latest_usage = usage;
+        let reply = out.text;
+        latest_usage = out.usage;
 
         if clear_guard.as_ref().is_some_and(|g| g.is_cleared()) {
             let fresh_mem = storage.load_book_ai_memory(book_id);
@@ -772,6 +786,29 @@ pub async fn sync_chapters_batch(
         memory,
         usage: latest_usage,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_chapters_batch(
+    storage: &Storage,
+    settings: &AppSettings,
+    book_id: &str,
+    is_demo: bool,
+    chapter_indices: Vec<usize>,
+    force: bool,
+    clear_guard: Option<MemoryClearGuard>,
+) -> Result<AiMemorySyncResult, String> {
+    sync_chapters_batch_with_progress(
+        storage,
+        settings,
+        book_id,
+        is_demo,
+        chapter_indices,
+        force,
+        clear_guard,
+        None,
+    )
+    .await
 }
 
 /// Return cached summary (0 tokens!) when `!force`, otherwise generate and persist into `memory.json`.

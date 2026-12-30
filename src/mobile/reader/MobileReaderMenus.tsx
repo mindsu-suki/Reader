@@ -12,6 +12,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  Shield,
   SlidersHorizontal,
   Sparkles,
   Sun,
@@ -24,10 +25,15 @@ import { api, isTauriRuntime } from '../../services/api';
 import { AutoPageMode, MobilePageTurnMode, TextSearchHit } from '../../types/reader';
 import { isAiConfigured } from '../../utils/aiHelpers';
 import { computeAutoPageSchedule, describeAutoReadMode } from '../../utils/autoRead';
+import {
+  BURN_IN_PRESETS,
+  describeBurnInProtection,
+  getBurnInPresetPatch,
+} from '../../utils/burnInProtection';
 import { MOBILE_READING_THEMES, MobileReadingTheme } from '../mobileThemes';
 import { MobileSheet } from '../components/MobileSheet';
 
-export type ReaderOverlayKind = null | 'settings' | 'autoread' | 'search' | 'ai';
+export type ReaderOverlayKind = null | 'settings' | 'autoread' | 'search' | 'ai' | 'oled';
 
 export interface MobileReaderMenusProps {
   visible: boolean;
@@ -40,6 +46,8 @@ export interface MobileReaderMenusProps {
   onOpenAiMemory?: () => void;
   theme: MobileReadingTheme;
   currentPageMetrics: { visibleChars: number; visibleLines: number };
+  burnInShift?: { x: number; y: number };
+  onStartPixelRefresh?: () => void;
 }
 
 interface LineHeightPreset {
@@ -166,6 +174,8 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
   onOpenAiMemory,
   theme,
   currentPageMetrics,
+  burnInShift,
+  onStartPixelRefresh,
 }) => {
   const settings = useReaderStore((s) => s.settings);
   const books = useReaderStore((s) => s.books);
@@ -955,6 +965,403 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
               isDark={theme.isDark}
             />
           </div>
+
+          {/* OLED Burn-in Protection Quick Card */}
+          <div
+            className="rounded-2xl overflow-hidden border"
+            style={{ backgroundColor: subtleCardBg, borderColor: theme.border }}
+          >
+            <ToggleRow
+              label="OLED 防烧屏保护"
+              description={describeBurnInProtection(settings)}
+              checked={settings.mobileBurnInEnabled}
+              onChange={(val) => void updateSettings({ mobileBurnInEnabled: val })}
+              accentColor={theme.accent}
+              borderColor={theme.border}
+              textColor={theme.text}
+              secondaryColor={theme.secondary}
+              isDark={theme.isDark}
+            />
+            {settings.mobileBurnInEnabled && (
+              <div className="px-3.5 py-3 space-y-2.5">
+                <div className="grid grid-cols-3 gap-2">
+                  {BURN_IN_PRESETS.map((preset) => {
+                    const active = settings.mobileBurnInPreset === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => void updateSettings(getBurnInPresetPatch(preset.id))}
+                        className="min-h-[38px] px-2 rounded-xl text-xs font-medium border transition-colors active:opacity-80"
+                        style={{
+                          backgroundColor: active ? theme.accent : subtleBtnBg,
+                          borderColor: active ? theme.accent : 'transparent',
+                          color: active ? '#FFFFFF' : theme.text,
+                        }}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSetOverlay('oled')}
+                  className="w-full min-h-[40px] px-3 rounded-xl text-xs font-medium flex items-center justify-between border active:opacity-75 transition-opacity"
+                  style={{
+                    backgroundColor: theme.surface,
+                    borderColor: theme.border,
+                    color: theme.text,
+                  }}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Shield className="w-3.5 h-3.5" style={{ color: theme.accent }} />
+                    <span>详细设置与像素养护</span>
+                  </span>
+                  <ChevronRight className="w-4 h-4 opacity-60" />
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </MobileSheet>
+
+      {/* OLED Burn-in Protection Detail Bottom Sheet */}
+      <MobileSheet
+        open={activeOverlay === 'oled'}
+        onClose={() => onSetOverlay('settings')}
+        title="OLED 防烧屏保护"
+        maxHeightClass="max-h-[85vh]"
+        surfaceBg={theme.surface}
+        textColor={theme.text}
+        borderColor={theme.border}
+      >
+        <div className="px-4 py-3 space-y-4">
+          <div
+            className="rounded-2xl overflow-hidden border"
+            style={{ backgroundColor: subtleCardBg, borderColor: theme.border }}
+          >
+            <ToggleRow
+              label="启用 OLED 防烧屏保护"
+              description={describeBurnInProtection(settings)}
+              checked={settings.mobileBurnInEnabled}
+              onChange={(val) => void updateSettings({ mobileBurnInEnabled: val })}
+              accentColor={theme.accent}
+              borderColor={theme.border}
+              textColor={theme.text}
+              secondaryColor={theme.secondary}
+              isDark={theme.isDark}
+            />
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs" style={{ color: theme.secondary }}>
+              <span>保护档位预设</span>
+              {settings.mobileBurnInEnabled && settings.mobileBurnInPixelShift && (
+                <span className="font-mono tabular-nums text-[11px]" style={{ color: theme.accent }}>
+                  当前偏移 ({burnInShift?.x ?? 0}px, {burnInShift?.y ?? 0}px)
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {BURN_IN_PRESETS.map((preset) => {
+                const active =
+                  settings.mobileBurnInEnabled && settings.mobileBurnInPreset === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => void updateSettings(getBurnInPresetPatch(preset.id))}
+                    className="min-h-[58px] px-2 py-2 rounded-xl border text-center flex flex-col items-center justify-center gap-1 transition-colors active:opacity-80"
+                    style={{
+                      backgroundColor: active ? theme.accent : subtleCardBg,
+                      borderColor: active ? theme.accent : theme.border,
+                      color: active ? '#FFFFFF' : theme.text,
+                    }}
+                  >
+                    <span className="text-xs font-semibold leading-tight">{preset.label}</span>
+                    <span
+                      className="text-[10px] leading-tight"
+                      style={{ color: active ? 'rgba(255,255,255,0.85)' : theme.secondary }}
+                    >
+                      {preset.desc}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Pixel Shift */}
+          <div
+            className="rounded-2xl overflow-hidden border"
+            style={{ backgroundColor: subtleCardBg, borderColor: theme.border }}
+          >
+            <ToggleRow
+              label="像素微偏移"
+              description="按 16 点零均值轨道缓慢微移正文与状态栏"
+              checked={settings.mobileBurnInPixelShift}
+              onChange={(val) =>
+                void updateSettings({
+                  mobileBurnInPixelShift: val,
+                  mobileBurnInPreset: 'custom',
+                })
+              }
+              accentColor={theme.accent}
+              borderColor={theme.border}
+              textColor={theme.text}
+              secondaryColor={theme.secondary}
+              isDark={theme.isDark}
+            />
+            {settings.mobileBurnInPixelShift && (
+              <div className="px-3.5 py-3 space-y-3 border-t" style={{ borderColor: theme.border }}>
+                <div className="flex items-center gap-3">
+                  <span className="text-xs w-16 shrink-0" style={{ color: theme.secondary }}>
+                    偏移幅度
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="偏移幅度"
+                    min={1}
+                    max={8}
+                    step={1}
+                    value={settings.mobileBurnInShiftAmplitudePx}
+                    onChange={(e) =>
+                      void updateSettings(
+                        {
+                          mobileBurnInShiftAmplitudePx: Number(e.target.value),
+                          mobileBurnInPreset: 'custom',
+                        },
+                        { debounce: true },
+                      )
+                    }
+                    className="flex-1 min-w-0 h-8 cursor-pointer"
+                    style={{ accentColor: theme.accent }}
+                  />
+                  <span
+                    className="w-11 text-right text-xs tabular-nums shrink-0"
+                    style={{ color: theme.secondary }}
+                  >
+                    ±{settings.mobileBurnInShiftAmplitudePx}px
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <span className="text-xs w-16 shrink-0" style={{ color: theme.secondary }}>
+                    移动周期
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="移动周期"
+                    min={15}
+                    max={180}
+                    step={15}
+                    value={Math.min(180, settings.mobileBurnInShiftIntervalSec)}
+                    onChange={(e) =>
+                      void updateSettings(
+                        {
+                          mobileBurnInShiftIntervalSec: Number(e.target.value),
+                          mobileBurnInPreset: 'custom',
+                        },
+                        { debounce: true },
+                      )
+                    }
+                    className="flex-1 min-w-0 h-8 cursor-pointer"
+                    style={{ accentColor: theme.accent }}
+                  />
+                  <span
+                    className="w-11 text-right text-xs tabular-nums shrink-0"
+                    style={{ color: theme.secondary }}
+                  >
+                    {settings.mobileBurnInShiftIntervalSec}s
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Immersive & Reading Status Bar */}
+          <div
+            className="rounded-2xl overflow-hidden border"
+            style={{ backgroundColor: subtleCardBg, borderColor: theme.border }}
+          >
+            <ToggleRow
+              label="沉浸全屏"
+              description="阅读时隐藏 Android 系统状态栏与导航条（边缘滑动可呼出）"
+              checked={settings.mobileBurnInImmersive}
+              onChange={(val) =>
+                void updateSettings({
+                  mobileBurnInImmersive: val,
+                  mobileBurnInPreset: 'custom',
+                })
+              }
+              accentColor={theme.accent}
+              borderColor={theme.border}
+              textColor={theme.text}
+              secondaryColor={theme.secondary}
+              isDark={theme.isDark}
+            />
+            <div className="px-3.5 py-3 space-y-2 border-t" style={{ borderColor: theme.border }}>
+              <div className="text-xs" style={{ color: theme.secondary }}>
+                阅读页眉 / 页脚状态栏
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { label: '常规显示', hide: false, dim: false },
+                    { label: '自动淡化', hide: false, dim: true },
+                    { label: '完全隐藏', hide: true, dim: true },
+                  ] as const
+                ).map((opt) => {
+                  const active = settings.mobileBurnInHideStatusBar
+                    ? opt.hide
+                    : !opt.hide && settings.mobileBurnInDimChrome === opt.dim;
+                  return (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() =>
+                        void updateSettings({
+                          mobileBurnInHideStatusBar: opt.hide,
+                          mobileBurnInDimChrome: opt.dim,
+                          mobileBurnInPreset: 'custom',
+                        })
+                      }
+                      className="min-h-[38px] rounded-xl text-xs font-medium border transition-colors active:opacity-80"
+                      style={{
+                        backgroundColor: active ? theme.accent : subtleBtnBg,
+                        borderColor: active ? theme.accent : 'transparent',
+                        color: active ? '#FFFFFF' : theme.text,
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Idle Dim & OLED Soft Contrast */}
+          <div
+            className="rounded-2xl overflow-hidden border"
+            style={{ backgroundColor: subtleCardBg, borderColor: theme.border }}
+          >
+            <ToggleRow
+              label="静止自动降亮与释放常亮锁"
+              description="无操作超时后自动压暗屏幕并允许系统正常息屏"
+              checked={settings.mobileBurnInIdleDimEnabled}
+              onChange={(val) =>
+                void updateSettings({
+                  mobileBurnInIdleDimEnabled: val,
+                  mobileBurnInPreset: 'custom',
+                })
+              }
+              accentColor={theme.accent}
+              borderColor={theme.border}
+              textColor={theme.text}
+              secondaryColor={theme.secondary}
+              isDark={theme.isDark}
+            />
+            {settings.mobileBurnInIdleDimEnabled && (
+              <div className="px-3.5 py-3 space-y-3 border-t" style={{ borderColor: theme.border }}>
+                <div className="flex items-center gap-3">
+                  <span className="text-xs w-16 shrink-0" style={{ color: theme.secondary }}>
+                    静止阈值
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="静止阈值"
+                    min={1}
+                    max={15}
+                    step={1}
+                    value={Math.min(15, settings.mobileBurnInIdleMinutes)}
+                    onChange={(e) =>
+                      void updateSettings(
+                        {
+                          mobileBurnInIdleMinutes: Number(e.target.value),
+                          mobileBurnInPreset: 'custom',
+                        },
+                        { debounce: true },
+                      )
+                    }
+                    className="flex-1 min-w-0 h-8 cursor-pointer"
+                    style={{ accentColor: theme.accent }}
+                  />
+                  <span
+                    className="w-14 text-right text-xs tabular-nums shrink-0"
+                    style={{ color: theme.secondary }}
+                  >
+                    {settings.mobileBurnInIdleMinutes} 分钟
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <span className="text-xs w-16 shrink-0" style={{ color: theme.secondary }}>
+                    遮罩深度
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="遮罩深度"
+                    min={0.4}
+                    max={0.9}
+                    step={0.05}
+                    value={Math.max(0.4, Math.min(0.9, settings.mobileBurnInIdleDimOpacity))}
+                    onChange={(e) =>
+                      void updateSettings(
+                        {
+                          mobileBurnInIdleDimOpacity: Number(e.target.value),
+                          mobileBurnInPreset: 'custom',
+                        },
+                        { debounce: true },
+                      )
+                    }
+                    className="flex-1 min-w-0 h-8 cursor-pointer"
+                    style={{ accentColor: theme.accent }}
+                  />
+                  <span
+                    className="w-14 text-right text-xs tabular-nums shrink-0"
+                    style={{ color: theme.secondary }}
+                  >
+                    {Math.round(settings.mobileBurnInIdleDimOpacity * 100)}%
+                  </span>
+                </div>
+              </div>
+            )}
+            <div className="border-t" style={{ borderColor: theme.border }}>
+              <ToggleRow
+                label="OLED 柔和峰值对比度"
+                description="轻度柔化高对比高光文字，减缓长期阅读子像素衰减"
+                checked={settings.mobileBurnInOledSoftContrast}
+                onChange={(val) =>
+                  void updateSettings({
+                    mobileBurnInOledSoftContrast: val,
+                    mobileBurnInPreset: 'custom',
+                  })
+                }
+                accentColor={theme.accent}
+                borderColor={theme.border}
+                textColor={theme.text}
+                secondaryColor={theme.secondary}
+                isDark={theme.isDark}
+              />
+            </div>
+          </div>
+
+          {onStartPixelRefresh && (
+            <button
+              type="button"
+              onClick={onStartPixelRefresh}
+              className="w-full min-h-[46px] px-4 rounded-2xl text-sm font-semibold text-white flex items-center justify-center gap-2 active:opacity-85 transition-opacity"
+              style={{ backgroundColor: theme.accent }}
+            >
+              <Shield className="w-4 h-4" />
+              <span>启动像素养护 / 残影舒缓（30s）</span>
+            </button>
+          )}
         </div>
       </MobileSheet>
 

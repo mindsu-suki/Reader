@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import {
   AlertCircle,
   BookOpen,
@@ -133,6 +134,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
   const [backfillPickerOpen, setBackfillPickerOpen] = useState(false);
   const [backfillModeLabel, setBackfillModeLabel] = useState('正在补齐');
   const [stoppingBatch, setStoppingBatch] = useState(false);
+  const [batchStreamChars, setBatchStreamChars] = useState(0);
   const [batchStats, setBatchStats] = useState<{
     done: number;
     total: number;
@@ -408,6 +410,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     setRerunningChapter(null);
     cancelBatchRef.current = false;
     setStoppingBatch(false);
+    setBatchStreamChars(0);
     setBackfillModeLabel('正在补齐');
     setBackfillPickerOpen(false);
     setBatchStats(null);
@@ -448,6 +451,36 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     });
     return () => cancelAnimationFrame(raf);
   }, [open, tab, currentMessages.length, askLoading]);
+
+  // Subscribe to throttled SSE stream progress events only while a batch backfill is active
+  const isBatchActive = batchStats !== null;
+  useEffect(() => {
+    if (!isBatchActive || !tauriRuntime) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    listen<{ bookId?: string; receivedChars?: number }>('ai:memory-stream-progress', (event) => {
+      if (cancelled || !mountedRef.current) return;
+      const payload = event.payload;
+      if (!payload || payload.bookId !== activeBookIdRef.current) return;
+      if (typeof payload.receivedChars === 'number' && Number.isFinite(payload.receivedChars)) {
+        setBatchStreamChars(Math.max(0, Math.floor(payload.receivedChars)));
+      }
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {
+        // Ignore event subscription errors in non-standard hosts
+      });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [isBatchActive, tauriRuntime]);
 
   // Fetch book memory when opened on 'memory' tab or when memorized chapters change (monotonic seq guard)
   const fetchMemory = useCallback(
@@ -675,6 +708,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     setMemoryError(null);
     cancelBatchRef.current = false;
     setStoppingBatch(false);
+    setBatchStreamChars(0);
     setBackfillModeLabel(fetchUncached ? '抓取并记忆' : '正在补齐');
     setBatchStats({
       done: 1,
@@ -699,6 +733,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
           notify(`已停止补齐，本次已保存 ${completed} 章记忆`, 'info');
           return;
         }
+        setBatchStreamChars(0);
         setBatchStats({
           done: i + 1,
           total: chunks.length,
@@ -706,9 +741,13 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
           skipped,
           willFetchOnline: fetchUncached,
         });
+        let lastBatchError: string | null = null;
         const res = await syncBookMemory(targetBookId, chunks[i], {
           silent: true,
           fetchUncached,
+          onError: (msg) => {
+            lastBatchError = msg;
+          },
         });
         if (
           !mountedRef.current ||
@@ -718,7 +757,11 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
           return;
         }
         if (!res) {
-          setMemoryError('批量补齐中断，请检查 AI 网关或网络后重试');
+          setMemoryError(
+            lastBatchError
+              ? `批量补齐中断：${lastBatchError}`
+              : '批量补齐中断，请检查 AI 网关或网络后重试',
+          );
           return;
         }
         completed += res.syncedChapters.length;
@@ -756,6 +799,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
       ) {
         cancelBatchRef.current = false;
         setStoppingBatch(false);
+        setBatchStreamChars(0);
         setBackfillModeLabel('正在补齐');
         setBatchStats(null);
       }
@@ -1527,7 +1571,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                     <span className="min-w-0 break-words">
                       {stoppingBatch
                         ? '正在完成当前批后停止…'
-                        : `${backfillModeLabel || (batchStats.willFetchOnline ? '抓取并记忆' : '正在补齐')} 第 ${batchStats.done}/${batchStats.total} 批 · 已新增 ${batchStats.completed} 章`}
+                        : `${backfillModeLabel || (batchStats.willFetchOnline ? '抓取并记忆' : '正在补齐')} 第 ${batchStats.done}/${batchStats.total} 批 · 已新增 ${batchStats.completed} 章${batchStreamChars > 0 ? ` · 流式接收 ${batchStreamChars} 字` : ''}`}
                     </span>
                   </div>
                   <button

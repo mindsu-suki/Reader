@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
 use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
@@ -16,6 +16,8 @@ use crate::storage::Storage;
 pub const AI_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const AI_META_TIMEOUT_SECS: u64 = 15;
 pub const AI_COMPLETION_TIMEOUT_SECS: u64 = 75;
+pub const AI_STREAM_IDLE_TIMEOUT_SECS: u64 = 90;
+pub const AI_STREAM_TOTAL_TIMEOUT_SECS: u64 = 300;
 const MAX_AI_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CLIENT_CACHE_ENTRIES: usize = 12;
 
@@ -489,6 +491,264 @@ pub async fn list_models(
     Ok(models)
 }
 
+fn parse_non_stream_completion_json(
+    body_text: &str,
+    api_key: &str,
+) -> Result<(String, String, String, u64, u64), String> {
+    let data: Value =
+        serde_json::from_str(body_text).map_err(|e| format!("AI 响应 JSON 解析失败: {e}"))?;
+
+    if let Some(err_msg) = data
+        .pointer("/error/message")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Err(format!(
+            "AI 服务返回错误: {}",
+            redact_text(err_msg, api_key, 200)
+        ));
+    }
+
+    let finish_reason = data
+        .pointer("/choices/0/finish_reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let msg_obj = data.pointer("/choices/0/message");
+    let raw_content = extract_message_text(msg_obj.and_then(|m| m.get("content")));
+    let reasoning_content =
+        extract_message_text(msg_obj.and_then(|m| m.get("reasoning_content")));
+
+    let raw_prompt_tokens = data
+        .pointer("/usage/prompt_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let raw_completion_tokens = data
+        .pointer("/usage/completion_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    Ok((
+        finish_reason,
+        raw_content,
+        reasoning_content,
+        raw_prompt_tokens,
+        raw_completion_tokens,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_completion_output(
+    storage: &Storage,
+    raw_content: &str,
+    reasoning_content: &str,
+    finish_reason: String,
+    input_chars: u64,
+    raw_prompt_tokens: u64,
+    raw_completion_tokens: u64,
+    count_against_limit: bool,
+) -> Result<ChatCompletionOutput, String> {
+    let cleaned_content = strip_think_tags(raw_content);
+    let (reply, output_chars) = if !cleaned_content.is_empty() {
+        let chars = raw_content
+            .chars()
+            .count()
+            .max(reasoning_content.chars().count()) as u64;
+        (cleaned_content, chars)
+    } else if !reasoning_content.trim().is_empty() {
+        let cleaned_reasoning = strip_think_tags(reasoning_content);
+        let chars = reasoning_content.chars().count() as u64;
+        if cleaned_reasoning.is_empty() {
+            return Err("AI 未返回有效正文内容".to_string());
+        }
+        (cleaned_reasoning, chars)
+    } else if !raw_content.trim().is_empty() {
+        return Err("AI 仅返回了思考过程，未输出正文结果".to_string());
+    } else {
+        return Err("AI 响应中缺少 choices[0].message.content".to_string());
+    };
+
+    let prompt_tokens = if raw_prompt_tokens > 0 {
+        raw_prompt_tokens
+    } else {
+        (input_chars + 1) / 2
+    };
+    let completion_tokens = if raw_completion_tokens > 0 {
+        raw_completion_tokens
+    } else {
+        (output_chars + 1) / 2
+    };
+
+    let usage = storage.record_ai_usage(prompt_tokens, completion_tokens, count_against_limit)?;
+    Ok(ChatCompletionOutput {
+        text: reply,
+        finish_reason,
+        usage,
+    })
+}
+
+/// Byte-buffered SSE accumulator so multi-byte UTF-8 characters split across TCP chunks stay intact.
+struct SseStreamAccumulator {
+    pending: Vec<u8>,
+    raw_content: String,
+    reasoning_content: String,
+    finish_reason: String,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    received_chars: usize,
+    done: bool,
+}
+
+impl SseStreamAccumulator {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            raw_content: String::new(),
+            reasoning_content: String::new(),
+            finish_reason: String::new(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            received_chars: 0,
+            done: false,
+        }
+    }
+
+    fn process_line(&mut self, line_bytes: &[u8], api_key: &str) -> Result<usize, String> {
+        if self.done {
+            return Ok(0);
+        }
+        let stripped = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+        if stripped.is_empty() {
+            return Ok(0);
+        }
+        let line = String::from_utf8_lossy(stripped);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            return Ok(0);
+        }
+        let Some(data_raw) = trimmed.strip_prefix("data:") else {
+            return Ok(0);
+        };
+        let payload = data_raw.trim();
+        if payload.is_empty() {
+            return Ok(0);
+        }
+        if payload == "[DONE]" {
+            self.done = true;
+            return Ok(0);
+        }
+
+        let data: Value = match serde_json::from_str(payload) {
+            Ok(v) => v,
+            Err(_) => return Ok(0),
+        };
+
+        if let Some(err_msg) = data
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Err(format!(
+                "AI 服务返回错误: {}",
+                redact_text(err_msg, api_key, 200)
+            ));
+        }
+
+        if let Some(reason) = data
+            .pointer("/choices/0/finish_reason")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            self.finish_reason = reason.to_string();
+        }
+
+        if let Some(pt) = data
+            .pointer("/usage/prompt_tokens")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+        {
+            self.prompt_tokens = pt;
+        }
+        if let Some(ct) = data
+            .pointer("/usage/completion_tokens")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+        {
+            self.completion_tokens = ct;
+        }
+
+        let mut added = 0usize;
+
+        let content_val = data
+            .pointer("/choices/0/delta/content")
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                data.pointer("/choices/0/message/content")
+                    .filter(|v| !v.is_null())
+            });
+        let content_piece = extract_message_text(content_val);
+        if !content_piece.is_empty() {
+            added += content_piece.chars().count();
+            self.raw_content.push_str(&content_piece);
+        }
+
+        let reasoning_val = data
+            .pointer("/choices/0/delta/reasoning_content")
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                data.pointer("/choices/0/delta/reasoning")
+                    .filter(|v| !v.is_null())
+            })
+            .or_else(|| {
+                data.pointer("/choices/0/message/reasoning_content")
+                    .filter(|v| !v.is_null())
+            });
+        let reasoning_piece = extract_message_text(reasoning_val);
+        if !reasoning_piece.is_empty() {
+            added += reasoning_piece.chars().count();
+            self.reasoning_content.push_str(&reasoning_piece);
+        }
+
+        self.received_chars += added;
+        Ok(added)
+    }
+
+    fn push_bytes(&mut self, chunk: &[u8], api_key: &str) -> Result<usize, String> {
+        if self.done || chunk.is_empty() {
+            return Ok(0);
+        }
+        self.pending.extend_from_slice(chunk);
+
+        let mut added = 0usize;
+        let mut start = 0usize;
+        while let Some(rel) = self.pending[start..].iter().position(|&b| b == b'\n') {
+            let line_end = start + rel;
+            let line = self.pending[start..line_end].to_vec();
+            start = line_end + 1;
+            added += self.process_line(&line, api_key)?;
+            if self.done {
+                break;
+            }
+        }
+        if start > 0 {
+            self.pending.drain(..start);
+        }
+        Ok(added)
+    }
+
+    fn finish(&mut self, api_key: &str) -> Result<usize, String> {
+        if self.done || self.pending.is_empty() {
+            self.pending.clear();
+            return Ok(0);
+        }
+        let tail = std::mem::take(&mut self.pending);
+        self.process_line(&tail, api_key)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn chat_completion_with_meta(
     storage: &Storage,
@@ -559,78 +819,201 @@ pub async fn chat_completion_with_meta(
         return Err(friendly_http_error(status, &body_text, &key));
     }
 
-    let data: Value = serde_json::from_str(&body_text)
-        .map_err(|e| format!("AI 响应 JSON 解析失败: {e}"))?;
+    let (finish_reason, raw_content, reasoning_content, raw_prompt_tokens, raw_completion_tokens) =
+        parse_non_stream_completion_json(&body_text, &key)?;
+    finalize_completion_output(
+        storage,
+        &raw_content,
+        &reasoning_content,
+        finish_reason,
+        input_chars,
+        raw_prompt_tokens,
+        raw_completion_tokens,
+        count_against_limit,
+    )
+}
 
-    if let Some(err_msg) = data
-        .pointer("/error/message")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-    {
-        return Err(format!(
-            "AI 服务返回错误: {}",
-            redact_text(err_msg, &key, 200)
-        ));
+#[allow(clippy::too_many_arguments)]
+pub async fn chat_completion_stream_with_progress<F>(
+    storage: &Storage,
+    base_url: &str,
+    api_key: &str,
+    proxy_url: &str,
+    model: &str,
+    messages: Vec<AiChatTurn>,
+    max_tokens: u32,
+    temperature: f32,
+    daily_call_limit: u32,
+    count_against_limit: bool,
+    idle_timeout_secs: u64,
+    total_timeout_secs: u64,
+    mut on_progress: F,
+) -> Result<ChatCompletionOutput, String>
+where
+    F: FnMut(usize),
+{
+    let normalized = normalize_ai_base_url(base_url)?;
+    let key = validate_api_key(&normalized, api_key)?;
+    let model_trimmed = model.trim();
+    if model_trimmed.is_empty() {
+        return Err("请先在「我的 → AI 助手设置」中选择或填写模型名称".to_string());
     }
 
-    let finish_reason = data
-        .pointer("/choices/0/finish_reason")
-        .and_then(|v| v.as_str())
+    if count_against_limit && daily_call_limit > 0 {
+        let usage = storage.load_ai_usage();
+        if usage.today_calls >= daily_call_limit {
+            return Err(format!(
+                "已达到今日 AI 调用上限（{daily_call_limit} 次），可在「我的 → AI 助手设置」中调整"
+            ));
+        }
+    }
+
+    let input_chars: u64 = messages
+        .iter()
+        .map(|m| m.content.chars().count() as u64)
+        .sum();
+
+    let safe_temp = if temperature.is_finite() {
+        temperature.clamp(0.0, 1.5)
+    } else {
+        0.5
+    };
+
+    // Intentionally omit `stream_options` for maximum compatibility with older OpenAI-compatible gateways.
+    let payload = serde_json::json!({
+        "model": model_trimmed,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": safe_temp,
+        "stream": true,
+    });
+
+    let total_secs = total_timeout_secs.max(1);
+    let idle_secs = idle_timeout_secs.max(1);
+    let total_budget = Duration::from_secs(total_secs);
+    let idle_budget = Duration::from_secs(idle_secs);
+    let deadline = Instant::now() + total_budget;
+
+    let client = build_ai_client(&normalized, proxy_url, total_secs)?;
+    let url = format!("{normalized}/chat/completions");
+    let req = client
+        .post(&url)
+        .header(ACCEPT, "text/event-stream, application/json")
+        .header(CONTENT_TYPE, "application/json")
+        .json(&payload);
+    let req = attach_auth_header(req, &key)?;
+
+    let send_wait = idle_budget.min(deadline.saturating_duration_since(Instant::now()));
+    let mut resp = tokio::time::timeout(send_wait, req.send())
+        .await
+        .map_err(|_| {
+            format!("AI 流式请求首包响应超时（{idle_secs} 秒），请检查 AI 网关或网络后重试")
+        })?
+        .map_err(|e| friendly_send_error(e, &key))?;
+
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let bytes = read_body_capped(resp, MAX_AI_RESPONSE_BYTES, &key).await?;
+        let body_text = String::from_utf8_lossy(&bytes);
+        return Err(friendly_http_error(status, &body_text, &key));
+    }
+
+    let content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
         .unwrap_or("")
-        .trim()
-        .to_string();
-
-    let msg_obj = data.pointer("/choices/0/message");
-    let raw_content = extract_message_text(msg_obj.and_then(|m| m.get("content")));
-    let reasoning_content =
-        extract_message_text(msg_obj.and_then(|m| m.get("reasoning_content")));
-
-    let cleaned_content = strip_think_tags(&raw_content);
-    let (reply, output_chars) = if !cleaned_content.is_empty() {
-        let chars = raw_content
+        .to_ascii_lowercase();
+    if content_type.contains("application/json") && !content_type.contains("text/event-stream") {
+        let bytes = read_body_capped(resp, MAX_AI_RESPONSE_BYTES, &key).await?;
+        let body_text = String::from_utf8_lossy(&bytes);
+        let (
+            finish_reason,
+            raw_content,
+            reasoning_content,
+            raw_prompt_tokens,
+            raw_completion_tokens,
+        ) = parse_non_stream_completion_json(&body_text, &key)?;
+        let received = raw_content
             .chars()
             .count()
-            .max(reasoning_content.chars().count()) as u64;
-        (cleaned_content, chars)
-    } else if !reasoning_content.trim().is_empty() {
-        let cleaned_reasoning = strip_think_tags(&reasoning_content);
-        let chars = reasoning_content.chars().count() as u64;
-        if cleaned_reasoning.is_empty() {
-            return Err("AI 未返回有效正文内容".to_string());
+            .max(reasoning_content.chars().count());
+        if received > 0 {
+            on_progress(received);
         }
-        (cleaned_reasoning, chars)
-    } else if !raw_content.trim().is_empty() {
-        return Err("AI 仅返回了思考过程，未输出正文结果".to_string());
-    } else {
-        return Err("AI 响应中缺少 choices[0].message.content".to_string());
-    };
+        return finalize_completion_output(
+            storage,
+            &raw_content,
+            &reasoning_content,
+            finish_reason,
+            input_chars,
+            raw_prompt_tokens,
+            raw_completion_tokens,
+            count_against_limit,
+        );
+    }
 
-    let raw_prompt_tokens = data
-        .pointer("/usage/prompt_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let raw_completion_tokens = data
-        .pointer("/usage/completion_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let mut acc = SseStreamAccumulator::new();
+    let mut total_bytes = 0usize;
+    loop {
+        let remaining_total = deadline.saturating_duration_since(Instant::now());
+        if remaining_total.is_zero() {
+            return Err(format!(
+                "AI 流式请求超过总时长限制（{total_secs} 秒），请缩小批次或稍后重试"
+            ));
+        }
+        let wait = idle_budget.min(remaining_total);
+        let next_chunk = tokio::time::timeout(wait, resp.chunk())
+            .await
+            .map_err(|_| {
+                if remaining_total <= idle_budget {
+                    format!(
+                        "AI 流式请求超过总时长限制（{total_secs} 秒），请缩小批次或稍后重试"
+                    )
+                } else {
+                    format!(
+                        "AI 流式响应中断（连续 {idle_secs} 秒无新数据），请检查 AI 网关或网络后重试"
+                    )
+                }
+            })?
+            .map_err(|e| {
+                format!(
+                    "读取 AI 流式响应失败: {}",
+                    redact_text(&e.to_string(), &key, 180)
+                )
+            })?;
 
-    let prompt_tokens = if raw_prompt_tokens > 0 {
-        raw_prompt_tokens
-    } else {
-        (input_chars + 1) / 2
-    };
-    let completion_tokens = if raw_completion_tokens > 0 {
-        raw_completion_tokens
-    } else {
-        (output_chars + 1) / 2
-    };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        total_bytes += chunk.len();
+        if total_bytes > MAX_AI_RESPONSE_BYTES {
+            return Err("AI 响应体超过上限，已终止读取".to_string());
+        }
+        let added = acc.push_bytes(&chunk, &key)?;
+        if added > 0 {
+            on_progress(acc.received_chars);
+        }
+        if acc.done {
+            break;
+        }
+    }
 
-    let usage = storage.record_ai_usage(prompt_tokens, completion_tokens, count_against_limit)?;
-    Ok(ChatCompletionOutput {
-        text: reply,
-        finish_reason,
-        usage,
-    })
+    let added_tail = acc.finish(&key)?;
+    if added_tail > 0 {
+        on_progress(acc.received_chars);
+    }
+
+    finalize_completion_output(
+        storage,
+        &acc.raw_content,
+        &acc.reasoning_content,
+        acc.finish_reason,
+        input_chars,
+        acc.prompt_tokens,
+        acc.completion_tokens,
+        count_against_limit,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -789,5 +1172,58 @@ mod tests {
             extract_json_slice(escaped),
             r#"{"msg":"quote \"} still inside"}"#
         );
+    }
+
+    #[test]
+    fn sse_accumulator_handles_split_utf8_comments_reasoning_usage_and_done() {
+        let mut acc = SseStreamAccumulator::new();
+        let line_utf8 = "data: {\"choices\":[{\"delta\":{\"content\":\"你好世界\"}}]}\r\n";
+        let bytes = line_utf8.as_bytes();
+        // Split right inside the multi-byte UTF-8 sequence for '你'
+        let split_at = bytes
+            .windows("你".len())
+            .position(|w| w == "你".as_bytes())
+            .unwrap()
+            + 1;
+
+        let part1 = b": keep-alive\r\n\r\n";
+        let part2 = &bytes[..split_at];
+        let part3 = &bytes[split_at..];
+        let part4 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考中\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8}}\n",
+            "data: [DONE]\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"忽略\"}}]}\n"
+        )
+        .as_bytes();
+
+        assert_eq!(acc.push_bytes(part1, "").unwrap(), 0);
+        assert_eq!(acc.push_bytes(part2, "").unwrap(), 0);
+        assert_eq!(acc.push_bytes(part3, "").unwrap(), 4);
+        assert_eq!(acc.push_bytes(part4, "").unwrap(), 3);
+        assert_eq!(acc.finish("").unwrap(), 0);
+
+        assert!(acc.done);
+        assert_eq!(acc.raw_content, "你好世界");
+        assert_eq!(acc.reasoning_content, "思考中");
+        assert_eq!(acc.finish_reason, "stop");
+        assert_eq!(acc.prompt_tokens, 12);
+        assert_eq!(acc.completion_tokens, 8);
+        assert_eq!(acc.received_chars, 7);
+    }
+
+    #[test]
+    fn sse_accumulator_reports_mid_stream_error_and_flushes_trailing_line() {
+        let mut acc = SseStreamAccumulator::new();
+        let tail = b"data: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}";
+        assert_eq!(acc.push_bytes(tail, "").unwrap(), 0);
+        assert_eq!(acc.finish("").unwrap(), 4);
+        assert_eq!(acc.raw_content, "tail");
+
+        let mut err_acc = SseStreamAccumulator::new();
+        let err_chunk = b"data: {\"error\":{\"message\":\"bad secret-key-123\"}}\n";
+        let err = err_acc.push_bytes(err_chunk, "secret-key-123").unwrap_err();
+        assert!(err.contains("AI 服务返回错误"));
+        assert!(err.contains("***"));
+        assert!(!err.contains("secret-key-123"));
     }
 }

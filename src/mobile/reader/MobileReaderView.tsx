@@ -5,6 +5,10 @@ import { ChapterContent } from '../../types/reader';
 import { computeAutoPageSchedule } from '../../utils/autoRead';
 import { measureVisiblePageMetrics } from '../../utils/linePagination';
 import { computeBookProgressPct, getMobileTheme } from '../mobileThemes';
+import { PixelRefreshOverlay } from '../../components/common/PixelRefreshOverlay';
+import { useBurnInProtection } from '../../hooks/useBurnInProtection';
+import { setAndroidImmersiveMode } from '../../utils/androidBridge';
+import { computeEffectiveDimOpacity } from '../../utils/burnInProtection';
 import {
   computeColumnGeometry,
   computeTotalPages,
@@ -124,33 +128,9 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   const [activeOverlay, setActiveOverlay] = useState<ReaderOverlayKind>(null);
   const [aiInitialTab, setAiInitialTab] = useState<AiSheetTab>('ask');
   const [tocOpen, setTocOpen] = useState(false);
+  const [pixelRefreshOpen, setPixelRefreshOpen] = useState(false);
   const aiBackDismissRef = useRef<(() => boolean) | null>(null);
-
-  // Register Android Back button handler (AI confirm -> overlay -> TOC -> menus -> exit)
-  useEffect(() => {
-    if (!backHandlerRef) return;
-    backHandlerRef.current = () => {
-      if (activeOverlay === 'ai' && aiBackDismissRef.current?.()) {
-        return true;
-      }
-      if (activeOverlay !== null) {
-        setActiveOverlay(null);
-        return true;
-      }
-      if (tocOpen) {
-        setTocOpen(false);
-        return true;
-      }
-      if (menuVisible) {
-        setMenuVisible(false);
-        return true;
-      }
-      return false;
-    };
-    return () => {
-      backHandlerRef.current = null;
-    };
-  }, [backHandlerRef, activeOverlay, tocOpen, menuVisible]);
+  const bumpShiftRef = useRef<(() => void) | null>(null);
 
   // Viewport & pagination state
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -226,14 +206,9 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     visibleLines: number;
   }>({ visibleChars: 0, visibleLines: 0 });
 
-  const autoMenuPaused = menuVisible || activeOverlay !== null || tocOpen || docHidden;
+  const autoMenuPaused =
+    menuVisible || activeOverlay !== null || tocOpen || pixelRefreshOpen || docHidden;
   const autoPaused = autoMenuPaused || isDragging || pageTransition !== null;
-
-  const setPageFromTurn = useCallback((updater: (prev: number) => number) => {
-    pinToLastPageRef.current = false;
-    isUserTurnRef.current = true;
-    setPageIndex(updater);
-  }, []);
 
   // Derived horizontal column geometry
   const { stride, columnWidth, columnGap } = useMemo(
@@ -242,6 +217,71 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   );
   const padX = columnGap / 2;
   const colHeight = Math.max(100, viewportSize.height - VERTICAL_COL_PAD * 2);
+
+  // OLED burn-in protection (pixel shift orbit, idle dim + wake lock release)
+  const burnIn = useBurnInProtection({
+    enabled: settings.mobileBurnInEnabled,
+    pixelShiftEnabled: settings.mobileBurnInPixelShift,
+    shiftIntervalSec: settings.mobileBurnInShiftIntervalSec,
+    shiftAmplitudePx: settings.mobileBurnInShiftAmplitudePx,
+    maxContentPadX: Math.max(1, padX - 4),
+    maxContentPadY: Math.max(1, VERTICAL_COL_PAD - 2),
+    idleDimEnabled: settings.mobileBurnInIdleDimEnabled,
+    idleMinutes: settings.mobileBurnInIdleMinutes,
+    paused: docHidden || menuVisible || activeOverlay !== null || tocOpen || pixelRefreshOpen,
+    autoReadActive: autoScroll && !autoPaused,
+    keepScreenOn: settings.mobileKeepScreenOn,
+  });
+  bumpShiftRef.current = burnIn.bumpShiftOnPageTurn;
+
+  // Register Android Back button handler (pixel refresh -> idle veil -> AI confirm -> overlay -> TOC -> menus -> exit)
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    backHandlerRef.current = () => {
+      if (pixelRefreshOpen) {
+        setPixelRefreshOpen(false);
+        return true;
+      }
+      if (burnIn.isIdleDimmed) {
+        burnIn.recordActivity();
+        return true;
+      }
+      if (activeOverlay === 'ai' && aiBackDismissRef.current?.()) {
+        return true;
+      }
+      if (activeOverlay !== null) {
+        setActiveOverlay(null);
+        return true;
+      }
+      if (tocOpen) {
+        setTocOpen(false);
+        return true;
+      }
+      if (menuVisible) {
+        setMenuVisible(false);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [
+    backHandlerRef,
+    pixelRefreshOpen,
+    burnIn.isIdleDimmed,
+    burnIn.recordActivity,
+    activeOverlay,
+    tocOpen,
+    menuVisible,
+  ]);
+
+  const setPageFromTurn = useCallback((updater: (prev: number) => number) => {
+    pinToLastPageRef.current = false;
+    isUserTurnRef.current = true;
+    bumpShiftRef.current?.();
+    setPageIndex(updater);
+  }, []);
 
   // Clear animation timers helper
   const clearTransitionTimers = useCallback(() => {
@@ -292,9 +332,9 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  // Screen Wake Lock API (with in-flight guard and stale sentinel cleanup)
+  // Screen Wake Lock API (auto-releases when idle burn-in dim triggers, re-acquires on wake)
   useEffect(() => {
-    if (!settings.mobileKeepScreenOn) return;
+    if (!burnIn.shouldHoldWakeLock) return;
     let active = true;
     let inFlight = false;
     let wakeLock: WakeLockSentinel | null = null;
@@ -341,7 +381,27 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         wakeLock = null;
       }
     };
-  }, [settings.mobileKeepScreenOn]);
+  }, [burnIn.shouldHoldWakeLock]);
+
+  // Android native immersive fullscreen (hides system status/nav bars while reading)
+  const shouldImmersive =
+    settings.mobileBurnInEnabled &&
+    settings.mobileBurnInImmersive &&
+    !menuVisible &&
+    activeOverlay === null &&
+    !tocOpen &&
+    !pixelRefreshOpen &&
+    !docHidden;
+
+  useEffect(() => {
+    setAndroidImmersiveMode(shouldImmersive);
+  }, [shouldImmersive]);
+
+  useEffect(() => {
+    return () => {
+      setAndroidImmersiveMode(false);
+    };
+  }, []);
 
   // Track transitions into/out of vertical scroll mode
   useLayoutEffect(() => {
@@ -756,6 +816,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
       return true;
     }
     if (hasNextChapter) {
+      bumpShiftRef.current?.();
       void loadChapter(activeChapterIndex + 1, false, 0);
       return true;
     }
@@ -786,6 +847,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
       return true;
     }
     if (hasPrevChapter) {
+      bumpShiftRef.current?.();
       void loadChapter(activeChapterIndex - 1, false, 1);
       return true;
     }
@@ -1006,7 +1068,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   useEffect(() => {
     if (isScrollMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (menuVisible || activeOverlay !== null || tocOpen) return;
+      if (menuVisible || activeOverlay !== null || tocOpen || pixelRefreshOpen) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -1014,20 +1076,38 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
       ) {
         return;
       }
+      if (burnIn.isIdleDimmed) {
+        e.preventDefault();
+        burnIn.recordActivity();
+        return;
+      }
       if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
         e.preventDefault();
+        burnIn.recordActivity();
         goNextPage();
       } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
         e.preventDefault();
+        burnIn.recordActivity();
         goPrevPage();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isScrollMode, menuVisible, activeOverlay, tocOpen, goNextPage, goPrevPage]);
+  }, [
+    isScrollMode,
+    menuVisible,
+    activeOverlay,
+    tocOpen,
+    pixelRefreshOpen,
+    burnIn.isIdleDimmed,
+    burnIn.recordActivity,
+    goNextPage,
+    goPrevPage,
+  ]);
 
   // Unified pointer/touch handlers for horizontal modes
   const handleHorizontalPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    burnIn.recordActivity();
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (pageTransitionRef.current) return;
     if (gestureRef.current.active) return;
@@ -1122,6 +1202,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   const handleHorizontalPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     const g = gestureRef.current;
     if (!g.active || g.pointerId !== e.pointerId) return;
+    burnIn.recordActivity();
 
     const el = e.currentTarget;
     const now = performance.now();
@@ -1243,6 +1324,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   const handleVerticalScroll = useCallback(() => {
     const container = scrollContainerRef.current;
     if (!container || loadedChapters.length === 0) return;
+    burnIn.recordActivity();
 
     const cRect = container.getBoundingClientRect();
     const probeY = cRect.top + Math.min(80, cRect.height * 0.25);
@@ -1307,6 +1389,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     streamNextError,
     loadNextInStream,
     measureMetricsNow,
+    burnIn.recordActivity,
   ]);
 
   useEffect(() => {
@@ -1330,6 +1413,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   }, [loadingPrev, loadingChapter, loadPrevInStream]);
 
   const handleScrollPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    burnIn.recordActivity();
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (scrollTapRef.current !== null) return;
     scrollTapRef.current = {
@@ -1364,13 +1448,25 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     }
   };
 
-  // Brightness overlay opacity
-  const clampedBrightness = clamp(
-    Number.isFinite(settings.mobileBrightness) ? settings.mobileBrightness : 1,
-    0.35,
-    1,
+  // Brightness + OLED soft contrast veil opacity (no CSS filter on fixed ancestors)
+  const brightnessDimOpacity = computeEffectiveDimOpacity({
+    brightness: settings.mobileBrightness,
+    softContrast: settings.mobileBurnInEnabled && settings.mobileBurnInOledSoftContrast,
+    isDarkTheme: theme.isDark,
+  });
+  const idleOverlayOpacity = clamp(
+    Number.isFinite(settings.mobileBurnInIdleDimOpacity)
+      ? settings.mobileBurnInIdleDimOpacity
+      : 0.72,
+    0.3,
+    0.92,
   );
-  const brightnessDimOpacity = (1 - clampedBrightness) * 0.72;
+  const hideChrome = settings.mobileBurnInEnabled && settings.mobileBurnInHideStatusBar;
+  const dimChrome = settings.mobileBurnInEnabled && settings.mobileBurnInDimChrome;
+  const chromeShiftTransform =
+    burnIn.chromeShift.x || burnIn.chromeShift.y
+      ? `translate3d(${burnIn.chromeShift.x}px, ${burnIn.chromeShift.y}px, 0)`
+      : undefined;
 
   // Progress % for bottom bar (shared formula with Bookshelf)
   const currentRatioForProgress = isScrollMode
@@ -1439,8 +1535,8 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         ref={options.isPrimary ? contentRef : undefined}
         style={{
           position: 'absolute',
-          top: VERTICAL_COL_PAD,
-          left: padX - targetPageIndex * stride,
+          top: VERTICAL_COL_PAD + burnIn.contentShift.y,
+          left: padX - targetPageIndex * stride + burnIn.contentShift.x,
           width: `${columnWidth}px`,
           height: `${colHeight}px`,
           columnWidth: `${columnWidth}px`,
@@ -1774,26 +1870,92 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         }}
       />
 
-      {/* Minimal top status bar */}
+      {/* Idle burn-in protection veil (swallows first waking tap so no accidental page turn) */}
+      <div
+        role="button"
+        aria-label="唤醒屏幕"
+        aria-hidden={!burnIn.isIdleDimmed}
+        onPointerDown={(e) => {
+          if (!burnIn.isIdleDimmed) return;
+          e.preventDefault();
+          e.stopPropagation();
+          burnIn.recordActivity();
+        }}
+        onClick={(e) => {
+          if (!burnIn.isIdleDimmed) return;
+          e.preventDefault();
+          e.stopPropagation();
+          burnIn.recordActivity();
+        }}
+        className={`fixed inset-0 z-[65] flex items-center justify-center transition-opacity duration-500 ${
+          burnIn.isIdleDimmed ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        }`}
+        style={{
+          backgroundColor: `rgba(0, 0, 0, ${idleOverlayOpacity})`,
+          touchAction: 'none',
+        }}
+      >
+        {burnIn.isIdleDimmed && (
+          <div
+            className="pointer-events-none px-4 py-2 rounded-full border text-[12px] tracking-wide"
+            style={{
+              color: 'rgba(180, 184, 192, 0.48)',
+              backgroundColor: 'rgba(0, 0, 0, 0.35)',
+              borderColor: 'rgba(255, 255, 255, 0.1)',
+              transform: `translate3d(${burnIn.idleHintShift.x}px, ${burnIn.idleHintShift.y}px, 0)`,
+              transition: 'transform 1600ms ease-in-out',
+            }}
+          >
+            OLED 防烧屏保护中 · 轻触恢复
+          </div>
+        )}
+      </div>
+
+      {/* Minimal top status bar (safe-pt wrapper stays mounted to protect notch cutout) */}
       <header className="shrink-0 safe-pt z-10">
-        <div
-          className="h-7 px-4 flex items-center justify-between gap-2 text-[11px]"
-          style={{ color: theme.secondary }}
-        >
-          <span className="min-w-0 truncate">{displayChapterTitle}</span>
-          {countdownPillText && (
-            <span
-              className="shrink-0 rounded-full px-2 py-0.5 text-[10px] leading-none font-mono tabular-nums"
-              style={{
-                backgroundColor: theme.surface,
-                border: `1px solid ${theme.border}`,
-                color: autoMenuPaused ? theme.secondary : theme.accent,
-              }}
-            >
-              {countdownPillText}
-            </span>
-          )}
-        </div>
+        {hideChrome ? (
+          countdownPillText && (
+            <div className="h-6 px-4 flex items-center justify-end">
+              <span
+                className="shrink-0 rounded-full px-2 py-0.5 text-[10px] leading-none font-mono tabular-nums"
+                style={{
+                  backgroundColor: theme.surface,
+                  border: `1px solid ${theme.border}`,
+                  color: autoMenuPaused ? theme.secondary : theme.accent,
+                  opacity: 0.55,
+                  transform: chromeShiftTransform,
+                  transition: 'transform 650ms ease-in-out, opacity 300ms ease',
+                }}
+              >
+                {countdownPillText}
+              </span>
+            </div>
+          )
+        ) : (
+          <div
+            className="h-7 px-4 flex items-center justify-between gap-2 text-[11px]"
+            style={{
+              color: theme.secondary,
+              opacity: dimChrome ? 0.48 : 1,
+              transform: chromeShiftTransform,
+              transition: 'transform 650ms ease-in-out, opacity 300ms ease',
+            }}
+          >
+            <span className="min-w-0 truncate">{displayChapterTitle}</span>
+            {countdownPillText && (
+              <span
+                className="shrink-0 rounded-full px-2 py-0.5 text-[10px] leading-none font-mono tabular-nums"
+                style={{
+                  backgroundColor: theme.surface,
+                  border: `1px solid ${theme.border}`,
+                  color: autoMenuPaused ? theme.secondary : theme.accent,
+                }}
+              >
+                {countdownPillText}
+              </span>
+            )}
+          </div>
+        )}
       </header>
 
       {/* Main reading canvas */}
@@ -1823,7 +1985,15 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
                 </span>
               </div>
             ) : (
-              <>
+              <div
+                style={{
+                  transform:
+                    burnIn.contentShift.x || burnIn.contentShift.y
+                      ? `translate3d(${burnIn.contentShift.x}px, ${burnIn.contentShift.y}px, 0)`
+                      : undefined,
+                  transition: 'transform 650ms ease-in-out',
+                }}
+              >
                 {loadingPrev ? (
                   <div
                     className="py-4 flex items-center justify-center gap-2 text-[12px]"
@@ -1939,7 +2109,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
                     <span>全书完</span>
                   ) : null}
                 </div>
-              </>
+              </div>
             )}
           </div>
           {chapterError && !loadingChapter && renderErrorOverlay()}
@@ -2064,22 +2234,29 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         </div>
       )}
 
-      {/* Minimal bottom status bar */}
+      {/* Minimal bottom status bar (safe-pb wrapper stays mounted to protect home indicator) */}
       <footer className="shrink-0 safe-pb z-10">
-        <div
-          className="h-[26px] px-4 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums"
-          style={{ color: theme.secondary }}
-        >
-          <span className="min-w-0 truncate">
-            {chapters.length > 0
-              ? `第 ${activeChapterIndex + 1}/${chapters.length} 章 · ${progressPct}%`
-              : `${progressPct}%`}
-          </span>
-          <div className="shrink-0 flex items-center gap-2.5">
-            <span>{clockText}</span>
-            <span>{isScrollMode ? '滚动' : `${pageIndex + 1}/${totalPages}`}</span>
+        {!hideChrome && (
+          <div
+            className="h-[26px] px-4 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums"
+            style={{
+              color: theme.secondary,
+              opacity: dimChrome ? 0.48 : 1,
+              transform: chromeShiftTransform,
+              transition: 'transform 650ms ease-in-out, opacity 300ms ease',
+            }}
+          >
+            <span className="min-w-0 truncate">
+              {chapters.length > 0
+                ? `第 ${activeChapterIndex + 1}/${chapters.length} 章 · ${progressPct}%`
+                : `${progressPct}%`}
+            </span>
+            <div className="shrink-0 flex items-center gap-2.5">
+              <span>{clockText}</span>
+              <span>{isScrollMode ? '滚动' : `${pageIndex + 1}/${totalPages}`}</span>
+            </div>
           </div>
-        </div>
+        )}
       </footer>
 
       {/* Reading menus & bottom sheet overlays */}
@@ -2094,6 +2271,20 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         onOpenAiMemory={handleOpenAiMemory}
         theme={theme}
         currentPageMetrics={currentPageMetrics}
+        burnInShift={burnIn.contentShift}
+        onStartPixelRefresh={() => {
+          handleCloseAllMenus();
+          setPixelRefreshOpen(true);
+        }}
+      />
+
+      {/* Manual OLED pixel refresh sweep overlay */}
+      <PixelRefreshOverlay
+        open={pixelRefreshOpen}
+        onClose={(done) => {
+          setPixelRefreshOpen(false);
+          if (done) notify('OLED 像素养护已完成', 'success');
+        }}
       />
 
       {/* AI Companion Bottom Sheet */}

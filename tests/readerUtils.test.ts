@@ -47,6 +47,16 @@ import {
   resolveAiMemoryModel,
   shouldTriggerAutoMemory,
 } from '../src/utils/aiHelpers';
+import {
+  BURN_IN_PRESETS,
+  computeChromeShiftOffset,
+  computeContentShiftOffset,
+  computeEffectiveDimOpacity,
+  computeIdleHintOffset,
+  describeBurnInProtection,
+  getBurnInPresetPatch,
+  NORMALIZED_ORBIT,
+} from '../src/utils/burnInProtection';
 
 describe('hotkeys utility', () => {
   test('matches single-key W/S/F11 with strict modifier check and Chinese IME resilience', () => {
@@ -714,5 +724,127 @@ describe('aiHelpers utility', () => {
       missingChapters: [0, 1, 2],
       pct: 0,
     });
+  });
+});
+
+describe('burnInProtection utility', () => {
+  test('NORMALIZED_ORBIT has 16 distinct points with exact zero mean', () => {
+    expect(NORMALIZED_ORBIT.length).toBe(16);
+    const unique = new Set(NORMALIZED_ORBIT.map(([x, y]) => `${x},${y}`));
+    expect(unique.size).toBe(16);
+
+    const sumX = NORMALIZED_ORBIT.reduce((acc, [x]) => acc + x, 0);
+    const sumY = NORMALIZED_ORBIT.reduce((acc, [, y]) => acc + y, 0);
+    expect(sumX).toBe(0);
+    expect(sumY).toBe(0);
+  });
+
+  test('DEFAULT_SETTINGS enables mobile burn-in protection with balanced preset', () => {
+    expect(DEFAULT_SETTINGS.mobileBurnInEnabled).toBe(true);
+    expect(DEFAULT_SETTINGS.mobileBurnInPreset).toBe('balanced');
+    expect(DEFAULT_SETTINGS.mobileBurnInImmersive).toBe(true);
+    expect(DEFAULT_SETTINGS.mobileBurnInPixelShift).toBe(true);
+    expect(DEFAULT_SETTINGS.mobileBurnInIdleDimEnabled).toBe(true);
+  });
+
+  test('computeContentShiftOffset clamps strictly, avoids -0, and cycles cleanly over 16 steps', () => {
+    expect(computeContentShiftOffset(0, 4, 16, 6)).toEqual({ x: 0, y: 0 });
+    expect(computeContentShiftOffset(-3, 4, 16, 6)).toEqual({ x: 0, y: 0 });
+    expect(computeContentShiftOffset(Number.NaN, 4, 16, 6)).toEqual({ x: 0, y: 0 });
+    expect(computeContentShiftOffset(1, 0, 16, 6)).toEqual({ x: 0, y: 0 });
+
+    for (let step = 1; step <= 16; step++) {
+      const off = computeContentShiftOffset(step, 8, 5, 3);
+      expect(Math.abs(off.x)).toBeLessThanOrEqual(5);
+      expect(Math.abs(off.y)).toBeLessThanOrEqual(3);
+      expect(Object.is(off.x, -0)).toBe(false);
+      expect(Object.is(off.y, -0)).toBe(false);
+      expect(computeContentShiftOffset(step + 16, 8, 5, 3)).toEqual(off);
+    }
+  });
+
+  test('computeChromeShiftOffset uses independent phase and respects maxX/maxY', () => {
+    expect(computeChromeShiftOffset(0, 4)).toEqual({ x: 0, y: 0 });
+
+    let differed = false;
+    for (let step = 1; step <= 16; step++) {
+      const chrome = computeChromeShiftOffset(step, 4, 6, 2);
+      const content = computeContentShiftOffset(step, 4, 16, 6);
+      expect(Math.abs(chrome.x)).toBeLessThanOrEqual(6);
+      expect(Math.abs(chrome.y)).toBeLessThanOrEqual(2);
+      expect(Object.is(chrome.x, -0)).toBe(false);
+      expect(Object.is(chrome.y, -0)).toBe(false);
+      if (chrome.x !== content.x || chrome.y !== content.y) {
+        differed = true;
+      }
+    }
+    expect(differed).toBe(true);
+    expect(computeIdleHintOffset(0)).toEqual({ x: 0, y: 0 });
+    expect(Math.abs(computeIdleHintOffset(2, 20, 40).x)).toBeLessThanOrEqual(20);
+    expect(Math.abs(computeIdleHintOffset(4, 20, 40).y)).toBeLessThanOrEqual(40);
+  });
+
+  test('getBurnInPresetPatch returns expected configs for gentle, balanced, and strong', () => {
+    expect(BURN_IN_PRESETS.map((p) => p.id)).toEqual(['gentle', 'balanced', 'strong']);
+
+    const gentle = getBurnInPresetPatch('gentle');
+    expect(gentle.mobileBurnInPreset).toBe('gentle');
+    expect(gentle.mobileBurnInShiftAmplitudePx).toBe(2);
+    expect(gentle.mobileBurnInImmersive).toBe(false);
+    expect(gentle.mobileBurnInIdleMinutes).toBe(5);
+
+    const balanced = getBurnInPresetPatch('balanced');
+    expect(balanced.mobileBurnInPreset).toBe('balanced');
+    expect(balanced.mobileBurnInShiftAmplitudePx).toBe(4);
+    expect(balanced.mobileBurnInImmersive).toBe(true);
+    expect(balanced.mobileBurnInDimChrome).toBe(true);
+    expect(balanced.mobileBurnInHideStatusBar).toBe(false);
+
+    const strong = getBurnInPresetPatch('strong');
+    expect(strong.mobileBurnInPreset).toBe('strong');
+    expect(strong.mobileBurnInShiftAmplitudePx).toBe(6);
+    expect(strong.mobileBurnInHideStatusBar).toBe(true);
+    expect(strong.mobileBurnInOledSoftContrast).toBe(true);
+    expect(strong.mobileBurnInIdleMinutes).toBe(2);
+  });
+
+  test('computeEffectiveDimOpacity preserves base brightness formula and clamps safely', () => {
+    expect(
+      computeEffectiveDimOpacity({ brightness: 1, softContrast: false, isDarkTheme: true }),
+    ).toBe(0);
+    expect(
+      computeEffectiveDimOpacity({ brightness: 0.5, softContrast: false, isDarkTheme: false }),
+    ).toBeCloseTo(0.36, 6);
+    expect(
+      computeEffectiveDimOpacity({ brightness: 0.1, softContrast: false, isDarkTheme: false }),
+    ).toBeCloseTo(0.65 * 0.72, 6);
+    expect(
+      computeEffectiveDimOpacity({ brightness: 1, softContrast: true, isDarkTheme: true }),
+    ).toBeCloseTo(0.1, 6);
+    expect(
+      computeEffectiveDimOpacity({ brightness: 1, softContrast: true, isDarkTheme: false }),
+    ).toBeCloseTo(0.14, 6);
+    expect(
+      computeEffectiveDimOpacity({ brightness: 0.35, softContrast: true, isDarkTheme: false }),
+    ).toBeLessThanOrEqual(0.86);
+    expect(
+      computeEffectiveDimOpacity({ brightness: Number.NaN, softContrast: false, isDarkTheme: true }),
+    ).toBe(0);
+  });
+
+  test('describeBurnInProtection summarizes disabled, presets, and custom modes accurately', () => {
+    expect(
+      describeBurnInProtection({ ...DEFAULT_SETTINGS, mobileBurnInEnabled: false }),
+    ).toBe('已关闭');
+    expect(describeBurnInProtection(DEFAULT_SETTINGS)).toBe('标准 · ±4px 微移 · 3 分钟降亮');
+    expect(
+      describeBurnInProtection({
+        ...DEFAULT_SETTINGS,
+        mobileBurnInPreset: 'custom',
+        mobileBurnInPixelShift: false,
+        mobileBurnInIdleDimEnabled: false,
+        mobileBurnInHideStatusBar: true,
+      }),
+    ).toBe('自定义 · 隐藏状态栏');
   });
 });

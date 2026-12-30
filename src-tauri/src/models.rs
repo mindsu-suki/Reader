@@ -249,6 +249,18 @@ pub struct AppSettings {
     pub mobile_brightness: f32,
     pub mobile_keep_screen_on: bool,
     pub mobile_skip_first_indent: bool,
+    pub mobile_burn_in_enabled: bool,
+    pub mobile_burn_in_preset: String,
+    pub mobile_burn_in_pixel_shift: bool,
+    pub mobile_burn_in_shift_interval_sec: u32,
+    pub mobile_burn_in_shift_amplitude_px: u32,
+    pub mobile_burn_in_hide_status_bar: bool,
+    pub mobile_burn_in_dim_chrome: bool,
+    pub mobile_burn_in_immersive: bool,
+    pub mobile_burn_in_idle_dim_enabled: bool,
+    pub mobile_burn_in_idle_minutes: u32,
+    pub mobile_burn_in_idle_dim_opacity: f32,
+    pub mobile_burn_in_oled_soft_contrast: bool,
     pub enable_builtin_ad_clean: bool,
     pub custom_clean_rules: Vec<CleanRule>,
     pub chapter_regex: String,
@@ -318,6 +330,18 @@ impl Default for AppSettings {
             mobile_brightness: 1.0,
             mobile_keep_screen_on: true,
             mobile_skip_first_indent: false,
+            mobile_burn_in_enabled: true,
+            mobile_burn_in_preset: "balanced".to_string(),
+            mobile_burn_in_pixel_shift: true,
+            mobile_burn_in_shift_interval_sec: 60,
+            mobile_burn_in_shift_amplitude_px: 4,
+            mobile_burn_in_hide_status_bar: false,
+            mobile_burn_in_dim_chrome: true,
+            mobile_burn_in_immersive: true,
+            mobile_burn_in_idle_dim_enabled: true,
+            mobile_burn_in_idle_minutes: 3,
+            mobile_burn_in_idle_dim_opacity: 0.72,
+            mobile_burn_in_oled_soft_contrast: false,
             enable_builtin_ad_clean: true,
             custom_clean_rules: vec![],
             chapter_regex: String::new(),
@@ -381,6 +405,23 @@ impl AppSettings {
         self.mobile_padding_x = self.mobile_padding_x.clamp(8, 48);
         self.mobile_brightness =
             sanitize_f32(self.mobile_brightness, d.mobile_brightness, 0.2, 1.0);
+        if !matches!(
+            self.mobile_burn_in_preset.as_str(),
+            "gentle" | "balanced" | "strong" | "custom"
+        ) {
+            self.mobile_burn_in_preset = d.mobile_burn_in_preset;
+        }
+        self.mobile_burn_in_shift_interval_sec =
+            self.mobile_burn_in_shift_interval_sec.clamp(15, 300);
+        self.mobile_burn_in_shift_amplitude_px =
+            self.mobile_burn_in_shift_amplitude_px.clamp(1, 8);
+        self.mobile_burn_in_idle_minutes = self.mobile_burn_in_idle_minutes.clamp(1, 30);
+        self.mobile_burn_in_idle_dim_opacity = sanitize_f32(
+            self.mobile_burn_in_idle_dim_opacity,
+            d.mobile_burn_in_idle_dim_opacity,
+            0.30,
+            0.92,
+        );
 
         if !matches!(self.auto_page_mode.as_str(), "fixed" | "chars" | "lines") {
             self.auto_page_mode = d.auto_page_mode;
@@ -682,4 +723,57 @@ pub struct LegacyBookSource {
     pub content_filter_type: i32,
     #[serde(default)]
     pub content_filter_keyword: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppSettings;
+
+    #[test]
+    fn burn_in_settings_defaults_and_backward_compat() {
+        let mut parsed: AppSettings = serde_json::from_str(r#"{"mobileThemeId":"night-oled"}"#)
+            .expect("legacy JSON without burn-in fields should deserialize");
+        parsed.sanitize();
+        assert_eq!(parsed.mobile_theme_id, "night-oled");
+        assert!(parsed.mobile_burn_in_enabled);
+        assert_eq!(parsed.mobile_burn_in_preset, "balanced");
+        assert!(parsed.mobile_burn_in_pixel_shift);
+        assert_eq!(parsed.mobile_burn_in_shift_interval_sec, 60);
+        assert_eq!(parsed.mobile_burn_in_shift_amplitude_px, 4);
+        assert!(!parsed.mobile_burn_in_hide_status_bar);
+        assert!(parsed.mobile_burn_in_dim_chrome);
+        assert!(parsed.mobile_burn_in_immersive);
+        assert!(parsed.mobile_burn_in_idle_dim_enabled);
+        assert_eq!(parsed.mobile_burn_in_idle_minutes, 3);
+        assert!((parsed.mobile_burn_in_idle_dim_opacity - 0.72).abs() < 1e-6);
+        assert!(!parsed.mobile_burn_in_oled_soft_contrast);
+    }
+
+    #[test]
+    fn burn_in_settings_sanitize_clamps_and_whitelists() {
+        let mut s = AppSettings {
+            mobile_burn_in_preset: "invalid".to_string(),
+            mobile_burn_in_shift_interval_sec: 1,
+            mobile_burn_in_shift_amplitude_px: 99,
+            mobile_burn_in_idle_minutes: 0,
+            mobile_burn_in_idle_dim_opacity: f32::NAN,
+            ..AppSettings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.mobile_burn_in_preset, "balanced");
+        assert_eq!(s.mobile_burn_in_shift_interval_sec, 15);
+        assert_eq!(s.mobile_burn_in_shift_amplitude_px, 8);
+        assert_eq!(s.mobile_burn_in_idle_minutes, 1);
+        assert!((s.mobile_burn_in_idle_dim_opacity - 0.72).abs() < 1e-6);
+
+        s.mobile_burn_in_shift_interval_sec = 999;
+        s.mobile_burn_in_shift_amplitude_px = 0;
+        s.mobile_burn_in_idle_minutes = 120;
+        s.mobile_burn_in_idle_dim_opacity = 0.99;
+        s.sanitize();
+        assert_eq!(s.mobile_burn_in_shift_interval_sec, 300);
+        assert_eq!(s.mobile_burn_in_shift_amplitude_px, 1);
+        assert_eq!(s.mobile_burn_in_idle_minutes, 30);
+        assert!((s.mobile_burn_in_idle_dim_opacity - 0.92).abs() < 1e-6);
+    }
 }
