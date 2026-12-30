@@ -535,6 +535,8 @@ pub struct BookMemoryIndex {
 #[serde(rename_all = "camelCase")]
 pub struct AiMemorySyncResult {
     pub synced_chapters: Vec<usize>,
+    #[serde(default)]
+    pub skipped_uncached_chapters: Vec<usize>,
     pub index: BookMemoryIndex,
     pub memory: BookAiMemory,
     pub usage: AiUsageStats,

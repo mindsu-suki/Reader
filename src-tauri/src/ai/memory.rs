@@ -614,9 +614,12 @@ pub async fn sync_chapters_batch(
     };
 
     let mut available_chapters = Vec::new();
+    let mut skipped_uncached_chapters = Vec::new();
     for idx in pending {
         if let Some(ch) = load_local_chapter(storage, book_id, is_demo, idx) {
             available_chapters.push(ch);
+        } else {
+            skipped_uncached_chapters.push(idx);
         }
     }
 
@@ -625,6 +628,7 @@ pub async fn sync_chapters_batch(
         let usage = storage.load_ai_usage();
         return Ok(AiMemorySyncResult {
             synced_chapters: Vec::new(),
+            skipped_uncached_chapters,
             index,
             memory,
             usage,
@@ -641,6 +645,7 @@ pub async fn sync_chapters_batch(
             let index = storage.load_book_memory_index(book_id);
             return Ok(AiMemorySyncResult {
                 synced_chapters: Vec::new(),
+                skipped_uncached_chapters,
                 index,
                 memory: fresh_mem,
                 usage: latest_usage,
@@ -723,6 +728,7 @@ pub async fn sync_chapters_batch(
             let index = storage.load_book_memory_index(book_id);
             return Ok(AiMemorySyncResult {
                 synced_chapters: Vec::new(),
+                skipped_uncached_chapters,
                 index,
                 memory: fresh_mem,
                 usage: latest_usage,
@@ -746,6 +752,7 @@ pub async fn sync_chapters_batch(
             let index = storage.load_book_memory_index(book_id);
             return Ok(AiMemorySyncResult {
                 synced_chapters: Vec::new(),
+                skipped_uncached_chapters,
                 index,
                 memory: fresh_mem,
                 usage: latest_usage,
@@ -760,6 +767,7 @@ pub async fn sync_chapters_batch(
     let index = storage.load_book_memory_index(book_id);
     Ok(AiMemorySyncResult {
         synced_chapters: all_synced,
+        skipped_uncached_chapters,
         index,
         memory,
         usage: latest_usage,
@@ -1115,5 +1123,66 @@ mod tests {
         assert_eq!(mem.characters[0].first_chapter, 0);
         assert_eq!(mem.characters[0].last_chapter, 2);
         assert_eq!(mem.characters[0].status, "结丹");
+    }
+
+    #[tokio::test]
+    async fn sync_chapters_batch_reports_skipped_uncached_chapters() {
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "reader_memory_skipped_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let storage = Storage::new_for_test(root.clone());
+        let settings = AppSettings::default();
+        let book_id = "online-uncached-test";
+
+        let mut existing = BookAiMemory::empty(book_id);
+        existing.chapters.insert(
+            1,
+            ChapterMemoryEntry {
+                chapter_index: 1,
+                chapter_title: "第2章".to_string(),
+                summary: "已有记忆".to_string(),
+                key_events: vec![],
+                characters_mentioned: vec![],
+                updated_at: String::new(),
+            },
+        );
+        storage.save_book_ai_memory(&existing).unwrap();
+
+        let res = sync_chapters_batch(
+            &storage,
+            &settings,
+            book_id,
+            false,
+            vec![3, 1, 3, 2],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(res.synced_chapters.is_empty());
+        assert_eq!(res.skipped_uncached_chapters, vec![2, 3]);
+        let json = serde_json::to_value(&res).unwrap();
+        assert_eq!(json["skippedUncachedChapters"], serde_json::json!([2, 3]));
+
+        let res_force = sync_chapters_batch(
+            &storage,
+            &settings,
+            book_id,
+            false,
+            vec![3, 1, 2],
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(res_force.synced_chapters.is_empty());
+        assert_eq!(res_force.skipped_uncached_chapters, vec![1, 2, 3]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

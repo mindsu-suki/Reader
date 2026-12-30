@@ -164,7 +164,7 @@ interface ReaderStore {
   syncBookMemory: (
     bookId: string,
     chapterIndices: number[],
-    options?: { force?: boolean; silent?: boolean },
+    options?: { force?: boolean; silent?: boolean; fetchUncached?: boolean },
   ) => Promise<AiMemorySyncResult | null>;
   clearBookMemory: (bookId: string) => Promise<void>;
   clearAllAiCache: () => Promise<void>;
@@ -1424,7 +1424,12 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     });
 
     try {
-      const res = await api.aiSyncBookMemory(bookId, validIndices, options?.force ?? false);
+      const res = await api.aiSyncBookMemory(
+        bookId,
+        validIndices,
+        options?.force ?? false,
+        Boolean(options?.fetchUncached),
+      );
       if (startGlobalSeq !== globalMemoryClearSeq || startBookSeq !== getBookClearSeq(bookId)) {
         return null;
       }
@@ -1435,6 +1440,20 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       } else {
         delete nextCounts[bookId];
       }
+      const latestChapters = get().chapters;
+      let nextChapters = latestChapters;
+      if (
+        res.syncedChapters.length > 0 &&
+        get().activeBookId === bookId &&
+        get().chaptersBookId === bookId
+      ) {
+        const syncedSet = new Set(res.syncedChapters);
+        if (latestChapters.some((c) => syncedSet.has(c.index) && !c.cached)) {
+          nextChapters = latestChapters.map((c) =>
+            syncedSet.has(c.index) && !c.cached ? { ...c, cached: true } : c,
+          );
+        }
+      }
       set({
         aiUsage: res.usage,
         memoryCountsByBook: nextCounts,
@@ -1442,12 +1461,21 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
           ...get().memorizedChaptersByBook,
           [bookId]: res.index.memorizedChapters,
         },
+        ...(nextChapters !== latestChapters ? { chapters: nextChapters } : {}),
       });
       if (!options?.silent) {
-        if (res.syncedChapters.length > 0) {
-          get().notify(`已记住 ${res.syncedChapters.length} 章剧情`, 'success');
+        const skippedCount = res.skippedUncachedChapters?.length ?? 0;
+        if (res.syncedChapters.length === 0 && skippedCount > 0) {
+          get().notify(`跳过 ${skippedCount} 章未缓存正文，暂未生成新记忆`, 'info');
+        } else if (res.syncedChapters.length > 0) {
+          get().notify(
+            skippedCount > 0
+              ? `已记住 ${res.syncedChapters.length} 章剧情（跳过 ${skippedCount} 章未缓存）`
+              : `已记住 ${res.syncedChapters.length} 章剧情`,
+            'success',
+          );
         } else {
-          get().notify('所选章节已在记忆中', 'info');
+          get().notify('所选章节均已记忆或无待处理内容', 'info');
         }
       }
       return res;

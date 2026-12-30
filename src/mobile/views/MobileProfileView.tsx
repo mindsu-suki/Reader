@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   BookOpen,
+  Check,
   CheckCircle2,
   ChevronRight,
+  ClipboardPaste,
   Download,
   Eye,
   EyeOff,
@@ -11,10 +13,12 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  Search,
   Shield,
   Sparkles,
   Timer,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { api } from '../../services/api';
@@ -40,6 +44,7 @@ import {
   getAppChromeColors,
   getMobileTheme,
 } from '../mobileThemes';
+import { MobileSheet } from '../components/MobileSheet';
 
 export interface MobileProfileViewProps {
   isDark: boolean;
@@ -175,6 +180,13 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
 
   const [aiDailyLimitDraft, setAiDailyLimitDraft] = useState(String(settings.aiDailyCallLimit));
   const [aiDailyLimitDirty, setAiDailyLimitDirty] = useState(false);
+  const [customDailyLimitOpen, setCustomDailyLimitOpen] = useState(false);
+
+  // AI picker sheets state
+  const [presetPickerOpen, setPresetPickerOpen] = useState(false);
+  const [modelPickerTarget, setModelPickerTarget] = useState<'main' | 'memory' | null>(null);
+  const [modelSearchQuery, setModelSearchQuery] = useState('');
+  const [customModelDraft, setCustomModelDraft] = useState('');
 
   // AI gateway actions state
   const [fetchedModels, setFetchedModels] = useState<AiModelInfo[]>([]);
@@ -367,12 +379,16 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
 
   const closeSubPage = useCallback(() => {
     flushDirtyDrafts();
+    setModelPickerTarget(null);
+    setPresetPickerOpen(false);
     setConfirmClearCache(false);
     setActiveSubPage(null);
   }, [flushDirtyDrafts]);
 
   const openSubPage = useCallback(
     (page: ProfileSubPage) => {
+      setModelPickerTarget(null);
+      setPresetPickerOpen(false);
       setConfirmClearCache(false);
       if (page === 'ai') {
         void refreshAiUsage();
@@ -382,7 +398,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
     [refreshAiUsage],
   );
 
-  // Android hardware Back handler for active sub-page / inline confirm
+  // Android hardware Back handler for layered sheets / inline confirm / active sub-page
   useEffect(() => {
     if (!backHandlerRef) return;
     if (!activeSubPage) {
@@ -390,6 +406,14 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
       return;
     }
     backHandlerRef.current = () => {
+      if (modelPickerTarget !== null) {
+        setModelPickerTarget(null);
+        return true;
+      }
+      if (presetPickerOpen) {
+        setPresetPickerOpen(false);
+        return true;
+      }
       if (activeSubPage === 'ai' && confirmClearCache) {
         setConfirmClearCache(false);
         return true;
@@ -400,21 +424,38 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
     return () => {
       backHandlerRef.current = null;
     };
-  }, [backHandlerRef, activeSubPage, confirmClearCache, closeSubPage]);
+  }, [backHandlerRef, activeSubPage, modelPickerTarget, presetPickerOpen, confirmClearCache, closeSubPage]);
 
   // Derived summaries for clean hub rows
   const currentTheme = getMobileTheme(settings.mobileThemeId);
   const aiReady = useMemo(() => isAiConfigured(settings), [settings]);
   const aiDraftIsLocal = useMemo(() => isLocalAiBaseUrl(aiBaseUrlDraft), [aiBaseUrlDraft]);
-  const activePresetId = useMemo(() => {
+  const aiBaseUrlPreview = useMemo(() => {
+    const trimmed = aiBaseUrlDraft.trim();
+    if (!trimmed || validateAiBaseUrl(trimmed)) return null;
+    return `${normalizeAiBaseUrl(trimmed)}/chat/completions`;
+  }, [aiBaseUrlDraft]);
+  const activePreset = useMemo(() => {
     const normalized = normalizeAiBaseUrl(aiBaseUrlDraft).toLowerCase();
     if (!normalized) return null;
     return (
       AI_PROVIDER_PRESETS.find(
         (p) => p.baseUrl && normalizeAiBaseUrl(p.baseUrl).toLowerCase() === normalized,
-      )?.id ?? null
+      ) ?? null
     );
   }, [aiBaseUrlDraft]);
+  const filteredModels = useMemo(() => {
+    const q = modelSearchQuery.trim().toLowerCase();
+    if (!q) return fetchedModels;
+    return fetchedModels.filter(
+      (m) =>
+        m.id.toLowerCase().includes(q) ||
+        (m.displayName || '').toLowerCase().includes(q) ||
+        (m.ownedBy || '').toLowerCase().includes(q),
+    );
+  }, [fetchedModels, modelSearchQuery]);
+  const isCustomDailyLimit = ![0, 50, 100, 300].includes(settings.aiDailyCallLimit);
+  const showCustomDailyLimitInput = customDailyLimitOpen || isCustomDailyLimit;
 
   const todayCalls = aiUsage?.todayCalls ?? 0;
   const todayTokens = (aiUsage?.todayPromptTokens ?? 0) + (aiUsage?.todayCompletionTokens ?? 0);
@@ -462,7 +503,25 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
   }`;
 
   // Handlers
-  const handleSelectAiPreset = async (preset: AiProviderPreset) => {
+  const handleSelectAiPreset = (preset: AiProviderPreset) => {
+    setPresetPickerOpen(false);
+    if (!preset.baseUrl) {
+      return;
+    }
+
+    const nextBaseUrl = preset.baseUrl;
+    const nextModel = preset.defaultModel || aiModelDraft;
+    const nextMemoryModel = preset.defaultMemoryModel || aiMemoryModelDraft;
+
+    const changed =
+      normalizeAiBaseUrl(nextBaseUrl) !== normalizeAiBaseUrl(aiBaseUrlDraft) ||
+      nextModel !== aiModelDraft ||
+      nextMemoryModel !== aiMemoryModelDraft;
+
+    if (!changed) {
+      return;
+    }
+
     aiModelsSeqRef.current += 1;
     aiTestSeqRef.current += 1;
     setLoadingModels(false);
@@ -473,23 +532,61 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
     setAiTestErr(null);
     setAiBaseUrlErr(null);
 
-    const nextBaseUrl = preset.baseUrl;
-    const nextModel = preset.defaultModel || aiModelDraft;
-    const nextMemoryModel = preset.defaultMemoryModel || aiMemoryModelDraft;
-
     setAiBaseUrlDraft(nextBaseUrl);
     setAiModelDraft(nextModel);
     setAiMemoryModelDraft(nextMemoryModel);
-    setAiDraftsDirty(false);
+    setAiDraftsDirty(true);
+    notify(`已填入 ${preset.label} 模板`, 'info');
+  };
 
-    const ok = await updateSettings({
-      aiBaseUrl: normalizeAiBaseUrl(nextBaseUrl),
-      aiModel: nextModel.trim(),
-      aiMemoryModel: nextMemoryModel.trim(),
-    });
-    if (ok && mountedRef.current) {
-      notify(`已切换至 ${preset.label}`, 'success');
+  const handlePasteApiKey = async () => {
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.readText !== 'function') {
+        notify('请长按输入框手动粘贴', 'info');
+        return;
+      }
+      const raw = await navigator.clipboard.readText();
+      if (!mountedRef.current) return;
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        notify('请长按输入框手动粘贴', 'info');
+        return;
+      }
+      aiModelsSeqRef.current += 1;
+      aiTestSeqRef.current += 1;
+      setLoadingModels(false);
+      setTestingAi(false);
+      setFetchedModels([]);
+      setModelsErr(null);
+      setAiTestResult(null);
+      setAiTestErr(null);
+      setAiApiKeyDraft(trimmed);
+      setAiDraftsDirty(true);
+      notify('已粘贴 API Key', 'success');
+    } catch {
+      if (mountedRef.current) {
+        notify('请长按输入框手动粘贴', 'info');
+      }
     }
+  };
+
+  const applyModelSelection = (target: 'main' | 'memory', rawValue: string) => {
+    const chosen = rawValue.trim();
+    if (target === 'main') {
+      if (!chosen) return;
+      if (chosen !== aiModelDraft) {
+        aiTestSeqRef.current += 1;
+        setTestingAi(false);
+        setAiTestResult(null);
+        setAiTestErr(null);
+      }
+      setAiModelDraft(chosen);
+      setAiDraftsDirty(true);
+    } else {
+      setAiMemoryModelDraft(chosen);
+      setAiDraftsDirty(true);
+    }
+    setModelPickerTarget(null);
   };
 
   const commitAiSettings = async (options?: {
@@ -552,18 +649,18 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
     }
   };
 
-  const handleFetchAiModels = async () => {
+  const handleFetchAiModels = async (options?: { silent?: boolean }) => {
     if (loadingModels) return;
     const err = validateAiBaseUrl(aiBaseUrlDraft);
     setAiBaseUrlErr(err);
     if (err) {
-      notify(err, 'error');
+      if (!options?.silent) notify(err, 'error');
       return;
     }
     const baseUrl = normalizeAiBaseUrl(aiBaseUrlDraft);
     if (!baseUrl) {
       setAiBaseUrlErr('请先填写 API Base URL');
-      notify('请先填写 API Base URL', 'error');
+      if (!options?.silent) notify('请先填写 API Base URL', 'error');
       return;
     }
     const seq = ++aiModelsSeqRef.current;
@@ -575,18 +672,34 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
       setFetchedModels(list);
       if (list.length === 0) {
         setModelsErr('接口未返回可用模型，请手动输入模型 ID');
-      } else {
+      } else if (!options?.silent) {
         notify(`已拉取 ${list.length} 个可用模型`, 'success');
       }
     } catch (e) {
       if (!mountedRef.current || seq !== aiModelsSeqRef.current) return;
       const msg = e instanceof Error ? e.message : String(e);
       setModelsErr(msg);
-      notify(`拉取模型失败：${msg}`, 'error');
+      if (!options?.silent) {
+        notify(`拉取模型失败：${msg}`, 'error');
+      }
     } finally {
       if (mountedRef.current && seq === aiModelsSeqRef.current) {
         setLoadingModels(false);
       }
+    }
+  };
+
+  const openModelPicker = (target: 'main' | 'memory') => {
+    setModelSearchQuery('');
+    setCustomModelDraft(target === 'main' ? aiModelDraft : aiMemoryModelDraft);
+    setModelPickerTarget(target);
+    if (
+      fetchedModels.length === 0 &&
+      aiBaseUrlDraft.trim() &&
+      !validateAiBaseUrl(aiBaseUrlDraft) &&
+      !loadingModels
+    ) {
+      void handleFetchAiModels({ silent: true });
     }
   };
 
@@ -599,6 +712,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
       return;
     }
     const baseUrl = normalizeAiBaseUrl(aiBaseUrlDraft);
+    const apiKey = aiApiKeyDraft.trim();
     const model = aiModelDraft.trim();
     if (!baseUrl) {
       setAiBaseUrlErr('请先填写 API Base URL');
@@ -615,12 +729,47 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
     setAiTestResult(null);
     setAiTestErr(null);
     try {
-      const res = await api.aiTestConnection(baseUrl, aiApiKeyDraft.trim(), model);
+      const res = await api.aiTestConnection(baseUrl, apiKey, model);
       if (!mountedRef.current || seq !== aiTestSeqRef.current) return;
       setAiTestResult(res);
       void refreshAiUsage();
       if (res.ok) {
-        notify(`连接成功 (${res.latencyMs}ms)`, 'success');
+        const latestSnap = aiFlushRef.current;
+        const currentSettings = useReaderStore.getState().settings;
+        const nextMemoryModel = latestSnap.memoryModel.trim();
+        const patch: Partial<AppSettings> = {};
+        if (baseUrl !== currentSettings.aiBaseUrl) patch.aiBaseUrl = baseUrl;
+        if (apiKey !== currentSettings.aiApiKey) patch.aiApiKey = apiKey;
+        if (model !== currentSettings.aiModel) patch.aiModel = model;
+        if (nextMemoryModel !== currentSettings.aiMemoryModel) {
+          patch.aiMemoryModel = nextMemoryModel;
+        }
+        const hasDiff = Object.keys(patch).length > 0;
+        if (latestSnap.dirty && hasDiff) {
+          const saved = await updateSettings(patch);
+          if (!mountedRef.current || seq !== aiTestSeqRef.current) return;
+          if (saved) {
+            setAiBaseUrlDraft(baseUrl);
+            setAiApiKeyDraft(apiKey);
+            setAiModelDraft(model);
+            if (aiFlushRef.current.memoryModel.trim() === nextMemoryModel) {
+              setAiMemoryModelDraft(nextMemoryModel);
+              setAiDraftsDirty(false);
+            }
+            notify(`连接成功并已保存 (${res.latencyMs}ms)`, 'success');
+          } else {
+            notify(`连接成功 (${res.latencyMs}ms)`, 'success');
+          }
+        } else {
+          if (latestSnap.dirty && !hasDiff) {
+            setAiBaseUrlDraft(baseUrl);
+            setAiApiKeyDraft(apiKey);
+            setAiModelDraft(model);
+            setAiMemoryModelDraft(nextMemoryModel);
+            setAiDraftsDirty(false);
+          }
+          notify(`连接成功 (${res.latencyMs}ms)`, 'success');
+        }
       } else {
         notify('连接测试未通过', 'error');
       }
@@ -806,7 +955,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                     className="text-[10.5px] font-mono font-semibold px-1.5 py-0.5 rounded-full shrink-0"
                     style={{ backgroundColor: c.input, color: c.secondary }}
                   >
-                    v4.4.0
+                    v4.4.1
                   </span>
                 </div>
                 <p className="text-[12px] mt-0.5 truncate" style={{ color: c.muted }}>
@@ -947,7 +1096,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
           <span className="truncate font-mono min-w-0" title={dataDir}>
             {dataDir ? `数据目录：${dataDir}` : '本地存储已就绪'}
           </span>
-          <span className="shrink-0 font-mono whitespace-nowrap">v4.4.0</span>
+          <span className="shrink-0 font-mono whitespace-nowrap">v4.4.1</span>
         </footer>
       </div>
 
@@ -980,15 +1129,30 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                 {SUB_PAGE_TITLES[activeSubPage]}
               </h2>
               {activeSubPage === 'ai' && (
-                <span
-                  className="text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0 mr-2 whitespace-nowrap"
-                  style={{
-                    backgroundColor: aiReady ? 'rgba(16, 185, 129, 0.14)' : c.input,
-                    color: aiReady ? '#10B981' : c.muted,
-                  }}
-                >
-                  {aiReady ? '已就绪' : '未配置'}
-                </span>
+                <div className="flex items-center gap-1.5 shrink-0 mr-2">
+                  {aiDraftsDirty && (
+                    <span
+                      className="text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap"
+                      style={{
+                        backgroundColor: isDark
+                          ? 'rgba(245, 158, 11, 0.16)'
+                          : 'rgba(245, 158, 11, 0.14)',
+                        color: isDark ? '#FBBF24' : '#D97706',
+                      }}
+                    >
+                      未保存
+                    </span>
+                  )}
+                  <span
+                    className="text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap"
+                    style={{
+                      backgroundColor: aiReady ? 'rgba(16, 185, 129, 0.14)' : c.input,
+                      color: aiReady ? '#10B981' : c.muted,
+                    }}
+                  >
+                    {aiReady ? '已就绪' : '未配置'}
+                  </span>
+                </div>
               )}
             </div>
           </header>
@@ -1011,36 +1175,31 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                     <h3 className="text-[15px] font-bold">网关与模型配置</h3>
                   </div>
 
-                  {/* Provider Preset Chips */}
-                  <div className="space-y-2">
-                    <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
-                      快速网关预设
+                  {/* Single-line Provider Template Picker */}
+                  <button
+                    type="button"
+                    onClick={() => setPresetPickerOpen(true)}
+                    className="w-full min-h-[46px] px-3 rounded-xl border flex items-center justify-between gap-2 text-left active:opacity-80"
+                    style={{ backgroundColor: c.input, borderColor: c.border }}
+                  >
+                    <span className="text-[13px] font-medium shrink-0" style={{ color: c.secondary }}>
+                      服务商模板
                     </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      {AI_PROVIDER_PRESETS.map((preset) => {
-                        const active = activePresetId === preset.id;
-                        return (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            onPointerDown={(e) => e.preventDefault()}
-                            onClick={() => void handleSelectAiPreset(preset)}
-                            title={preset.note}
-                            className="min-h-[34px] px-2.5 rounded-xl border text-[12px] font-medium whitespace-nowrap transition-colors active:opacity-80"
-                            style={{
-                              backgroundColor: active ? c.accentSoft : c.input,
-                              borderColor: active ? c.accent : c.border,
-                              color: active ? c.accent : c.secondary,
-                            }}
-                          >
-                            {preset.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
+                    <span className="flex items-center gap-1 min-w-0">
+                      <span className="text-[13px] font-semibold truncate" style={{ color: c.text }}>
+                        {activePreset?.label ?? '自定义网关'}
+                      </span>
+                      <span className="text-[11.5px] shrink-0" style={{ color: c.accent }}>
+                        切换
+                      </span>
+                      <ChevronRight
+                        className="w-4 h-4 shrink-0 opacity-65"
+                        style={{ color: c.muted }}
+                      />
+                    </span>
+                  </button>
 
-                  {/* Credentials & Models */}
+                  {/* Credentials */}
                   <div className="space-y-3 pt-2 border-t" style={{ borderColor: c.border }}>
                     <div className="space-y-1.5">
                       <label
@@ -1050,39 +1209,74 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                       >
                         API Base URL
                       </label>
-                      <input
-                        id="mobile-ai-baseurl-input"
-                        type="url"
-                        inputMode="url"
-                        autoCapitalize="none"
-                        autoCorrect="off"
-                        autoComplete="off"
-                        spellCheck={false}
-                        value={aiBaseUrlDraft}
-                        onChange={(e) => {
-                          aiModelsSeqRef.current += 1;
-                          aiTestSeqRef.current += 1;
-                          setLoadingModels(false);
-                          setTestingAi(false);
-                          setFetchedModels([]);
-                          setModelsErr(null);
-                          setAiBaseUrlDraft(e.target.value);
-                          setAiDraftsDirty(true);
-                          if (aiBaseUrlErr) setAiBaseUrlErr(null);
-                          setAiTestResult(null);
-                          setAiTestErr(null);
-                        }}
-                        onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
-                        placeholder="https://api.openai.com/v1 或 https://your-gateway.example/v1"
-                        className="w-full min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
+                      <div
+                        className="flex items-center gap-1 pr-1 rounded-xl border min-w-0"
                         style={{
                           backgroundColor: c.input,
                           borderColor: aiBaseUrlErr ? '#EF4444' : c.border,
-                          color: c.text,
                         }}
-                      />
-                      {aiBaseUrlErr && (
+                      >
+                        <input
+                          id="mobile-ai-baseurl-input"
+                          type="url"
+                          inputMode="url"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={aiBaseUrlDraft}
+                          onChange={(e) => {
+                            aiModelsSeqRef.current += 1;
+                            aiTestSeqRef.current += 1;
+                            setLoadingModels(false);
+                            setTestingAi(false);
+                            setFetchedModels([]);
+                            setModelsErr(null);
+                            setAiBaseUrlDraft(e.target.value);
+                            setAiDraftsDirty(true);
+                            if (aiBaseUrlErr) setAiBaseUrlErr(null);
+                            setAiTestResult(null);
+                            setAiTestErr(null);
+                          }}
+                          placeholder="https://api.openai.com/v1 或 https://your-gateway.example/v1"
+                          className="flex-1 min-w-0 min-h-[42px] px-3 bg-transparent font-mono text-[12.5px] outline-none"
+                          style={{ color: c.text }}
+                        />
+                        {aiBaseUrlDraft.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              aiModelsSeqRef.current += 1;
+                              aiTestSeqRef.current += 1;
+                              setLoadingModels(false);
+                              setTestingAi(false);
+                              setFetchedModels([]);
+                              setModelsErr(null);
+                              setAiBaseUrlDraft('');
+                              setAiDraftsDirty(true);
+                              setAiBaseUrlErr(null);
+                              setAiTestResult(null);
+                              setAiTestErr(null);
+                            }}
+                            className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 active:opacity-70"
+                            style={{ color: c.muted }}
+                            aria-label="清空 API Base URL"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                      {aiBaseUrlErr ? (
                         <span className="block text-[11px] text-red-500">{aiBaseUrlErr}</span>
+                      ) : (
+                        aiBaseUrlPreview && (
+                          <p
+                            className="font-mono text-[10.5px] break-all leading-snug"
+                            style={{ color: c.muted }}
+                          >
+                            实际请求：{aiBaseUrlPreview}
+                          </p>
+                        )
                       )}
                     </div>
 
@@ -1102,7 +1296,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                         )}
                       </div>
                       <div
-                        className="flex items-center gap-1 pr-1.5 rounded-xl border"
+                        className="flex items-center gap-0.5 pr-1 rounded-xl border min-w-0"
                         style={{ backgroundColor: c.input, borderColor: c.border }}
                       >
                         <input
@@ -1125,61 +1319,153 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                             setAiTestResult(null);
                             setAiTestErr(null);
                           }}
-                          onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
                           placeholder={
                             aiDraftIsLocal ? '本地 Ollama 通常无需填写' : '输入 sk-... 或网关密钥'
                           }
-                          className="flex-1 min-w-0 min-h-[42px] px-3 bg-transparent font-mono text-[12.5px] outline-none"
+                          className="flex-1 min-w-0 min-h-[42px] pl-3 pr-1 bg-transparent font-mono text-[12.5px] outline-none"
                           style={{ color: c.text }}
                         />
                         <button
                           type="button"
-                          onPointerDown={(e) => e.preventDefault()}
+                          onClick={() => void handlePasteApiKey()}
+                          className="h-8 px-2 rounded-lg text-[11px] font-semibold flex items-center gap-0.5 shrink-0 whitespace-nowrap active:opacity-70"
+                          style={{ backgroundColor: c.card, color: c.accent }}
+                          aria-label="粘贴 API Key"
+                        >
+                          <ClipboardPaste className="w-3 h-3 shrink-0" />
+                          <span>粘贴</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => setShowApiKey((v) => !v)}
-                          className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 active:opacity-70"
+                          className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 active:opacity-70"
                           style={{ color: c.muted }}
                           aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
                         >
                           {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                         </button>
+                        {aiApiKeyDraft.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              aiModelsSeqRef.current += 1;
+                              aiTestSeqRef.current += 1;
+                              setLoadingModels(false);
+                              setTestingAi(false);
+                              setFetchedModels([]);
+                              setModelsErr(null);
+                              setAiApiKeyDraft('');
+                              setAiDraftsDirty(true);
+                              setAiTestResult(null);
+                              setAiTestErr(null);
+                            }}
+                            className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 active:opacity-70"
+                            style={{ color: c.muted }}
+                            aria-label="清空 API Key"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </div>
+                  </div>
 
-                    {/* Action Row */}
-                    <div className="grid grid-cols-3 gap-1.5">
+                  {/* Model Selection Rows */}
+                  <div className="space-y-2 pt-2 border-t" style={{ borderColor: c.border }}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-medium" style={{ color: c.secondary }}>
+                        模型选择
+                      </span>
                       <button
                         type="button"
-                        onPointerDown={(e) => e.preventDefault()}
-                        onClick={() => void commitAiSettings()}
-                        className="min-w-0 min-h-[40px] px-1.5 rounded-xl text-[12px] font-semibold whitespace-nowrap overflow-hidden truncate active:opacity-85"
-                        style={{
-                          backgroundColor: aiDraftsDirty ? c.accent : c.accentSoft,
-                          color: aiDraftsDirty ? '#FFFFFF' : c.accent,
-                        }}
-                      >
-                        保存配置
-                      </button>
-                      <button
-                        type="button"
-                        onPointerDown={(e) => e.preventDefault()}
                         onClick={() => void handleFetchAiModels()}
                         disabled={loadingModels}
-                        className="min-w-0 min-h-[40px] px-1.5 rounded-xl border text-[12px] font-semibold whitespace-nowrap overflow-hidden truncate flex items-center justify-center gap-1 disabled:opacity-55 active:opacity-80"
-                        style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+                        className="min-h-[28px] px-2.5 rounded-full border text-[11px] font-semibold flex items-center gap-1 shrink-0 whitespace-nowrap disabled:opacity-55 active:opacity-80"
+                        style={{
+                          backgroundColor:
+                            fetchedModels.length > 0 && !loadingModels ? c.accentSoft : c.input,
+                          borderColor:
+                            fetchedModels.length > 0 && !loadingModels ? c.accent : c.border,
+                          color:
+                            fetchedModels.length > 0 && !loadingModels ? c.accent : c.secondary,
+                        }}
                       >
-                        {loadingModels && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
-                        <span className="truncate">{loadingModels ? '拉取中' : '拉取模型'}</span>
+                        {loadingModels ? (
+                          <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                        ) : (
+                          <RefreshCw className="w-3 h-3 shrink-0" />
+                        )}
+                        <span>
+                          {loadingModels
+                            ? '拉取中…'
+                            : fetchedModels.length > 0
+                              ? `已拉取 ${fetchedModels.length} 个`
+                              : '拉取模型'}
+                        </span>
                       </button>
+                    </div>
+
+                    <div
+                      className="rounded-xl border overflow-hidden divide-y"
+                      style={{
+                        backgroundColor: c.input,
+                        borderColor: c.border,
+                      }}
+                    >
                       <button
                         type="button"
-                        onPointerDown={(e) => e.preventDefault()}
-                        onClick={() => void handleTestAiConnection()}
-                        disabled={testingAi}
-                        className="min-w-0 min-h-[40px] px-1.5 rounded-xl border text-[12px] font-semibold whitespace-nowrap overflow-hidden truncate flex items-center justify-center gap-1 disabled:opacity-55 active:opacity-80"
-                        style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+                        onClick={() => openModelPicker('main')}
+                        className="w-full min-h-[54px] px-3 py-2 flex items-center justify-between gap-2 text-left active:opacity-75"
+                        style={{ borderColor: c.border }}
                       >
-                        {testingAi && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
-                        <span className="truncate">{testingAi ? '测试中' : '测试连接'}</span>
+                        <div className="min-w-0 shrink-0">
+                          <div className="text-[13px] font-semibold" style={{ color: c.text }}>
+                            主模型
+                          </div>
+                          <div className="text-[10.5px] mt-0.5" style={{ color: c.muted }}>
+                            问答 / 精修 / 书源规则
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 min-w-0 max-w-[54%] justify-end">
+                          <span
+                            className={`text-[12px] truncate ${aiModelDraft ? 'font-mono' : ''}`}
+                            style={{ color: aiModelDraft ? c.text : c.muted }}
+                          >
+                            {aiModelDraft || '点击选择'}
+                          </span>
+                          <ChevronRight
+                            className="w-4 h-4 shrink-0 opacity-65"
+                            style={{ color: c.muted }}
+                          />
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => openModelPicker('memory')}
+                        className="w-full min-h-[54px] px-3 py-2 flex items-center justify-between gap-2 text-left active:opacity-75"
+                        style={{ borderColor: c.border }}
+                      >
+                        <div className="min-w-0 shrink-0">
+                          <div className="text-[13px] font-semibold" style={{ color: c.text }}>
+                            记忆小模型
+                          </div>
+                          <div className="text-[10.5px] mt-0.5" style={{ color: c.muted }}>
+                            摘要与人物沉淀，可选
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 min-w-0 max-w-[54%] justify-end">
+                          <span
+                            className={`text-[12px] truncate ${aiMemoryModelDraft ? 'font-mono' : ''}`}
+                            style={{ color: aiMemoryModelDraft ? c.text : c.muted }}
+                          >
+                            {aiMemoryModelDraft || '跟随主模型'}
+                          </span>
+                          <ChevronRight
+                            className="w-4 h-4 shrink-0 opacity-65"
+                            style={{ color: c.muted }}
+                          />
+                        </div>
                       </button>
                     </div>
 
@@ -1192,183 +1478,66 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                         <span>{modelsErr}</span>
                       </div>
                     )}
+                  </div>
 
-                    {(aiTestResult || aiTestErr) && (
-                      <div
-                        className="rounded-xl border px-3 py-2 text-[11.5px] space-y-1 break-words"
-                        style={{
-                          backgroundColor: aiTestResult?.ok
-                            ? 'rgba(16, 185, 129, 0.1)'
-                            : 'rgba(239, 68, 68, 0.1)',
-                          borderColor: aiTestResult?.ok
-                            ? 'rgba(16, 185, 129, 0.35)'
-                            : 'rgba(239, 68, 68, 0.35)',
-                          color: aiTestResult?.ok ? '#10B981' : '#EF4444',
-                        }}
-                      >
-                        <div className="flex items-center gap-1.5 font-semibold min-w-0">
-                          {aiTestResult?.ok ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                          ) : (
-                            <XCircle className="w-3.5 h-3.5 shrink-0" />
-                          )}
-                          <span className="truncate">
-                            {aiTestResult
-                              ? aiTestResult.ok
-                                ? `连接成功 · ${aiTestResult.latencyMs}ms · ${aiTestResult.model}`
-                                : `连接失败 · ${aiTestResult.latencyMs}ms`
-                              : aiTestErr}
-                          </span>
-                        </div>
-                        {aiTestResult?.reply && (
-                          <p className="text-[11px] opacity-90 line-clamp-2" style={{ color: c.text }}>
-                            回复：{aiTestResult.reply}
-                          </p>
+                  {(aiTestResult || aiTestErr) && (
+                    <div
+                      className="rounded-xl border px-3 py-2 text-[11.5px] space-y-1 break-words"
+                      style={{
+                        backgroundColor: aiTestResult?.ok
+                          ? 'rgba(16, 185, 129, 0.1)'
+                          : 'rgba(239, 68, 68, 0.1)',
+                        borderColor: aiTestResult?.ok
+                          ? 'rgba(16, 185, 129, 0.35)'
+                          : 'rgba(239, 68, 68, 0.35)',
+                        color: aiTestResult?.ok ? '#10B981' : '#EF4444',
+                      }}
+                    >
+                      <div className="flex items-center gap-1.5 font-semibold min-w-0">
+                        {aiTestResult?.ok ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <XCircle className="w-3.5 h-3.5 shrink-0" />
                         )}
+                        <span className="truncate">
+                          {aiTestResult
+                            ? aiTestResult.ok
+                              ? `连接成功 · ${aiTestResult.latencyMs}ms · ${aiTestResult.model}`
+                              : `连接失败 · ${aiTestResult.latencyMs}ms`
+                            : aiTestErr}
+                        </span>
                       </div>
-                    )}
-
-                    {/* Main Model */}
-                    <div className="space-y-1.5">
-                      <label
-                        htmlFor="mobile-ai-model-input"
-                        className="text-[12px] font-medium block"
-                        style={{ color: c.secondary }}
-                      >
-                        主模型
-                        <span className="text-[11px] ml-1.5 opacity-75" style={{ color: c.muted }}>
-                          问答 / 精修 / 书源规则
-                        </span>
-                      </label>
-                      <input
-                        id="mobile-ai-model-input"
-                        autoCapitalize="none"
-                        autoCorrect="off"
-                        spellCheck={false}
-                        value={aiModelDraft}
-                        onChange={(e) => {
-                          setAiModelDraft(e.target.value);
-                          setAiDraftsDirty(true);
-                        }}
-                        onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
-                        placeholder="例如 gpt-4o-mini / deepseek-chat"
-                        className="w-full min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
-                        style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
-                      />
-                      {fetchedModels.length > 0 && (
-                        <div className="space-y-1.5">
-                          <select
-                            value={
-                              fetchedModels.some((m) => m.id === aiModelDraft) ? aiModelDraft : ''
-                            }
-                            onChange={(e) => {
-                              const chosen = e.target.value;
-                              if (!chosen) return;
-                              setAiModelDraft(chosen);
-                              void commitAiSettings({
-                                silentIfUnchanged: true,
-                                overrides: { model: chosen },
-                              });
-                            }}
-                            className="w-full min-w-0 min-h-[38px] px-2.5 rounded-xl border font-mono text-[12px] outline-none"
-                            style={{ backgroundColor: c.card, borderColor: c.border, color: c.text }}
-                            aria-label="从列表选择主模型"
-                          >
-                            <option value="">
-                              从已拉取列表快速选择主模型 ({fetchedModels.length})
-                            </option>
-                            {fetchedModels.map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.displayName || m.id}
-                              </option>
-                            ))}
-                          </select>
-                          <div className="flex flex-wrap gap-1.5 pb-0.5">
-                            {fetchedModels.slice(0, 12).map((m) => {
-                              const active = aiModelDraft === m.id;
-                              return (
-                                <button
-                                  key={`main-${m.id}`}
-                                  type="button"
-                                  onPointerDown={(e) => e.preventDefault()}
-                                  onClick={() => {
-                                    setAiModelDraft(m.id);
-                                    void commitAiSettings({
-                                      silentIfUnchanged: true,
-                                      overrides: { model: m.id },
-                                    });
-                                  }}
-                                  className="min-h-[30px] px-2 rounded-lg border font-mono text-[11px] whitespace-nowrap shrink-0"
-                                  style={{
-                                    backgroundColor: active ? c.accentSoft : c.input,
-                                    borderColor: active ? c.accent : c.border,
-                                    color: active ? c.accent : c.secondary,
-                                  }}
-                                >
-                                  {m.id}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
+                      {aiTestResult?.reply && (
+                        <p className="text-[11px] opacity-90 line-clamp-2" style={{ color: c.text }}>
+                          回复：{aiTestResult.reply}
+                        </p>
                       )}
                     </div>
+                  )}
 
-                    {/* Memory Model */}
-                    <div className="space-y-1.5">
-                      <label
-                        htmlFor="mobile-ai-memory-model-input"
-                        className="text-[12px] font-medium block"
-                        style={{ color: c.secondary }}
-                      >
-                        记忆小模型
-                        <span className="text-[11px] ml-1.5 opacity-75" style={{ color: c.muted }}>
-                          章节摘要与人物沉淀
-                        </span>
-                      </label>
-                      <input
-                        id="mobile-ai-memory-model-input"
-                        autoCapitalize="none"
-                        autoCorrect="off"
-                        spellCheck={false}
-                        value={aiMemoryModelDraft}
-                        onChange={(e) => {
-                          setAiMemoryModelDraft(e.target.value);
-                          setAiDraftsDirty(true);
-                        }}
-                        onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
-                        placeholder="留空则复用主模型，推荐填便宜快模型"
-                        className="w-full min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
-                        style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
-                      />
-                      {fetchedModels.length > 0 && (
-                        <select
-                          value={
-                            fetchedModels.some((m) => m.id === aiMemoryModelDraft)
-                              ? aiMemoryModelDraft
-                              : ''
-                          }
-                          onChange={(e) => {
-                            const chosen = e.target.value;
-                            setAiMemoryModelDraft(chosen);
-                            void commitAiSettings({
-                              silentIfUnchanged: true,
-                              overrides: { memoryModel: chosen },
-                            });
-                          }}
-                          className="w-full min-w-0 min-h-[38px] px-2.5 rounded-xl border font-mono text-[12px] outline-none"
-                          style={{ backgroundColor: c.card, borderColor: c.border, color: c.text }}
-                          aria-label="从列表选择记忆小模型"
-                        >
-                          <option value="">留空（复用主模型）或快速选择…</option>
-                          {fetchedModels.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.displayName || m.id}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                    </div>
+                  {/* Bottom 2-Button Action Bar */}
+                  <div className="grid grid-cols-2 gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleTestAiConnection()}
+                      disabled={testingAi}
+                      className="min-w-0 min-h-[42px] px-3 rounded-xl border text-[13px] font-semibold whitespace-nowrap flex items-center justify-center gap-1.5 disabled:opacity-55 active:opacity-80"
+                      style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+                    >
+                      {testingAi && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+                      <span>{testingAi ? '测试中…' : '测试连接'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void commitAiSettings()}
+                      className="min-w-0 min-h-[42px] px-3 rounded-xl text-[13px] font-semibold whitespace-nowrap active:opacity-85"
+                      style={{
+                        backgroundColor: aiDraftsDirty ? c.accent : c.accentSoft,
+                        color: aiDraftsDirty ? '#FFFFFF' : c.accent,
+                      }}
+                    >
+                      保存配置
+                    </button>
                   </div>
                 </section>
 
@@ -1436,15 +1605,19 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                           : `${settings.aiDailyCallLimit} 次/天`}
                       </span>
                     </div>
-                    <div className="grid grid-cols-4 gap-1.5">
+                    <div className="grid grid-cols-5 gap-1.5">
                       {AI_DAILY_LIMIT_PRESETS.map((preset) => {
-                        const active = settings.aiDailyCallLimit === preset.value;
+                        const active =
+                          !customDailyLimitOpen && settings.aiDailyCallLimit === preset.value;
                         return (
                           <button
                             key={preset.value}
                             type="button"
-                            onClick={() => void commitAiDailyLimit(String(preset.value))}
-                            className="min-h-[38px] rounded-xl border text-[12px] font-medium font-mono whitespace-nowrap"
+                            onClick={() => {
+                              setCustomDailyLimitOpen(false);
+                              void commitAiDailyLimit(String(preset.value));
+                            }}
+                            className="min-h-[38px] px-1 rounded-xl border text-[11.5px] font-medium font-mono whitespace-nowrap"
                             style={{
                               backgroundColor: active ? c.accentSoft : c.input,
                               borderColor: active ? c.accent : c.border,
@@ -1455,41 +1628,60 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                           </button>
                         );
                       })}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="number"
-                        inputMode="numeric"
-                        min={0}
-                        max={10000}
-                        value={aiDailyLimitDraft}
-                        onChange={(e) => {
-                          setAiDailyLimitDraft(e.target.value);
-                          setAiDailyLimitDirty(true);
-                        }}
-                        onBlur={() => void commitAiDailyLimit()}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') e.currentTarget.blur();
-                        }}
-                        placeholder="0..10000（0 表示不限）"
-                        className="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl border font-mono text-[13px] outline-none"
-                        style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
-                        aria-label="自定义每日调用上限"
-                      />
                       <button
                         type="button"
-                        onPointerDown={(e) => e.preventDefault()}
-                        onClick={() => void commitAiDailyLimit()}
-                        disabled={!aiDailyLimitDirty}
-                        className="min-h-[40px] px-3.5 rounded-xl text-[12.5px] font-semibold shrink-0 whitespace-nowrap disabled:opacity-45"
+                        onClick={() => {
+                          setAiDailyLimitDraft(String(settings.aiDailyCallLimit));
+                          setAiDailyLimitDirty(false);
+                          setCustomDailyLimitOpen(true);
+                        }}
+                        className="min-h-[38px] px-1 rounded-xl border text-[11.5px] font-medium whitespace-nowrap"
                         style={{
-                          backgroundColor: aiDailyLimitDirty ? c.accent : c.input,
-                          color: aiDailyLimitDirty ? '#FFFFFF' : c.secondary,
+                          backgroundColor: showCustomDailyLimitInput ? c.accentSoft : c.input,
+                          borderColor: showCustomDailyLimitInput ? c.accent : c.border,
+                          color: showCustomDailyLimitInput ? c.accent : c.secondary,
                         }}
                       >
-                        应用
+                        自定义
                       </button>
                     </div>
+                    {showCustomDailyLimitInput && (
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          min={0}
+                          max={10000}
+                          value={aiDailyLimitDraft}
+                          onChange={(e) => {
+                            setAiDailyLimitDraft(e.target.value);
+                            setAiDailyLimitDirty(true);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void commitAiDailyLimit();
+                            }
+                          }}
+                          placeholder="0..10000（0 表示不限）"
+                          className="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl border font-mono text-[13px] outline-none"
+                          style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+                          aria-label="自定义每日调用上限"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void commitAiDailyLimit()}
+                          disabled={!aiDailyLimitDirty}
+                          className="min-h-[40px] px-3.5 rounded-xl text-[12.5px] font-semibold shrink-0 whitespace-nowrap disabled:opacity-45"
+                          style={{
+                            backgroundColor: aiDailyLimitDirty ? c.accent : c.input,
+                            color: aiDailyLimitDirty ? '#FFFFFF' : c.secondary,
+                          }}
+                        >
+                          应用
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <div className="pt-2 border-t" style={{ borderColor: c.border }}>
@@ -2396,6 +2588,281 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Provider Template Picker Sheet */}
+      <MobileSheet
+        open={presetPickerOpen}
+        onClose={() => setPresetPickerOpen(false)}
+        title="选择服务商模板"
+        surfaceBg={c.card}
+        textColor={c.text}
+        borderColor={c.border}
+      >
+        <div className="px-3.5 py-2.5 space-y-2">
+          {AI_PROVIDER_PRESETS.map((preset) => {
+            const active = (activePreset?.id ?? 'custom') === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => handleSelectAiPreset(preset)}
+                className="w-full px-3.5 py-3 rounded-xl border text-left flex items-start justify-between gap-3 active:opacity-80"
+                style={{
+                  backgroundColor: active ? c.accentSoft : c.input,
+                  borderColor: active ? c.accent : c.border,
+                }}
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div
+                    className="text-[13.5px] font-semibold truncate"
+                    style={{ color: active ? c.accent : c.text }}
+                  >
+                    {preset.label}
+                  </div>
+                  <div
+                    className="font-mono text-[11px] break-all"
+                    style={{ color: active ? c.accent : c.secondary }}
+                  >
+                    {preset.baseUrl || '自定义填写'}
+                  </div>
+                  <div className="text-[11.5px] leading-snug" style={{ color: c.muted }}>
+                    {preset.note}
+                  </div>
+                </div>
+                {active && (
+                  <Check
+                    className="w-4 h-4 shrink-0 mt-1"
+                    style={{ color: c.accent }}
+                    aria-hidden="true"
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </MobileSheet>
+
+      {/* Searchable Model Picker Sheet */}
+      <MobileSheet
+        open={modelPickerTarget !== null}
+        onClose={() => setModelPickerTarget(null)}
+        title={modelPickerTarget === 'memory' ? '选择记忆小模型' : '选择主模型'}
+        maxHeightClass="max-h-[85vh]"
+        surfaceBg={c.card}
+        textColor={c.text}
+        borderColor={c.border}
+      >
+        <div className="flex flex-col">
+          {/* Pinned Search & Refresh Bar */}
+          <div
+            className="sticky top-0 z-10 px-3.5 py-2.5 border-b flex items-center gap-2"
+            style={{ backgroundColor: c.card, borderColor: c.border }}
+          >
+            <div
+              className="flex-1 min-w-0 flex items-center gap-1.5 pl-2.5 pr-1 rounded-xl border"
+              style={{ backgroundColor: c.input, borderColor: c.border }}
+            >
+              <Search className="w-3.5 h-3.5 shrink-0" style={{ color: c.muted }} />
+              <input
+                type="search"
+                autoCapitalize="none"
+                autoCorrect="off"
+                autoComplete="off"
+                spellCheck={false}
+                value={modelSearchQuery}
+                onChange={(e) => setModelSearchQuery(e.target.value)}
+                placeholder="搜索模型名称或 ID…"
+                className="flex-1 min-w-0 min-h-[38px] bg-transparent text-[12.5px] outline-none"
+                style={{ color: c.text }}
+              />
+              {modelSearchQuery.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setModelSearchQuery('')}
+                  className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 active:opacity-70"
+                  style={{ color: c.muted }}
+                  aria-label="清空搜索"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleFetchAiModels()}
+              disabled={loadingModels}
+              className="min-h-[38px] px-2.5 rounded-xl border text-[12px] font-semibold flex items-center gap-1 shrink-0 whitespace-nowrap disabled:opacity-55 active:opacity-80"
+              style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${loadingModels ? 'animate-spin' : ''}`} />
+              <span>刷新列表</span>
+            </button>
+          </div>
+
+          {/* Model List Body */}
+          <div className="px-3.5 py-2.5 space-y-2 min-h-[160px]">
+            {modelPickerTarget === 'memory' && (
+              <button
+                type="button"
+                onClick={() => applyModelSelection('memory', '')}
+                className="w-full px-3 py-2.5 rounded-xl border flex items-center justify-between gap-2 text-left active:opacity-80"
+                style={{
+                  backgroundColor: !aiMemoryModelDraft.trim() ? c.accentSoft : c.input,
+                  borderColor: !aiMemoryModelDraft.trim() ? c.accent : c.border,
+                }}
+              >
+                <div className="min-w-0">
+                  <div
+                    className="text-[13px] font-semibold"
+                    style={{ color: !aiMemoryModelDraft.trim() ? c.accent : c.text }}
+                  >
+                    跟随主模型（省心）
+                  </div>
+                  <div className="text-[11px] font-mono truncate mt-0.5" style={{ color: c.muted }}>
+                    {aiModelDraft ? `当前复用：${aiModelDraft}` : '未指定主模型'}
+                  </div>
+                </div>
+                {!aiMemoryModelDraft.trim() && (
+                  <Check className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
+                )}
+              </button>
+            )}
+
+            {loadingModels && (
+              <div
+                className="py-6 flex items-center justify-center gap-2 text-[12.5px]"
+                style={{ color: c.muted }}
+              >
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <span>正在拉取可用模型…</span>
+              </div>
+            )}
+
+            {modelsErr && (
+              <div
+                className="rounded-xl px-3 py-2 text-[11.5px] flex items-start gap-1.5 break-words"
+                style={{ backgroundColor: 'rgba(239, 68, 68, 0.1)', color: '#EF4444' }}
+              >
+                <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{modelsErr}</span>
+              </div>
+            )}
+
+            {!loadingModels && filteredModels.length > 0 && (
+              <div className="space-y-1.5">
+                {filteredModels.map((m) => {
+                  const currentModelValue =
+                    modelPickerTarget === 'memory' ? aiMemoryModelDraft : aiModelDraft;
+                  const active = currentModelValue === m.id;
+                  const hasDistinctName = Boolean(m.displayName && m.displayName !== m.id);
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => {
+                        if (modelPickerTarget) applyModelSelection(modelPickerTarget, m.id);
+                      }}
+                      className="w-full px-3 py-2.5 rounded-xl border flex items-center justify-between gap-2 text-left active:opacity-80"
+                      style={{
+                        backgroundColor: active ? c.accentSoft : c.input,
+                        borderColor: active ? c.accent : c.border,
+                      }}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`text-[13px] font-semibold truncate ${
+                            hasDistinctName ? '' : 'font-mono'
+                          }`}
+                          style={{ color: active ? c.accent : c.text }}
+                        >
+                          {m.displayName || m.id}
+                        </div>
+                        <div
+                          className="font-mono text-[11px] truncate mt-0.5"
+                          style={{ color: c.muted }}
+                        >
+                          {m.id}
+                        </div>
+                      </div>
+                      {active && (
+                        <Check className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {!loadingModels && fetchedModels.length === 0 && !modelsErr && (
+              <div className="py-5 text-center text-[12px]" style={{ color: c.muted }}>
+                {aiBaseUrlDraft.trim()
+                  ? '暂无已拉取模型，可点「刷新列表」或在下方手动输入'
+                  : '请先填写 API Base URL，或直接在下方手动输入模型 ID'}
+              </div>
+            )}
+
+            {!loadingModels && fetchedModels.length > 0 && filteredModels.length === 0 && (
+              <div className="py-5 text-center text-[12px]" style={{ color: c.muted }}>
+                未找到匹配 “{modelSearchQuery.trim()}” 的模型
+              </div>
+            )}
+          </div>
+
+          {/* Pinned Manual Custom Model ID Input */}
+          <div
+            className="sticky bottom-0 z-10 px-3.5 py-2.5 border-t space-y-1.5"
+            style={{ backgroundColor: c.card, borderColor: c.border }}
+          >
+            <label
+              htmlFor="mobile-custom-model-input"
+              className="text-[11.5px] font-medium block"
+              style={{ color: c.secondary }}
+            >
+              手动输入自定义模型 ID
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                id="mobile-custom-model-input"
+                type="text"
+                autoCapitalize="none"
+                autoCorrect="off"
+                autoComplete="off"
+                spellCheck={false}
+                value={customModelDraft}
+                onChange={(e) => setCustomModelDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && modelPickerTarget) {
+                    e.preventDefault();
+                    if (modelPickerTarget === 'memory' || customModelDraft.trim()) {
+                      applyModelSelection(modelPickerTarget, customModelDraft);
+                    }
+                  }
+                }}
+                placeholder={
+                  modelPickerTarget === 'memory'
+                    ? '输入模型 ID，留空则跟随主模型'
+                    : '如 gpt-4o-mini / deepseek-chat'
+                }
+                className="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
+                style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+              />
+              <button
+                type="button"
+                disabled={modelPickerTarget === 'main' && !customModelDraft.trim()}
+                onClick={() => {
+                  if (modelPickerTarget) {
+                    applyModelSelection(modelPickerTarget, customModelDraft);
+                  }
+                }}
+                className="min-h-[40px] px-3.5 rounded-xl text-[12.5px] font-semibold shrink-0 whitespace-nowrap disabled:opacity-45 active:opacity-85"
+                style={{ backgroundColor: c.accent, color: '#FFFFFF' }}
+              >
+                确定
+              </button>
+            </div>
+          </div>
+        </div>
+      </MobileSheet>
     </div>
   );
 };

@@ -294,6 +294,7 @@ export interface BookMemoryIndex {
 
 export interface AiMemorySyncResult {
   syncedChapters: number[];
+  skippedUncachedChapters?: number[];
   index: BookMemoryIndex;
   memory: BookAiMemory;
   usage: AiUsageStats;

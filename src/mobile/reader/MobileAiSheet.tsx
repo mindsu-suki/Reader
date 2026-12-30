@@ -10,6 +10,7 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   Users,
   Wand2,
@@ -99,6 +100,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
   const settings = useReaderStore((s) => s.settings);
   const books = useReaderStore((s) => s.books);
   const activeBookId = useReaderStore((s) => s.activeBookId);
+  const chaptersBookId = useReaderStore((s) => s.chaptersBookId);
   const chapters = useReaderStore((s) => s.chapters);
   const activeChapterIndex = useReaderStore((s) => s.activeChapterIndex);
   const aiUsage = useReaderStore((s) => s.aiUsage);
@@ -128,7 +130,16 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
   const [memoryError, setMemoryError] = useState<string | null>(null);
   const [singleSyncing, setSingleSyncing] = useState(false);
   const [rerunningChapter, setRerunningChapter] = useState<number | null>(null);
-  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
+  const [backfillPickerOpen, setBackfillPickerOpen] = useState(false);
+  const [backfillModeLabel, setBackfillModeLabel] = useState('正在补齐');
+  const [stoppingBatch, setStoppingBatch] = useState(false);
+  const [batchStats, setBatchStats] = useState<{
+    done: number;
+    total: number;
+    completed: number;
+    skipped: number;
+    willFetchOnline: boolean;
+  } | null>(null);
   const [clearingMemory, setClearingMemory] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
 
@@ -161,6 +172,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
   const rerunSeqRef = useRef(0);
   const clearSeqRef = useRef(0);
   const batchRunIdRef = useRef(0);
+  const cancelBatchRef = useRef(false);
   const summarySeqRef = useRef(0);
   const recapSeqRef = useRef(0);
   const refineSeqRef = useRef(0);
@@ -193,8 +205,19 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     () => books.find((b) => b.id === activeBookId) ?? null,
     [books, activeBookId],
   );
+  const isLocalBook = activeBook
+    ? activeBook.kind === 'txt' || activeBook.kind === 'epub' || activeBook.kind === 'demo'
+    : false;
   const currentChapterTitle =
     chapters[activeChapterIndex]?.title ?? `第 ${activeChapterIndex + 1} 章`;
+  const chapterByIndex = useMemo(() => {
+    const map = new Map<number, (typeof chapters)[number]>();
+    if (!activeBookId || chaptersBookId !== activeBookId) return map;
+    for (const ch of chapters) {
+      map.set(ch.index, ch);
+    }
+    return map;
+  }, [chapters, chaptersBookId, activeBookId]);
 
   const memorizedChapters = useMemo(
     () => (activeBookId ? memorizedChaptersByBook[activeBookId] ?? [] : []),
@@ -221,6 +244,27 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     () => computeMemoryProgress(activeChapterIndex, memorizedChapters),
     [activeChapterIndex, memorizedChapters],
   );
+  const { cachedMissingChapters, uncachedMissingChapters } = useMemo(() => {
+    if (isLocalBook) {
+      return {
+        cachedMissingChapters: progress.missingChapters,
+        uncachedMissingChapters: [] as number[],
+      };
+    }
+    const cached: number[] = [];
+    const uncached: number[] = [];
+    for (const idx of progress.missingChapters) {
+      if (chapterByIndex.get(idx)?.cached === true) {
+        cached.push(idx);
+      } else {
+        uncached.push(idx);
+      }
+    }
+    return {
+      cachedMissingChapters: cached,
+      uncachedMissingChapters: uncached,
+    };
+  }, [isLocalBook, progress.missingChapters, chapterByIndex]);
 
   const allBookMessages = useMemo(
     () => (activeBookId ? messagesByBook[activeBookId] ?? [] : []),
@@ -272,7 +316,12 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
   }, [memory, activeChapterIndex]);
 
   const isMemoryBusy =
-    singleSyncing || rerunningChapter !== null || batchProgress !== null || clearingMemory;
+    singleSyncing || rerunningChapter !== null || batchStats !== null || clearingMemory;
+  const isBackfillPickerVisible =
+    tab === 'memory' &&
+    backfillPickerOpen &&
+    batchStats === null &&
+    progress.missingChapters.length > 0;
 
   // Sync internal tab when sheet transitions closed -> open
   useEffect(() => {
@@ -281,15 +330,18 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     if (justOpened) {
       setTab(initialTab);
       setConfirmClear(false);
+      setBackfillPickerOpen(false);
       backdropPointerDownRef.current = false;
       void refreshAiUsage();
       if (activeBookId) {
         void refreshBookMemoryIndex(activeBookId);
       }
+    } else if (!open) {
+      setBackfillPickerOpen(false);
     }
   }, [open, initialTab, activeBookId, refreshAiUsage, refreshBookMemoryIndex]);
 
-  // Hardware back hook: dismiss inline confirmClear before closing the sheet
+  // Hardware back hook: dismiss inline confirmClear / backfillPicker before closing the sheet
   useEffect(() => {
     if (!backDismissRef) return;
     if (!open) {
@@ -301,14 +353,18 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
         setConfirmClear(false);
         return true;
       }
+      if (isBackfillPickerVisible) {
+        setBackfillPickerOpen(false);
+        return true;
+      }
       return false;
     };
     return () => {
       backDismissRef.current = null;
     };
-  }, [backDismissRef, open, confirmClear]);
+  }, [backDismissRef, open, confirmClear, isBackfillPickerVisible]);
 
-  // Escape key dismisses confirmClear first, then closes sheet
+  // Escape key dismisses confirmClear / backfillPicker first, then closes sheet
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -318,12 +374,16 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
           setConfirmClear(false);
           return;
         }
+        if (isBackfillPickerVisible) {
+          setBackfillPickerOpen(false);
+          return;
+        }
         onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, confirmClear, onClose]);
+  }, [open, confirmClear, isBackfillPickerVisible, onClose]);
 
   // Reset transient per-book states & cancel guards on book switch
   useEffect(() => {
@@ -346,7 +406,11 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     setMemoryError(null);
     setSingleSyncing(false);
     setRerunningChapter(null);
-    setBatchProgress(null);
+    cancelBatchRef.current = false;
+    setStoppingBatch(false);
+    setBackfillModeLabel('正在补齐');
+    setBackfillPickerOpen(false);
+    setBatchStats(null);
     setClearingMemory(false);
     setConfirmClear(false);
     setMemorySubTab('chapters');
@@ -582,22 +646,45 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     }
   };
 
-  const handleBatchFillMissing = async () => {
+  const handleStopBatch = () => {
+    if (!batchStats || cancelBatchRef.current) return;
+    cancelBatchRef.current = true;
+    setStoppingBatch(true);
+    notify('正在完成当前批后停止…', 'info');
+  };
+
+  const runBatchFill = async (targets: number[], fetchUncached: boolean) => {
     const targetBookId = activeBookIdRef.current;
-    if (!targetBookId || isMemoryBusy || needsConfig || progress.missingChapters.length === 0) {
+    if (!targetBookId || isMemoryBusy || needsConfig || targets.length === 0) {
       return;
     }
 
+    const uniqueTargets = Array.from(
+      new Set(targets.filter((idx) => Number.isInteger(idx) && idx >= 0)),
+    ).sort((a, b) => a - b);
+    if (uniqueTargets.length === 0) return;
+
     const runId = ++batchRunIdRef.current;
-    const missing = [...progress.missingChapters];
     const chunks: number[][] = [];
-    for (let i = 0; i < missing.length; i += BATCH_CHUNK_SIZE) {
-      chunks.push(missing.slice(i, i + BATCH_CHUNK_SIZE));
+    for (let i = 0; i < uniqueTargets.length; i += BATCH_CHUNK_SIZE) {
+      chunks.push(uniqueTargets.slice(i, i + BATCH_CHUNK_SIZE));
     }
 
+    setBackfillPickerOpen(false);
+    setConfirmClear(false);
     setMemoryError(null);
-    setBatchProgress({ done: 1, total: chunks.length });
+    cancelBatchRef.current = false;
+    setStoppingBatch(false);
+    setBackfillModeLabel(fetchUncached ? '抓取并记忆' : '正在补齐');
+    setBatchStats({
+      done: 1,
+      total: chunks.length,
+      completed: 0,
+      skipped: 0,
+      willFetchOnline: fetchUncached,
+    });
     let completed = 0;
+    let skipped = 0;
 
     try {
       for (let i = 0; i < chunks.length; i++) {
@@ -608,8 +695,21 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
         ) {
           return;
         }
-        setBatchProgress({ done: i + 1, total: chunks.length });
-        const res = await syncBookMemory(targetBookId, chunks[i], { silent: true });
+        if (cancelBatchRef.current) {
+          notify(`已停止补齐，本次已保存 ${completed} 章记忆`, 'info');
+          return;
+        }
+        setBatchStats({
+          done: i + 1,
+          total: chunks.length,
+          completed,
+          skipped,
+          willFetchOnline: fetchUncached,
+        });
+        const res = await syncBookMemory(targetBookId, chunks[i], {
+          silent: true,
+          fetchUncached,
+        });
         if (
           !mountedRef.current ||
           batchRunIdRef.current !== runId ||
@@ -622,13 +722,31 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
           return;
         }
         completed += res.syncedChapters.length;
+        skipped += res.skippedUncachedChapters?.length ?? 0;
+        setBatchStats({
+          done: i + 1,
+          total: chunks.length,
+          completed,
+          skipped,
+          willFetchOnline: fetchUncached,
+        });
       }
       if (
         mountedRef.current &&
         batchRunIdRef.current === runId &&
         activeBookIdRef.current === targetBookId
       ) {
-        notify(`已补齐 ${completed} 章记忆`, 'success');
+        if (completed === 0 && skipped > 0) {
+          setMemoryError(
+            `所选 ${skipped} 章未缓存到本地或抓取失败，未能生成记忆，请检查书源或网络`,
+          );
+        } else if (completed > 0 && skipped > 0) {
+          notify(`已补齐 ${completed} 章记忆（跳过 ${skipped} 章抓取失败）`, 'info');
+        } else if (completed > 0) {
+          notify(`已补齐 ${completed} 章记忆`, 'success');
+        } else {
+          notify('所选章节均已记忆或无待处理内容', 'info');
+        }
       }
     } finally {
       if (
@@ -636,7 +754,10 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
         batchRunIdRef.current === runId &&
         activeBookIdRef.current === targetBookId
       ) {
-        setBatchProgress(null);
+        cancelBatchRef.current = false;
+        setStoppingBatch(false);
+        setBackfillModeLabel('正在补齐');
+        setBatchStats(null);
       }
     }
   };
@@ -1302,12 +1423,25 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                 <span className="shrink-0 tabular-nums">{progress.pct}%</span>
               </div>
 
+              {progress.missingChapters.length > 0 && uncachedMissingChapters.length > 0 && (
+                <div
+                  className="text-[10px] leading-snug tabular-nums"
+                  style={{ color: theme.secondary }}
+                >
+                  已缓存待补 {cachedMissingChapters.length} 章 · 未缓存{' '}
+                  {uncachedMissingChapters.length} 章
+                </div>
+              )}
+
               {/* Action buttons */}
               <div className="flex flex-wrap gap-2 pt-0.5">
                 <button
                   type="button"
                   disabled={isMemoryBusy || needsConfig}
-                  onClick={() => void handleMemorizeCurrent()}
+                  onClick={() => {
+                    setBackfillPickerOpen(false);
+                    void handleMemorizeCurrent();
+                  }}
                   className="min-h-[40px] px-3 rounded-xl text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5 active:opacity-85 disabled:opacity-45 transition-opacity"
                   style={{ backgroundColor: theme.accent }}
                 >
@@ -1319,36 +1453,51 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                   <span>记忆当前章</span>
                 </button>
 
-                <button
-                  type="button"
-                  disabled={progress.missingChapters.length === 0 || isMemoryBusy || needsConfig}
-                  onClick={() => void handleBatchFillMissing()}
-                  className="min-h-[40px] px-3 rounded-xl text-xs font-semibold border inline-flex items-center justify-center gap-1.5 active:opacity-75 disabled:opacity-45 transition-opacity"
-                  style={{
-                    backgroundColor: theme.surface,
-                    borderColor: theme.border,
-                    color: theme.text,
-                  }}
-                >
-                  {batchProgress ? (
-                    <>
+                {batchStats ? (
+                  <button
+                    type="button"
+                    disabled={stoppingBatch}
+                    onClick={handleStopBatch}
+                    className="min-h-[40px] px-3 rounded-xl text-xs font-semibold border text-white inline-flex items-center justify-center gap-1.5 active:opacity-85 disabled:opacity-55 transition-opacity"
+                    style={{
+                      backgroundColor: '#DC2626',
+                      borderColor: '#DC2626',
+                    }}
+                  >
+                    {stoppingBatch ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                      <span>
-                        补齐中 {batchProgress.done}/{batchProgress.total}…
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-                      <span>一键补齐漏章</span>
-                    </>
-                  )}
-                </button>
+                    ) : (
+                      <Square className="w-3 h-3 shrink-0 fill-current" />
+                    )}
+                    <span>{stoppingBatch ? '正在停止…' : '停止补齐'}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={progress.missingChapters.length === 0 || isMemoryBusy || needsConfig}
+                    onClick={() => {
+                      setConfirmClear(false);
+                      setBackfillPickerOpen((v) => !v);
+                    }}
+                    className="min-h-[40px] px-3 rounded-xl text-xs font-semibold border inline-flex items-center justify-center gap-1.5 active:opacity-75 disabled:opacity-45 transition-opacity"
+                    style={{
+                      backgroundColor: isBackfillPickerVisible ? subtleBtnBg : theme.surface,
+                      borderColor: isBackfillPickerVisible ? theme.accent : theme.border,
+                      color: isBackfillPickerVisible ? theme.accent : theme.text,
+                    }}
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                    <span>一键补齐漏章</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
                   disabled={isMemoryBusy || (memoryCount === 0 && chapterEntries.length === 0)}
-                  onClick={() => setConfirmClear((v) => !v)}
+                  onClick={() => {
+                    setBackfillPickerOpen(false);
+                    setConfirmClear((v) => !v);
+                  }}
                   className="min-h-[40px] px-3 rounded-xl text-xs font-medium border inline-flex items-center justify-center gap-1 active:opacity-75 disabled:opacity-40 transition-opacity"
                   style={{
                     backgroundColor: theme.surface,
@@ -1360,6 +1509,168 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                   <span>清空记忆</span>
                 </button>
               </div>
+
+              {/* Active batch progress banner */}
+              {batchStats && (
+                <div
+                  className="rounded-xl border px-3 py-2 flex items-center justify-between gap-2"
+                  style={{
+                    backgroundColor: theme.surface,
+                    borderColor: theme.border,
+                  }}
+                >
+                  <div className="min-w-0 flex-1 flex items-center gap-2 text-[11px] leading-snug tabular-nums">
+                    <Loader2
+                      className="w-3.5 h-3.5 animate-spin shrink-0"
+                      style={{ color: theme.accent }}
+                    />
+                    <span className="min-w-0 break-words">
+                      {stoppingBatch
+                        ? '正在完成当前批后停止…'
+                        : `${backfillModeLabel || (batchStats.willFetchOnline ? '抓取并记忆' : '正在补齐')} 第 ${batchStats.done}/${batchStats.total} 批 · 已新增 ${batchStats.completed} 章`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={stoppingBatch}
+                    onClick={handleStopBatch}
+                    className="shrink-0 min-h-[40px] px-3 rounded-lg text-xs font-semibold text-white active:opacity-85 disabled:opacity-55 transition-opacity"
+                    style={{ backgroundColor: '#DC2626' }}
+                  >
+                    {stoppingBatch ? '停止中' : '停止'}
+                  </button>
+                </div>
+              )}
+
+              {/* Inline backfill strategy picker */}
+              {isBackfillPickerVisible && (() => {
+                const missing = progress.missingChapters;
+                const recent20 = missing.length > 20 ? missing.slice(-20) : [];
+                const recent20HasUncached =
+                  !isLocalBook &&
+                  recent20.some((idx) => chapterByIndex.get(idx)?.cached !== true);
+                const recent50 = missing.length > 50 ? missing.slice(-50) : [];
+                const recent50HasUncached =
+                  !isLocalBook &&
+                  recent50.some((idx) => chapterByIndex.get(idx)?.cached !== true);
+                const allHasUncached = !isLocalBook && uncachedMissingChapters.length > 0;
+
+                return (
+                  <div
+                    className="rounded-xl border p-2.5 space-y-2"
+                    style={{
+                      backgroundColor: theme.surface,
+                      borderColor: theme.border,
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2 px-0.5">
+                      <span className="text-[11px] font-semibold">选择补齐范围</span>
+                      <button
+                        type="button"
+                        onClick={() => setBackfillPickerOpen(false)}
+                        className="min-h-[36px] px-2 -my-1.5 -mr-1.5 rounded-lg text-[11px] font-medium active:opacity-70"
+                        style={{ color: theme.secondary }}
+                      >
+                        收起
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {cachedMissingChapters.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={isMemoryBusy || needsConfig}
+                          onClick={() => void runBatchFill(cachedMissingChapters, false)}
+                          className="w-full min-h-[44px] px-3 py-2 rounded-xl border text-left active:opacity-75 disabled:opacity-45 transition-opacity"
+                          style={{
+                            backgroundColor: subtleCardBg,
+                            borderColor: theme.border,
+                          }}
+                        >
+                          <div className="text-xs font-semibold break-words">
+                            仅补已缓存（{cachedMissingChapters.length} 章 · 0 爬网）
+                          </div>
+                          <div
+                            className="text-[10px] leading-snug mt-0.5 break-words tabular-nums"
+                            style={{ color: theme.secondary }}
+                          >
+                            约 {Math.ceil(cachedMissingChapters.length / BATCH_CHUNK_SIZE)} 批 AI 调用，仅使用本地正文缓存
+                          </div>
+                        </button>
+                      )}
+
+                      {recent20.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={isMemoryBusy || needsConfig}
+                          onClick={() => void runBatchFill(recent20, recent20HasUncached)}
+                          className="w-full min-h-[44px] px-3 py-2 rounded-xl border text-left active:opacity-75 disabled:opacity-45 transition-opacity"
+                          style={{
+                            backgroundColor: subtleCardBg,
+                            borderColor: theme.border,
+                          }}
+                        >
+                          <div className="text-xs font-semibold break-words">补齐最近 20 章</div>
+                          <div
+                            className="text-[10px] leading-snug mt-0.5 break-words tabular-nums"
+                            style={{ color: theme.secondary }}
+                          >
+                            约 {Math.ceil(recent20.length / BATCH_CHUNK_SIZE)} 批 AI 调用
+                            {recent20HasUncached ? ' · 含自动抓取在线正文' : ''}
+                          </div>
+                        </button>
+                      )}
+
+                      {recent50.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={isMemoryBusy || needsConfig}
+                          onClick={() => void runBatchFill(recent50, recent50HasUncached)}
+                          className="w-full min-h-[44px] px-3 py-2 rounded-xl border text-left active:opacity-75 disabled:opacity-45 transition-opacity"
+                          style={{
+                            backgroundColor: subtleCardBg,
+                            borderColor: theme.border,
+                          }}
+                        >
+                          <div className="text-xs font-semibold break-words">补齐最近 50 章</div>
+                          <div
+                            className="text-[10px] leading-snug mt-0.5 break-words tabular-nums"
+                            style={{ color: theme.secondary }}
+                          >
+                            约 {Math.ceil(recent50.length / BATCH_CHUNK_SIZE)} 批 AI 调用
+                            {recent50HasUncached ? ' · 含自动抓取在线正文' : ''}
+                          </div>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={isMemoryBusy || needsConfig}
+                        onClick={() => void runBatchFill(missing, allHasUncached)}
+                        className="w-full min-h-[44px] px-3 py-2 rounded-xl border text-left active:opacity-75 disabled:opacity-45 transition-opacity"
+                        style={{
+                          backgroundColor: subtleCardBg,
+                          borderColor: theme.accent,
+                        }}
+                      >
+                        <div
+                          className="text-xs font-semibold break-words"
+                          style={{ color: theme.accent }}
+                        >
+                          补齐全部漏章（{missing.length} 章）
+                        </div>
+                        <div
+                          className="text-[10px] leading-snug mt-0.5 break-words tabular-nums"
+                          style={{ color: theme.secondary }}
+                        >
+                          约 {Math.ceil(missing.length / BATCH_CHUNK_SIZE)} 批 AI 调用
+                          {allHasUncached ? ' · 自动限速缓存正文' : ''}，支持随时停止
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Inline confirm clear step */}
               {confirmClear && (

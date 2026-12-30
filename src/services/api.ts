@@ -902,6 +902,7 @@ export const api = {
     bookId: string,
     chapterIndices: number[],
     force = false,
+    fetchUncached = false,
   ): Promise<AiMemorySyncResult> {
     if (!isTauriRuntime()) {
       const map = readPreviewMemoryMap();
@@ -932,6 +933,7 @@ export const api = {
           : readPreviewUsage();
       return {
         syncedChapters,
+        skippedUncachedChapters: [],
         index: buildPreviewMemoryIndex(bookId, mem),
         memory: filterPreviewMemoryByChapter(mem),
         usage,
@@ -941,6 +943,7 @@ export const api = {
       bookId,
       chapterIndices,
       force,
+      fetchUncached,
     });
   },
 

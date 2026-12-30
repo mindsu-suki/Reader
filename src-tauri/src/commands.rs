@@ -886,6 +886,69 @@ pub async fn refresh_book_chapters(
     Ok(chapters)
 }
 
+async fn fetch_and_cache_single_chapter(
+    state: &State<'_, AppState>,
+    book: &BookMeta,
+    chapter: &ChapterMeta,
+) -> Result<ChapterContent, String> {
+    let settings = {
+        let s = lock_unpoisoned(&state.settings);
+        s.clone()
+    };
+    let content = match book.kind {
+        BookKind::Online => {
+            let sid = book.source_id.clone().unwrap_or_default();
+            let src = {
+                let sources = lock_unpoisoned(&state.sources);
+                sources.iter().find(|s| s.id == sid).cloned()
+            };
+            fetch_online_chapter_content(
+                &book.id,
+                chapter,
+                src.as_ref(),
+                &settings.proxy_url,
+                settings.enable_builtin_ad_clean,
+                &settings.custom_clean_rules,
+            )
+            .await?
+        }
+        BookKind::SmartUrl => {
+            fetch_online_chapter_content(
+                &book.id,
+                chapter,
+                None,
+                &settings.proxy_url,
+                settings.enable_builtin_ad_clean,
+                &settings.custom_clean_rules,
+            )
+            .await?
+        }
+        BookKind::Legado => {
+            let server = book
+                .legado_server
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| settings.legado_server_url.clone());
+            fetch_legado_content(
+                &server,
+                &book.id,
+                &book.path_or_url,
+                chapter,
+                &settings.proxy_url,
+                settings.enable_builtin_ad_clean,
+                &settings.custom_clean_rules,
+            )
+            .await?
+        }
+        BookKind::Txt | BookKind::Epub | BookKind::Demo => {
+            return Err("该本地章节缓存缺失，请重新导入文件".into());
+        }
+    };
+
+    let _ = state.storage.save_cached_chapter(&content);
+    Ok(content)
+}
+
 #[tauri::command]
 pub async fn get_chapter_content(
     state: State<'_, AppState>,
@@ -927,58 +990,7 @@ pub async fn get_chapter_content(
         .cloned()
         .ok_or_else(|| format!("章节索引越界: {chapter_index}"))?;
 
-    let settings = lock_unpoisoned(&state.settings).clone();
-    let content = match book.kind {
-        BookKind::Online => {
-            let sid = book.source_id.clone().unwrap_or_default();
-            let src = lock_unpoisoned(&state.sources)
-                .iter()
-                .find(|s| s.id == sid)
-                .cloned();
-            fetch_online_chapter_content(
-                &book_id,
-                &chapter,
-                src.as_ref(),
-                &settings.proxy_url,
-                settings.enable_builtin_ad_clean,
-                &settings.custom_clean_rules,
-            )
-            .await?
-        }
-        BookKind::SmartUrl => {
-            fetch_online_chapter_content(
-                &book_id,
-                &chapter,
-                None,
-                &settings.proxy_url,
-                settings.enable_builtin_ad_clean,
-                &settings.custom_clean_rules,
-            )
-            .await?
-        }
-        BookKind::Legado => {
-            let server = book
-                .legado_server
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| settings.legado_server_url.clone());
-            fetch_legado_content(
-                &server,
-                &book_id,
-                &book.path_or_url,
-                &chapter,
-                &settings.proxy_url,
-                settings.enable_builtin_ad_clean,
-                &settings.custom_clean_rules,
-            )
-            .await?
-        }
-        BookKind::Txt | BookKind::Epub | BookKind::Demo => {
-            return Err("该本地章节缓存缺失，请重新导入文件".into());
-        }
-    };
-
-    let _ = state.storage.save_cached_chapter(&content);
+    let content = fetch_and_cache_single_chapter(&state, &book, &chapter).await?;
     spawn_prefetch_next(&state, &book_id, chapter_index);
     Ok(content)
 }
@@ -1707,6 +1719,7 @@ pub async fn ai_sync_book_memory(
     book_id: String,
     chapter_indices: Vec<usize>,
     force: bool,
+    fetch_uncached: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<AiMemorySyncResult, String> {
     validate_book_id(&book_id)?;
@@ -1721,6 +1734,56 @@ pub async fn ai_sync_book_memory(
     };
     let book_lock = state.book_sync_lock(&book_id);
     let _guard = book_lock.lock().await;
+
+    if fetch_uncached.unwrap_or(false) {
+        let book = {
+            let books = lock_unpoisoned(&state.books);
+            books.iter().find(|b| b.id == book_id).cloned()
+        };
+        if let Some(book) = book {
+            if matches!(
+                book.kind,
+                BookKind::Online | BookKind::SmartUrl | BookKind::Legado
+            ) {
+                let mut target_indices = chapter_indices.clone();
+                target_indices.sort();
+                target_indices.dedup();
+                let existing_memory = state.storage.load_book_ai_memory(&book_id);
+                if let Some(chapters) = state.storage.load_chapters_meta_raw(&book_id) {
+                    let mut fetched_any = false;
+                    let delay_ms = if matches!(book.kind, BookKind::Legado) {
+                        60
+                    } else {
+                        250
+                    };
+                    for idx in target_indices {
+                        if !force && existing_memory.chapters.contains_key(&idx) {
+                            continue;
+                        }
+                        if state.storage.has_cached_chapter(&book_id, idx) {
+                            continue;
+                        }
+                        if clear_guard.is_cleared() {
+                            break;
+                        }
+                        if let Some(chapter) = chapters.get(idx) {
+                            if fetched_any {
+                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
+                                    .await;
+                            }
+                            if clear_guard.is_cleared() {
+                                break;
+                            }
+                            let _ =
+                                fetch_and_cache_single_chapter(&state, &book, chapter).await;
+                            fetched_any = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     sync_chapters_batch(
         &state.storage,
         &settings,
