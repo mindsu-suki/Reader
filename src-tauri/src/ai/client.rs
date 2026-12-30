@@ -18,6 +18,8 @@ pub const AI_META_TIMEOUT_SECS: u64 = 15;
 pub const AI_COMPLETION_TIMEOUT_SECS: u64 = 75;
 pub const AI_STREAM_IDLE_TIMEOUT_SECS: u64 = 90;
 pub const AI_STREAM_TOTAL_TIMEOUT_SECS: u64 = 300;
+pub const AI_REASONING_EFFORT_DEFAULT: &str = "high";
+pub const AI_REASONING_EFFORT_COMPLEX: &str = "xhigh";
 const MAX_AI_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CLIENT_CACHE_ENTRIES: usize = 12;
 
@@ -749,6 +751,35 @@ impl SseStreamAccumulator {
     }
 }
 
+fn build_chat_payload(
+    model: &str,
+    messages: &[AiChatTurn],
+    max_tokens: u32,
+    temperature: f32,
+    stream: bool,
+    reasoning_effort: Option<&str>,
+) -> Value {
+    let mut payload = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": stream,
+    });
+    if let Some(effort) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["reasoning_effort"] = Value::String(effort.to_string());
+    }
+    payload
+}
+
+fn should_retry_without_reasoning_effort(status: u16, body: &str) -> bool {
+    if !matches!(status, 400 | 422) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("reasoning") || lower.contains("effort") || lower.contains("xhigh")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn chat_completion_with_meta(
     storage: &Storage,
@@ -790,33 +821,44 @@ pub async fn chat_completion_with_meta(
         0.5
     };
 
-    let payload = serde_json::json!({
-        "model": model_trimmed,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": safe_temp,
-        "stream": false,
-    });
-
     let client = build_ai_client(&normalized, proxy_url, timeout_secs)?;
     let url = format!("{normalized}/chat/completions");
-    let req = client
-        .post(&url)
-        .header(ACCEPT, "application/json")
-        .header(CONTENT_TYPE, "application/json")
-        .json(&payload);
-    let req = attach_auth_header(req, &key)?;
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| friendly_send_error(e, &key))?;
-    let status = resp.status().as_u16();
-    let bytes = read_body_capped(resp, MAX_AI_RESPONSE_BYTES, &key).await?;
-    let body_text = String::from_utf8_lossy(&bytes);
+    let attempts: [Option<&str>; 2] = [Some(AI_REASONING_EFFORT_DEFAULT), None];
+    let mut body_text = String::new();
+    for (attempt_idx, effort) in attempts.iter().enumerate() {
+        let payload = build_chat_payload(
+            model_trimmed,
+            &messages,
+            max_tokens,
+            safe_temp,
+            false,
+            *effort,
+        );
+        let req = client
+            .post(&url)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .json(&payload);
+        let req = attach_auth_header(req, &key)?;
 
-    if !(200..300).contains(&status) {
-        return Err(friendly_http_error(status, &body_text, &key));
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| friendly_send_error(e, &key))?;
+        let status = resp.status().as_u16();
+        let bytes = read_body_capped(resp, MAX_AI_RESPONSE_BYTES, &key).await?;
+        let current_body = String::from_utf8_lossy(&bytes).into_owned();
+
+        if !(200..300).contains(&status) {
+            let has_next = attempt_idx + 1 < attempts.len();
+            if has_next && should_retry_without_reasoning_effort(status, &current_body) {
+                continue;
+            }
+            return Err(friendly_http_error(status, &current_body, &key));
+        }
+        body_text = current_body;
+        break;
     }
 
     let (finish_reason, raw_content, reasoning_content, raw_prompt_tokens, raw_completion_tokens) =
@@ -834,7 +876,7 @@ pub async fn chat_completion_with_meta(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn chat_completion_stream_with_progress<F>(
+pub async fn chat_completion_stream_with_effort<F>(
     storage: &Storage,
     base_url: &str,
     api_key: &str,
@@ -845,12 +887,13 @@ pub async fn chat_completion_stream_with_progress<F>(
     temperature: f32,
     daily_call_limit: u32,
     count_against_limit: bool,
+    reasoning_effort: Option<&str>,
     idle_timeout_secs: u64,
     total_timeout_secs: u64,
-    mut on_progress: F,
+    mut on_delta: F,
 ) -> Result<ChatCompletionOutput, String>
 where
-    F: FnMut(usize),
+    F: FnMut(&str, usize),
 {
     let normalized = normalize_ai_base_url(base_url)?;
     let key = validate_api_key(&normalized, api_key)?;
@@ -880,14 +923,6 @@ where
     };
 
     // Intentionally omit `stream_options` for maximum compatibility with older OpenAI-compatible gateways.
-    let payload = serde_json::json!({
-        "model": model_trimmed,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": safe_temp,
-        "stream": true,
-    });
-
     let total_secs = total_timeout_secs.max(1);
     let idle_secs = idle_timeout_secs.max(1);
     let total_budget = Duration::from_secs(total_secs);
@@ -896,27 +931,67 @@ where
 
     let client = build_ai_client(&normalized, proxy_url, total_secs)?;
     let url = format!("{normalized}/chat/completions");
-    let req = client
-        .post(&url)
-        .header(ACCEPT, "text/event-stream, application/json")
-        .header(CONTENT_TYPE, "application/json")
-        .json(&payload);
-    let req = attach_auth_header(req, &key)?;
 
-    let send_wait = idle_budget.min(deadline.saturating_duration_since(Instant::now()));
-    let mut resp = tokio::time::timeout(send_wait, req.send())
-        .await
-        .map_err(|_| {
-            format!("AI 流式请求首包响应超时（{idle_secs} 秒），请检查 AI 网关或网络后重试")
-        })?
-        .map_err(|e| friendly_send_error(e, &key))?;
+    let effort_chain: Vec<Option<&str>> = match reasoning_effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(AI_REASONING_EFFORT_COMPLEX) => vec![
+            Some(AI_REASONING_EFFORT_COMPLEX),
+            Some(AI_REASONING_EFFORT_DEFAULT),
+            None,
+        ],
+        Some(other) => vec![Some(other), None],
+        None => vec![None],
+    };
 
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        let bytes = read_body_capped(resp, MAX_AI_RESPONSE_BYTES, &key).await?;
-        let body_text = String::from_utf8_lossy(&bytes);
-        return Err(friendly_http_error(status, &body_text, &key));
+    let mut chosen_resp: Option<reqwest::Response> = None;
+    for (attempt_idx, effort) in effort_chain.iter().enumerate() {
+        let payload = build_chat_payload(
+            model_trimmed,
+            &messages,
+            max_tokens,
+            safe_temp,
+            true,
+            *effort,
+        );
+        let req = client
+            .post(&url)
+            .header(ACCEPT, "text/event-stream, application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .json(&payload);
+        let req = attach_auth_header(req, &key)?;
+
+        let remaining_total = deadline.saturating_duration_since(Instant::now());
+        if remaining_total.is_zero() {
+            return Err(format!(
+                "AI 流式请求超过总时长限制（{total_secs} 秒），请缩小批次或稍后重试"
+            ));
+        }
+        let send_wait = idle_budget.min(remaining_total);
+        let resp = tokio::time::timeout(send_wait, req.send())
+            .await
+            .map_err(|_| {
+                format!("AI 流式请求首包响应超时（{idle_secs} 秒），请检查 AI 网关或网络后重试")
+            })?
+            .map_err(|e| friendly_send_error(e, &key))?;
+
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let bytes = read_body_capped(resp, MAX_AI_RESPONSE_BYTES, &key).await?;
+            let body_text = String::from_utf8_lossy(&bytes);
+            let has_next = attempt_idx + 1 < effort_chain.len();
+            if has_next && should_retry_without_reasoning_effort(status, &body_text) {
+                continue;
+            }
+            return Err(friendly_http_error(status, &body_text, &key));
+        }
+        chosen_resp = Some(resp);
+        break;
     }
+
+    let mut resp = chosen_resp
+        .ok_or_else(|| "AI 流式请求未获得有效响应，请检查 AI 网关或网络后重试".to_string())?;
 
     let content_type = resp
         .headers()
@@ -939,7 +1014,8 @@ where
             .count()
             .max(reasoning_content.chars().count());
         if received > 0 {
-            on_progress(received);
+            let cleaned = strip_think_tags(&raw_content);
+            on_delta(&cleaned, received);
         }
         return finalize_completion_output(
             storage,
@@ -990,18 +1066,22 @@ where
         if total_bytes > MAX_AI_RESPONSE_BYTES {
             return Err("AI 响应体超过上限，已终止读取".to_string());
         }
+        let prev_content_len = acc.raw_content.len();
         let added = acc.push_bytes(&chunk, &key)?;
         if added > 0 {
-            on_progress(acc.received_chars);
+            let delta = &acc.raw_content[prev_content_len..];
+            on_delta(delta, acc.received_chars);
         }
         if acc.done {
             break;
         }
     }
 
+    let prev_tail_len = acc.raw_content.len();
     let added_tail = acc.finish(&key)?;
     if added_tail > 0 {
-        on_progress(acc.received_chars);
+        let delta = &acc.raw_content[prev_tail_len..];
+        on_delta(delta, acc.received_chars);
     }
 
     finalize_completion_output(
@@ -1014,6 +1094,81 @@ where
         acc.completion_tokens,
         count_against_limit,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn chat_completion_stream_with_deltas<F>(
+    storage: &Storage,
+    base_url: &str,
+    api_key: &str,
+    proxy_url: &str,
+    model: &str,
+    messages: Vec<AiChatTurn>,
+    max_tokens: u32,
+    temperature: f32,
+    daily_call_limit: u32,
+    count_against_limit: bool,
+    idle_timeout_secs: u64,
+    total_timeout_secs: u64,
+    on_delta: F,
+) -> Result<ChatCompletionOutput, String>
+where
+    F: FnMut(&str, usize),
+{
+    chat_completion_stream_with_effort(
+        storage,
+        base_url,
+        api_key,
+        proxy_url,
+        model,
+        messages,
+        max_tokens,
+        temperature,
+        daily_call_limit,
+        count_against_limit,
+        Some(AI_REASONING_EFFORT_DEFAULT),
+        idle_timeout_secs,
+        total_timeout_secs,
+        on_delta,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn chat_completion_stream_with_progress<F>(
+    storage: &Storage,
+    base_url: &str,
+    api_key: &str,
+    proxy_url: &str,
+    model: &str,
+    messages: Vec<AiChatTurn>,
+    max_tokens: u32,
+    temperature: f32,
+    daily_call_limit: u32,
+    count_against_limit: bool,
+    idle_timeout_secs: u64,
+    total_timeout_secs: u64,
+    mut on_progress: F,
+) -> Result<ChatCompletionOutput, String>
+where
+    F: FnMut(usize),
+{
+    chat_completion_stream_with_deltas(
+        storage,
+        base_url,
+        api_key,
+        proxy_url,
+        model,
+        messages,
+        max_tokens,
+        temperature,
+        daily_call_limit,
+        count_against_limit,
+        idle_timeout_secs,
+        total_timeout_secs,
+        |_delta, chars| on_progress(chars),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1225,5 +1380,38 @@ mod tests {
         assert!(err.contains("AI 服务返回错误"));
         assert!(err.contains("***"));
         assert!(!err.contains("secret-key-123"));
+    }
+
+    #[test]
+    fn chat_payload_includes_reasoning_effort_and_detects_unsupported_errors() {
+        let msgs = vec![AiChatTurn {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+        }];
+        let p_high = build_chat_payload("m", &msgs, 1024, 0.2, true, Some("high"));
+        assert_eq!(p_high["reasoning_effort"], "high");
+
+        let p_xhigh = build_chat_payload("m", &msgs, 4096, 0.2, true, Some("xhigh"));
+        assert_eq!(p_xhigh["reasoning_effort"], "xhigh");
+
+        let p_none = build_chat_payload("m", &msgs, 1024, 0.2, false, None);
+        assert!(p_none.get("reasoning_effort").is_none());
+
+        assert!(should_retry_without_reasoning_effort(
+            400,
+            "Invalid value for reasoning_effort: xhigh"
+        ));
+        assert!(should_retry_without_reasoning_effort(
+            422,
+            "unknown field: reasoning"
+        ));
+        assert!(!should_retry_without_reasoning_effort(
+            429,
+            "reasoning rate limit"
+        ));
+        assert!(!should_retry_without_reasoning_effort(
+            400,
+            "context_length_exceeded"
+        ));
     }
 }

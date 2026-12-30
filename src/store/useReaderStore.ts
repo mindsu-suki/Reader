@@ -1439,9 +1439,13 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         return null;
       }
       usageFetchSeq++;
+      const existingMemorized = get().memorizedChaptersByBook[bookId] ?? [];
+      const mergedChapters = Array.from(
+        new Set([...existingMemorized, ...res.index.memorizedChapters]),
+      ).sort((a, b) => a - b);
       const nextCounts = { ...get().memoryCountsByBook };
-      if (res.index.totalMemorized > 0) {
-        nextCounts[bookId] = res.index.totalMemorized;
+      if (mergedChapters.length > 0) {
+        nextCounts[bookId] = mergedChapters.length;
       } else {
         delete nextCounts[bookId];
       }
@@ -1464,7 +1468,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         memoryCountsByBook: nextCounts,
         memorizedChaptersByBook: {
           ...get().memorizedChaptersByBook,
-          [bookId]: res.index.memorizedChapters,
+          [bookId]: mergedChapters,
         },
         ...(nextChapters !== latestChapters ? { chapters: nextChapters } : {}),
       });

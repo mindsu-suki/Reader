@@ -25,6 +25,11 @@ import {
 } from '../src/utils/linePagination';
 import { computeAutoPageSchedule, describeAutoReadMode } from '../src/utils/autoRead';
 import {
+  parseInlineMarkdown,
+  parseMarkdownBlocks,
+  stripStreamingThinkTags,
+} from '../src/utils/markdown';
+import {
   computeColumnGeometry,
   computeTotalPages,
   pageIndexToRatio,
@@ -846,5 +851,63 @@ describe('burnInProtection utility', () => {
         mobileBurnInHideStatusBar: true,
       }),
     ).toBe('自定义 · 隐藏状态栏');
+  });
+});
+
+describe('markdown utility', () => {
+  test('stripStreamingThinkTags removes closed and unclosed think blocks safely', () => {
+    expect(stripStreamingThinkTags('<think>思考中</think>\n**结论**')).toBe('**结论**');
+    expect(stripStreamingThinkTags('前缀<THINK>a<think>b</think>c</think>后缀')).toBe('前缀后缀');
+    expect(stripStreamingThinkTags('已输出内容<think>正在推理未闭合')).toBe('已输出内容');
+    expect(stripStreamingThinkTags('<think>仍在思考')).toBe('');
+  });
+
+  test('parseMarkdownBlocks handles headings, lists, blockquotes, tables, hr, and unclosed code fences', () => {
+    const md = [
+      '# 标题一',
+      '普通第一行',
+      '普通第二行',
+      '---',
+      '- 项目 A',
+      '- 项目 B',
+      '1. 第一步',
+      '2. 第二步',
+      '> 引用内容',
+      '| 人物 | 状态 |',
+      '| --- | --- |',
+      '| 林凡 | 筑基 |',
+      '```ts',
+      'const x = 1;',
+    ].join('\n');
+
+    const blocks = parseMarkdownBlocks(md);
+    expect(blocks[0]).toEqual({ type: 'heading', level: 1, text: '标题一' });
+    expect(blocks[1]).toEqual({ type: 'paragraph', text: '普通第一行\n普通第二行' });
+    expect(blocks[2]).toEqual({ type: 'hr' });
+    expect(blocks[3]).toEqual({ type: 'list', ordered: false, items: ['项目 A', '项目 B'] });
+    expect(blocks[4]).toEqual({ type: 'list', ordered: true, items: ['第一步', '第二步'] });
+    expect(blocks[5]).toEqual({ type: 'blockquote', lines: ['引用内容'] });
+    expect(blocks[6]).toEqual({
+      type: 'table',
+      headers: ['人物', '状态'],
+      rows: [['林凡', '筑基']],
+    });
+    expect(blocks[7]).toEqual({ type: 'code', lang: 'ts', code: 'const x = 1;' });
+  });
+
+  test('parseInlineMarkdown supports emphasis, code, strike, and blocks unsafe link schemes', () => {
+    const nodes = parseInlineMarkdown(
+      '**加粗** *斜体* ~~删除~~ `code` [官网](https://example.com) [恶意](javascript:alert(1))',
+    );
+    expect(nodes).toContainEqual({ type: 'bold', children: [{ type: 'text', text: '加粗' }] });
+    expect(nodes).toContainEqual({ type: 'italic', children: [{ type: 'text', text: '斜体' }] });
+    expect(nodes).toContainEqual({ type: 'strike', children: [{ type: 'text', text: '删除' }] });
+    expect(nodes).toContainEqual({ type: 'code', text: 'code' });
+    expect(nodes).toContainEqual({
+      type: 'link',
+      text: '官网',
+      url: 'https://example.com',
+    });
+    expect(nodes).toContainEqual({ type: 'text', text: '[恶意](javascript:alert(1))' });
   });
 });

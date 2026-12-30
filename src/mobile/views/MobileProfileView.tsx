@@ -979,7 +979,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                     className="text-[10.5px] font-mono font-semibold px-1.5 py-0.5 rounded-full shrink-0"
                     style={{ backgroundColor: c.input, color: c.secondary }}
                   >
-                    v4.4.2
+                    v4.4.3
                   </span>
                 </div>
                 <p className="text-[12px] mt-0.5 truncate" style={{ color: c.muted }}>
@@ -1134,7 +1134,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
           <span className="truncate font-mono min-w-0" title={dataDir}>
             {dataDir ? `数据目录：${dataDir}` : '本地存储已就绪'}
           </span>
-          <span className="shrink-0 font-mono whitespace-nowrap">v4.4.2</span>
+          <span className="shrink-0 font-mono whitespace-nowrap">v4.4.3</span>
         </footer>
       </div>
 

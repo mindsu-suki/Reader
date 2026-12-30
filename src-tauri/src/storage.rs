@@ -448,7 +448,7 @@ impl Storage {
         Ok(stats)
     }
 
-    pub fn load_book_ai_memory(&self, book_id: &str) -> BookAiMemory {
+    fn load_book_ai_memory_unlocked(&self, book_id: &str) -> BookAiMemory {
         let Ok(path) = self.book_ai_memory_path(book_id) else {
             return BookAiMemory::empty(book_id);
         };
@@ -465,6 +465,10 @@ impl Storage {
                 BookAiMemory::empty(book_id)
             }
         }
+    }
+
+    pub fn load_book_ai_memory(&self, book_id: &str) -> BookAiMemory {
+        self.load_book_ai_memory_unlocked(book_id)
     }
 
     pub fn save_book_ai_memory(&self, memory: &BookAiMemory) -> Result<(), String> {
@@ -487,6 +491,27 @@ impl Storage {
         let path = self.book_ai_memory_path(&memory.book_id)?;
         Self::write_json_atomic_unlocked(&path, memory, true)?;
         Ok(true)
+    }
+
+    pub fn update_book_ai_memory_if<F, M, R>(
+        &self,
+        book_id: &str,
+        allow: F,
+        mutate: M,
+    ) -> Result<Option<(BookAiMemory, R)>, String>
+    where
+        F: FnOnce() -> bool,
+        M: FnOnce(&mut BookAiMemory) -> Result<R, String>,
+    {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !allow() {
+            return Ok(None);
+        }
+        let path = self.book_ai_memory_path(book_id)?;
+        let mut mem = self.load_book_ai_memory_unlocked(book_id);
+        let result = mutate(&mut mem)?;
+        Self::write_json_atomic_unlocked(&path, &mem, true)?;
+        Ok(Some((mem, result)))
     }
 
     pub fn clear_book_ai_memory(&self, book_id: &str) -> Result<(), String> {
@@ -804,6 +829,56 @@ mod tests {
         storage.clear_all_ai_cache().unwrap();
         assert!(storage.load_all_memory_counts().is_empty());
         assert_eq!(storage.load_ai_usage().total_calls, 7);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_book_ai_memory_if_merges_concurrent_writers_without_data_loss() {
+        let root = std::env::temp_dir().join(format!(
+            "reader_storage_concurrent_mem_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let storage = Storage::new_for_test(root.clone());
+        let book_id = "parallel-book-1";
+
+        let mut handles = Vec::new();
+        for idx in 0..10usize {
+            let st = storage.clone();
+            handles.push(std::thread::spawn(move || {
+                let outcome = st
+                    .update_book_ai_memory_if(
+                        book_id,
+                        || true,
+                        |mem| {
+                            mem.chapters.insert(
+                                idx,
+                                crate::models::ChapterMemoryEntry {
+                                    chapter_index: idx,
+                                    chapter_title: format!("第{}章", idx + 1),
+                                    summary: format!("摘要 {idx}"),
+                                    key_events: vec![],
+                                    characters_mentioned: vec![],
+                                    updated_at: String::new(),
+                                },
+                            );
+                            Ok(idx)
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(outcome.unwrap().1, idx);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let loaded = storage.load_book_ai_memory(book_id);
+        assert_eq!(loaded.chapters.len(), 10);
+        for idx in 0..10usize {
+            assert!(loaded.chapters.contains_key(&idx));
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

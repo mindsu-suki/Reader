@@ -18,8 +18,10 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::sync::Semaphore;
 
 use crate::ai::client::{
-    chat_completion, chat_completion_with_meta, chat_completion_with_timeout, extract_json_block,
-    list_models, truncate_chars, AI_COMPLETION_TIMEOUT_SECS, AI_META_TIMEOUT_SECS,
+    chat_completion, chat_completion_stream_with_deltas, chat_completion_with_meta,
+    chat_completion_with_timeout, extract_json_block, list_models, truncate_chars,
+    AI_COMPLETION_TIMEOUT_SECS, AI_META_TIMEOUT_SECS, AI_STREAM_IDLE_TIMEOUT_SECS,
+    AI_STREAM_TOTAL_TIMEOUT_SECS,
 };
 use crate::ai::memory::{
     build_memory_context, filter_memory_for_chapter, recap_recent_chapters,
@@ -1733,10 +1735,9 @@ pub async fn ai_sync_book_memory(
         book_seq: book_clear_seq.clone(),
         book_snapshot: book_clear_seq.load(Ordering::SeqCst),
     };
-    let book_lock = state.book_sync_lock(&book_id);
-    let _guard = book_lock.lock().await;
-
     if fetch_uncached.unwrap_or(false) {
+        let book_lock = state.book_sync_lock(&book_id);
+        let _fetch_guard = book_lock.lock().await;
         let book = {
             let books = lock_unpoisoned(&state.books);
             books.iter().find(|b| b.id == book_id).cloned()
@@ -1785,6 +1786,8 @@ pub async fn ai_sync_book_memory(
         }
     }
 
+    static STREAM_BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+    let batch_id = STREAM_BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let last_emit = Arc::new(Mutex::new(
         std::time::Instant::now()
             .checked_sub(std::time::Duration::from_millis(250))
@@ -1807,6 +1810,7 @@ pub async fn ai_sync_book_memory(
                 "ai:memory-stream-progress",
                 serde_json::json!({
                     "bookId": bid_for_emit,
+                    "batchId": batch_id,
                     "receivedChars": chars,
                 }),
             );
@@ -1845,10 +1849,12 @@ pub fn ai_clear_all_cache(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn ai_ask_book(
+    app: AppHandle,
     book_id: String,
     current_chapter: usize,
     question: String,
     history: Vec<AiChatTurn>,
+    stream_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AiAskResponse, String> {
     validate_book_id(&book_id)?;
@@ -1951,25 +1957,73 @@ pub async fn ai_ask_book(
         content: trimmed_q,
     });
 
-    let (answer, usage) = chat_completion(
+    let sid = stream_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut pending_buf = String::new();
+    let mut last_emit: Option<std::time::Instant> = None;
+
+    let out = chat_completion_stream_with_deltas(
         &state.storage,
         &settings.ai_base_url,
         &settings.ai_api_key,
         &settings.proxy_url,
         &settings.ai_model,
         messages,
-        1200,
+        4096,
         settings.ai_temperature,
         settings.ai_daily_call_limit,
         true,
+        AI_STREAM_IDLE_TIMEOUT_SECS,
+        AI_STREAM_TOTAL_TIMEOUT_SECS,
+        |delta, _chars| {
+            let Some(ref active_sid) = sid else {
+                return;
+            };
+            if delta.is_empty() {
+                return;
+            }
+            pending_buf.push_str(delta);
+            let should_emit = last_emit
+                .map(|t| {
+                    t.elapsed() >= std::time::Duration::from_millis(40) || pending_buf.len() >= 24
+                })
+                .unwrap_or(true);
+            if should_emit {
+                let chunk = std::mem::take(&mut pending_buf);
+                last_emit = Some(std::time::Instant::now());
+                let _ = app.emit(
+                    "ai:ask-stream-delta",
+                    serde_json::json!({
+                        "streamId": active_sid,
+                        "bookId": &book_id,
+                        "delta": chunk,
+                    }),
+                );
+            }
+        },
     )
     .await?;
 
+    if let Some(ref active_sid) = sid {
+        if !pending_buf.is_empty() {
+            let chunk = std::mem::take(&mut pending_buf);
+            let _ = app.emit(
+                "ai:ask-stream-delta",
+                serde_json::json!({
+                    "streamId": active_sid,
+                    "bookId": &book_id,
+                    "delta": chunk,
+                }),
+            );
+        }
+    }
+
     Ok(AiAskResponse {
-        answer,
+        answer: out.text,
         citations,
         used_memory_chapters,
-        usage,
+        usage: out.usage,
     })
 }
 

@@ -18,6 +18,8 @@ import {
   X,
 } from 'lucide-react';
 import { api, isTauriRuntime } from '../../services/api';
+import { SimpleMarkdown } from '../../components/common/SimpleMarkdown';
+import { stripStreamingThinkTags } from '../../utils/markdown';
 import { useReaderStore } from '../../store/useReaderStore';
 import {
   AiChapterSummaryResult,
@@ -73,6 +75,7 @@ function omitKeysWithPrefix<T>(record: Record<string, T>, prefix: string): Recor
 const QUICK_PROMPTS = ['总结本章', '前情提要', '梳理人物关系', '目前有哪些伏笔？'] as const;
 const RECAP_COUNT_OPTIONS = [3, 5, 10] as const;
 const BATCH_CHUNK_SIZE = 5;
+const BATCH_CONCURRENCY = 10;
 
 function formatChapterSpan(firstChapter: number, lastChapter: number): string {
   const start = Math.max(0, firstChapter) + 1;
@@ -124,6 +127,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
   const [askInput, setAskInput] = useState('');
   const [askLoading, setAskLoading] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
+  const [streamingAnswer, setStreamingAnswer] = useState('');
 
   // Memory tab state
   const [memory, setMemory] = useState<BookAiMemory | null>(null);
@@ -138,8 +142,10 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
   const [batchStats, setBatchStats] = useState<{
     done: number;
     total: number;
+    inFlight: number;
     completed: number;
     skipped: number;
+    failed: number;
     willFetchOnline: boolean;
   } | null>(null);
   const [clearingMemory, setClearingMemory] = useState(false);
@@ -169,12 +175,14 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
   activeChapterIndexRef.current = activeChapterIndex;
 
   const askSeqRef = useRef(0);
+  const activeAskStreamIdRef = useRef<string | null>(null);
   const memorySeqRef = useRef(0);
   const memorizeOneSeqRef = useRef(0);
   const rerunSeqRef = useRef(0);
   const clearSeqRef = useRef(0);
   const batchRunIdRef = useRef(0);
   const cancelBatchRef = useRef(false);
+  const batchStreamMapRef = useRef<Map<string, number>>(new Map());
   const summarySeqRef = useRef(0);
   const recapSeqRef = useRef(0);
   const refineSeqRef = useRef(0);
@@ -186,6 +194,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     return () => {
       mountedRef.current = false;
       askSeqRef.current += 1;
+      activeAskStreamIdRef.current = null;
       memorySeqRef.current += 1;
       memorizeOneSeqRef.current += 1;
       rerunSeqRef.current += 1;
@@ -402,6 +411,8 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     setAskInput('');
     setAskLoading(false);
     setAskError(null);
+    activeAskStreamIdRef.current = null;
+    setStreamingAnswer('');
 
     setMemory(null);
     setMemoryLoading(false);
@@ -410,6 +421,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     setRerunningChapter(null);
     cancelBatchRef.current = false;
     setStoppingBatch(false);
+    batchStreamMapRef.current.clear();
     setBatchStreamChars(0);
     setBackfillModeLabel('正在补齐');
     setBackfillPickerOpen(false);
@@ -443,14 +455,54 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     setRefineError(null);
   }, [activeChapterIndex]);
 
-  // Auto-scroll chat thread when messages update
+  // Auto-scroll chat thread when messages or streamed answer update
   useEffect(() => {
     if (!open || tab !== 'ask') return;
+    const behavior: ScrollBehavior = streamingAnswer ? 'auto' : 'smooth';
     const raf = requestAnimationFrame(() => {
-      chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      chatEndRef.current?.scrollIntoView({ behavior, block: 'end' });
     });
     return () => cancelAnimationFrame(raf);
-  }, [open, tab, currentMessages.length, askLoading]);
+  }, [open, tab, currentMessages.length, askLoading, streamingAnswer.length]);
+
+  // Subscribe to SSE ask-stream delta events only while an AI Q&A request is in flight
+  useEffect(() => {
+    if (!askLoading || !tauriRuntime) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    listen<{ streamId?: string; bookId?: string; delta?: string }>(
+      'ai:ask-stream-delta',
+      (event) => {
+        if (cancelled || !mountedRef.current) return;
+        const payload = event.payload;
+        if (
+          !payload ||
+          !activeAskStreamIdRef.current ||
+          payload.streamId !== activeAskStreamIdRef.current ||
+          payload.bookId !== activeBookIdRef.current
+        ) {
+          return;
+        }
+        if (typeof payload.delta === 'string' && payload.delta.length > 0) {
+          setStreamingAnswer((prev) => prev + payload.delta);
+        }
+      },
+    )
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {
+        // Ignore event subscription errors in non-standard hosts
+      });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [askLoading, tauriRuntime]);
 
   // Subscribe to throttled SSE stream progress events only while a batch backfill is active
   const isBatchActive = batchStats !== null;
@@ -458,14 +510,23 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     if (!isBatchActive || !tauriRuntime) return;
     let cancelled = false;
     let unlisten: (() => void) | null = null;
-    listen<{ bookId?: string; receivedChars?: number }>('ai:memory-stream-progress', (event) => {
-      if (cancelled || !mountedRef.current) return;
-      const payload = event.payload;
-      if (!payload || payload.bookId !== activeBookIdRef.current) return;
-      if (typeof payload.receivedChars === 'number' && Number.isFinite(payload.receivedChars)) {
-        setBatchStreamChars(Math.max(0, Math.floor(payload.receivedChars)));
-      }
-    })
+    listen<{ bookId?: string; batchId?: number | string; receivedChars?: number }>(
+      'ai:memory-stream-progress',
+      (event) => {
+        if (cancelled || !mountedRef.current) return;
+        const payload = event.payload;
+        if (!payload || payload.bookId !== activeBookIdRef.current) return;
+        if (typeof payload.receivedChars === 'number' && Number.isFinite(payload.receivedChars)) {
+          const key = String(payload.batchId ?? 'default');
+          batchStreamMapRef.current.set(key, Math.max(0, Math.floor(payload.receivedChars)));
+          let total = 0;
+          for (const v of batchStreamMapRef.current.values()) {
+            total += v;
+          }
+          setBatchStreamChars(total);
+        }
+      },
+    )
       .then((fn) => {
         if (cancelled) {
           fn();
@@ -552,8 +613,11 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
         maxChapterIndex: targetChapter,
       };
 
+      const streamId = `ask-${Date.now()}-${++msgCounterRef.current}`;
+      activeAskStreamIdRef.current = streamId;
       setAskInput('');
       setAskError(null);
+      setStreamingAnswer('');
       setAskLoading(true);
       setMessagesByBook((prev) => ({
         ...prev,
@@ -561,7 +625,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
       }));
 
       try {
-        const res = await api.aiAskBook(targetBookId, targetChapter, question, history);
+        const res = await api.aiAskBook(targetBookId, targetChapter, question, history, streamId);
         if (
           !mountedRef.current ||
           seq !== askSeqRef.current ||
@@ -597,6 +661,8 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
           seq === askSeqRef.current &&
           activeBookIdRef.current === targetBookId
         ) {
+          activeAskStreamIdRef.current = null;
+          setStreamingAnswer('');
           setAskLoading(false);
         }
       }
@@ -607,6 +673,8 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
   const handleClearChat = () => {
     if (!activeBookId || askLoading) return;
     askSeqRef.current += 1;
+    activeAskStreamIdRef.current = null;
+    setStreamingAnswer('');
     setAskError(null);
     setMessagesByBook((prev) => ({
       ...prev,
@@ -683,7 +751,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     if (!batchStats || cancelBatchRef.current) return;
     cancelBatchRef.current = true;
     setStoppingBatch(true);
-    notify('正在完成当前批后停止…', 'info');
+    notify('正在等待当前并发批次完成后停止…', 'info');
   };
 
   const runBatchFill = async (targets: number[], fetchUncached: boolean) => {
@@ -708,78 +776,100 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     setMemoryError(null);
     cancelBatchRef.current = false;
     setStoppingBatch(false);
+    batchStreamMapRef.current.clear();
     setBatchStreamChars(0);
     setBackfillModeLabel(fetchUncached ? '抓取并记忆' : '正在补齐');
-    setBatchStats({
-      done: 1,
-      total: chunks.length,
-      completed: 0,
-      skipped: 0,
-      willFetchOnline: fetchUncached,
-    });
+
+    let nextChunkIdx = 0;
+    let done = 0;
+    let inFlight = 0;
     let completed = 0;
     let skipped = 0;
+    let failed = 0;
+    let lastBatchError: string | null = null;
+    let abortNewDispatch = false;
+
+    const isStillActive = () =>
+      mountedRef.current &&
+      batchRunIdRef.current === runId &&
+      activeBookIdRef.current === targetBookId;
+
+    const syncStats = () => {
+      if (!isStillActive()) return;
+      setBatchStats({
+        done,
+        total: chunks.length,
+        inFlight,
+        completed,
+        skipped,
+        failed,
+        willFetchOnline: fetchUncached,
+      });
+    };
+
+    const isFatalError = (msg: string | null) =>
+      Boolean(msg && /401|403|上限|API Key|模型|鉴权/.test(msg));
+
+    syncStats();
 
     try {
-      for (let i = 0; i < chunks.length; i++) {
-        if (
-          !mountedRef.current ||
-          batchRunIdRef.current !== runId ||
-          activeBookIdRef.current !== targetBookId
-        ) {
-          return;
+      const workerCount = Math.min(BATCH_CONCURRENCY, chunks.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (true) {
+          if (!isStillActive() || cancelBatchRef.current || abortNewDispatch) {
+            return;
+          }
+          const idx = nextChunkIdx++;
+          if (idx >= chunks.length) {
+            return;
+          }
+          inFlight += 1;
+          syncStats();
+
+          let workerError: string | null = null;
+          const res = await syncBookMemory(targetBookId, chunks[idx], {
+            silent: true,
+            fetchUncached,
+            onError: (msg) => {
+              workerError = msg;
+            },
+          });
+
+          inFlight -= 1;
+          done += 1;
+          if (!isStillActive()) {
+            return;
+          }
+          if (!res) {
+            failed += 1;
+            if (workerError) lastBatchError = workerError;
+            if (failed >= 3 || isFatalError(workerError)) {
+              abortNewDispatch = true;
+            }
+          } else {
+            completed += res.syncedChapters.length;
+            skipped += res.skippedUncachedChapters?.length ?? 0;
+          }
+          syncStats();
         }
+      });
+
+      await Promise.all(workers);
+
+      if (isStillActive()) {
         if (cancelBatchRef.current) {
           notify(`已停止补齐，本次已保存 ${completed} 章记忆`, 'info');
-          return;
-        }
-        setBatchStreamChars(0);
-        setBatchStats({
-          done: i + 1,
-          total: chunks.length,
-          completed,
-          skipped,
-          willFetchOnline: fetchUncached,
-        });
-        let lastBatchError: string | null = null;
-        const res = await syncBookMemory(targetBookId, chunks[i], {
-          silent: true,
-          fetchUncached,
-          onError: (msg) => {
-            lastBatchError = msg;
-          },
-        });
-        if (
-          !mountedRef.current ||
-          batchRunIdRef.current !== runId ||
-          activeBookIdRef.current !== targetBookId
-        ) {
-          return;
-        }
-        if (!res) {
-          setMemoryError(
-            lastBatchError
-              ? `批量补齐中断：${lastBatchError}`
-              : '批量补齐中断，请检查 AI 网关或网络后重试',
-          );
-          return;
-        }
-        completed += res.syncedChapters.length;
-        skipped += res.skippedUncachedChapters?.length ?? 0;
-        setBatchStats({
-          done: i + 1,
-          total: chunks.length,
-          completed,
-          skipped,
-          willFetchOnline: fetchUncached,
-        });
-      }
-      if (
-        mountedRef.current &&
-        batchRunIdRef.current === runId &&
-        activeBookIdRef.current === targetBookId
-      ) {
-        if (completed === 0 && skipped > 0) {
+        } else if (failed > 0) {
+          if (completed > 0) {
+            setMemoryError(
+              `已完成 ${completed} 章，但有 ${failed} 批失败：${lastBatchError || '请检查 AI 网关或网络后重试'}`,
+            );
+          } else {
+            setMemoryError(
+              `批量补齐中断：${lastBatchError || '请检查 AI 网关或网络后重试'}`,
+            );
+          }
+        } else if (completed === 0 && skipped > 0) {
           setMemoryError(
             `所选 ${skipped} 章未缓存到本地或抓取失败，未能生成记忆，请检查书源或网络`,
           );
@@ -792,13 +882,10 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
         }
       }
     } finally {
-      if (
-        mountedRef.current &&
-        batchRunIdRef.current === runId &&
-        activeBookIdRef.current === targetBookId
-      ) {
+      if (isStillActive()) {
         cancelBatchRef.current = false;
         setStoppingBatch(false);
+        batchStreamMapRef.current.clear();
         setBatchStreamChars(0);
         setBackfillModeLabel('正在补齐');
         setBatchStats(null);
@@ -1234,7 +1321,9 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                   className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
                 >
                   <div
-                    className="max-w-[90%] rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap break-words border"
+                    className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed break-words border ${
+                      msg.role === 'user' ? 'whitespace-pre-wrap' : ''
+                    }`}
                     style={
                       msg.role === 'user'
                         ? {
@@ -1249,7 +1338,11 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                           }
                     }
                   >
-                    {msg.content}
+                    {msg.role === 'assistant' ? (
+                      <SimpleMarkdown content={msg.content} theme={theme} />
+                    ) : (
+                      msg.content
+                    )}
                     {msg.role === 'assistant' &&
                       typeof msg.usedMemoryChapters === 'number' &&
                       msg.usedMemoryChapters > 0 && (
@@ -1320,22 +1413,41 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                 </div>
               ))}
 
-              {/* Loading bubble */}
-              {askLoading && (
-                <div className="flex items-start">
-                  <div
-                    className="rounded-2xl px-3.5 py-2.5 border flex items-center gap-2 text-xs"
-                    style={{
-                      backgroundColor: subtleCardBg,
-                      borderColor: theme.border,
-                      color: theme.secondary,
-                    }}
-                  >
-                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: theme.accent }} />
-                    <span>正在结合已读章节思考…</span>
+              {/* Streaming assistant bubble or initial thinking spinner */}
+              {askLoading && (() => {
+                const visibleStreaming = stripStreamingThinkTags(streamingAnswer);
+                if (visibleStreaming.length > 0) {
+                  return (
+                    <div className="flex items-start">
+                      <div
+                        className="max-w-[90%] rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed break-words border"
+                        style={{
+                          backgroundColor: subtleCardBg,
+                          borderColor: theme.border,
+                          color: theme.text,
+                        }}
+                      >
+                        <SimpleMarkdown content={visibleStreaming} theme={theme} streaming />
+                      </div>
+                    </div>
+                  );
+                }
+                return (
+                  <div className="flex items-start">
+                    <div
+                      className="rounded-2xl px-3.5 py-2.5 border flex items-center gap-2 text-xs"
+                      style={{
+                        backgroundColor: subtleCardBg,
+                        borderColor: theme.border,
+                        color: theme.secondary,
+                      }}
+                    >
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: theme.accent }} />
+                      <span>正在结合已读章节思考…</span>
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               <div ref={chatEndRef} />
             </div>
@@ -1570,8 +1682,8 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                     />
                     <span className="min-w-0 break-words">
                       {stoppingBatch
-                        ? '正在完成当前批后停止…'
-                        : `${backfillModeLabel || (batchStats.willFetchOnline ? '抓取并记忆' : '正在补齐')} 第 ${batchStats.done}/${batchStats.total} 批 · 已新增 ${batchStats.completed} 章${batchStreamChars > 0 ? ` · 流式接收 ${batchStreamChars} 字` : ''}`}
+                        ? '正在等待当前并发批次完成后停止…'
+                        : `${backfillModeLabel || (batchStats.willFetchOnline ? '抓取并记忆' : '正在补齐')} ${batchStats.done}/${batchStats.total} 批（并发 ${batchStats.inFlight} 路）· 已新增 ${batchStats.completed} 章${batchStreamChars > 0 ? ` · 流式接收 ${batchStreamChars} 字` : ''}`}
                     </span>
                   </div>
                   <button
@@ -1638,7 +1750,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                             className="text-[10px] leading-snug mt-0.5 break-words tabular-nums"
                             style={{ color: theme.secondary }}
                           >
-                            约 {Math.ceil(cachedMissingChapters.length / BATCH_CHUNK_SIZE)} 批 AI 调用，仅使用本地正文缓存
+                            约 {Math.ceil(cachedMissingChapters.length / BATCH_CHUNK_SIZE)} 批 AI 调用（最多 {BATCH_CONCURRENCY} 路并行），仅使用本地正文缓存
                           </div>
                         </button>
                       )}
@@ -1659,7 +1771,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                             className="text-[10px] leading-snug mt-0.5 break-words tabular-nums"
                             style={{ color: theme.secondary }}
                           >
-                            约 {Math.ceil(recent20.length / BATCH_CHUNK_SIZE)} 批 AI 调用
+                            约 {Math.ceil(recent20.length / BATCH_CHUNK_SIZE)} 批 AI 调用（最多 {BATCH_CONCURRENCY} 路并行）
                             {recent20HasUncached ? ' · 含自动抓取在线正文' : ''}
                           </div>
                         </button>
@@ -1681,7 +1793,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                             className="text-[10px] leading-snug mt-0.5 break-words tabular-nums"
                             style={{ color: theme.secondary }}
                           >
-                            约 {Math.ceil(recent50.length / BATCH_CHUNK_SIZE)} 批 AI 调用
+                            约 {Math.ceil(recent50.length / BATCH_CHUNK_SIZE)} 批 AI 调用（最多 {BATCH_CONCURRENCY} 路并行）
                             {recent50HasUncached ? ' · 含自动抓取在线正文' : ''}
                           </div>
                         </button>
@@ -1707,7 +1819,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                           className="text-[10px] leading-snug mt-0.5 break-words tabular-nums"
                           style={{ color: theme.secondary }}
                         >
-                          约 {Math.ceil(missing.length / BATCH_CHUNK_SIZE)} 批 AI 调用
+                          约 {Math.ceil(missing.length / BATCH_CHUNK_SIZE)} 批 AI 调用（最多 {BATCH_CONCURRENCY} 路并行）
                           {allHasUncached ? ' · 自动限速缓存正文' : ''}，支持随时停止
                         </div>
                       </button>

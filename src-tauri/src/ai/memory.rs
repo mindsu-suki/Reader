@@ -5,8 +5,8 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use crate::ai::client::{
-    chat_completion, chat_completion_stream_with_progress, extract_json_block, truncate_chars,
-    AI_STREAM_IDLE_TIMEOUT_SECS, AI_STREAM_TOTAL_TIMEOUT_SECS,
+    chat_completion, chat_completion_stream_with_effort, extract_json_block, truncate_chars,
+    AI_REASONING_EFFORT_COMPLEX, AI_STREAM_IDLE_TIMEOUT_SECS, AI_STREAM_TOTAL_TIMEOUT_SECS,
 };
 use crate::ai::rag::load_local_chapter;
 use crate::models::{
@@ -713,8 +713,8 @@ pub async fn sync_chapters_batch_with_progress(
         } else {
             0.2
         };
-        let max_tokens = if batch.len() > 1 { 4096 } else { 2400 };
-        let out = chat_completion_stream_with_progress(
+        let max_tokens = if batch.len() > 1 { 8192 } else { 4096 };
+        let out = chat_completion_stream_with_effort(
             storage,
             &settings.ai_base_url,
             &settings.ai_api_key,
@@ -725,9 +725,10 @@ pub async fn sync_chapters_batch_with_progress(
             temperature,
             settings.ai_daily_call_limit,
             true,
+            Some(AI_REASONING_EFFORT_COMPLEX),
             AI_STREAM_IDLE_TIMEOUT_SECS,
             AI_STREAM_TOTAL_TIMEOUT_SECS,
-            |chars| {
+            |_delta, chars| {
                 if let Some(cb) = &on_stream_progress {
                     cb(chars);
                 }
@@ -749,19 +750,14 @@ pub async fn sync_chapters_batch_with_progress(
             });
         }
 
-        let mut updated_mem = storage.load_book_ai_memory(book_id);
-        let synced =
-            merge_memory_update_json(&mut updated_mem, &reply, &chapter_titles, &batch_indices)?;
-        let saved = match &clear_guard {
-            Some(guard) => {
-                storage.save_book_ai_memory_if(&updated_mem, || !guard.is_cleared())?
-            }
-            None => {
-                storage.save_book_ai_memory(&updated_mem)?;
-                true
-            }
-        };
-        if !saved {
+        let update_outcome = storage.update_book_ai_memory_if(
+            book_id,
+            || !clear_guard.as_ref().is_some_and(|g| g.is_cleared()),
+            |updated_mem| {
+                merge_memory_update_json(updated_mem, &reply, &chapter_titles, &batch_indices)
+            },
+        )?;
+        let Some((updated_mem, synced)) = update_outcome else {
             let fresh_mem = storage.load_book_ai_memory(book_id);
             let index = storage.load_book_memory_index(book_id);
             return Ok(AiMemorySyncResult {
@@ -771,7 +767,7 @@ pub async fn sync_chapters_batch_with_progress(
                 memory: fresh_mem,
                 usage: latest_usage,
             });
-        }
+        };
         memory = updated_mem;
         all_synced.extend(synced);
     }

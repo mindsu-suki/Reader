@@ -985,6 +985,7 @@ export const api = {
     currentChapter: number,
     question: string,
     history: AiChatTurn[],
+    streamId?: string,
   ): Promise<AiAskResponse> {
     if (!isTauriRuntime()) {
       const cap = Math.max(0, Math.floor(Number.isFinite(currentChapter) ? currentChapter : 0));
@@ -1047,6 +1048,7 @@ export const api = {
       currentChapter,
       question,
       history,
+      ...(streamId ? { streamId } : {}),
     });
   },
 
