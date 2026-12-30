@@ -4,6 +4,8 @@ export type PrefixStyle = 'none' | 'slash' | 'star' | 'hash';
 
 export type AutoPageMode = 'fixed' | 'chars' | 'lines';
 
+export type MobilePageTurnMode = 'slide' | 'cover' | 'scroll' | 'none';
+
 export interface Bookmark {
   id: string;
   chapterIndex: number;
@@ -166,6 +168,14 @@ export interface AppSettings {
   autoPageMaxInterval: number;
   autoPageExtraPause: number;
   autoPageShowCountdown: boolean;
+  mobileThemeId: string;
+  mobilePageTurnMode: MobilePageTurnMode;
+  mobileFontSize: number;
+  mobileLineHeight: number;
+  mobileParagraphGap: number;
+  mobilePaddingX: number;
+  mobileBrightness: number;
+  mobileKeepScreenOn: boolean;
   enableBuiltinAdClean: boolean;
   customCleanRules: CleanRule[];
   chapterRegex: string;

@@ -1,0 +1,1300 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Bookmark,
+  ChevronLeft,
+  ChevronRight,
+  Database,
+  List,
+  Loader2,
+  Moon,
+  Pause,
+  Play,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Sun,
+  SunDim,
+  Timer,
+  X,
+} from 'lucide-react';
+import { useReaderStore } from '../../store/useReaderStore';
+import { api } from '../../services/api';
+import { AutoPageMode, MobilePageTurnMode, TextSearchHit } from '../../types/reader';
+import { computeAutoPageSchedule, describeAutoReadMode } from '../../utils/autoRead';
+import { MOBILE_READING_THEMES, MobileReadingTheme } from '../mobileThemes';
+import { MobileSheet } from '../components/MobileSheet';
+
+export type ReaderOverlayKind = null | 'settings' | 'autoread' | 'search';
+
+export interface MobileReaderMenusProps {
+  visible: boolean;
+  activeOverlay: ReaderOverlayKind;
+  onSetOverlay: (overlay: ReaderOverlayKind) => void;
+  onCloseAll: () => void;
+  onBackToShelf: () => void;
+  onOpenToc: () => void;
+  onOpenSources: () => void;
+  theme: MobileReadingTheme;
+  currentPageMetrics: { visibleChars: number; visibleLines: number };
+}
+
+interface LineHeightPreset {
+  label: string;
+  value: number;
+}
+
+const LINE_HEIGHT_PRESETS: LineHeightPreset[] = [
+  { label: '紧凑', value: 1.55 },
+  { label: '适中', value: 1.85 },
+  { label: '宽松', value: 2.15 },
+];
+
+const PAGE_TURN_OPTIONS: { mode: MobilePageTurnMode; label: string }[] = [
+  { mode: 'slide', label: '左右平滑' },
+  { mode: 'cover', label: '覆盖仿真' },
+  { mode: 'scroll', label: '上下滚动' },
+  { mode: 'none', label: '无动画' },
+];
+
+const AUTO_MODE_OPTIONS: { mode: AutoPageMode; label: string; desc: string }[] = [
+  { mode: 'fixed', label: '固定时间', desc: '固定秒数翻页' },
+  { mode: 'chars', label: '按字数智能', desc: '按字数算时长' },
+  { mode: 'lines', label: '按行数计算', desc: '按可见行计时' },
+];
+
+const CHAR_SPEED_PRESETS = [300, 450, 650, 900];
+
+const SAMPLE_PAGES: { label: string; visibleChars: number; visibleLines: number }[] = [
+  { label: '对话短页', visibleChars: 140, visibleLines: 7 },
+  { label: '常规页', visibleChars: 360, visibleLines: 16 },
+  { label: '密集长页', visibleChars: 620, visibleLines: 24 },
+];
+
+interface ToggleRowProps {
+  label: string;
+  description?: string;
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  accentColor: string;
+  borderColor: string;
+  textColor: string;
+  secondaryColor: string;
+  isDark: boolean;
+}
+
+const ToggleRow: React.FC<ToggleRowProps> = ({
+  label,
+  description,
+  checked,
+  onChange,
+  accentColor,
+  borderColor,
+  textColor,
+  secondaryColor,
+  isDark,
+}) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    onClick={() => onChange(!checked)}
+    className="w-full min-h-[48px] px-3.5 py-2.5 flex items-center justify-between gap-3 border-b last:border-b-0 text-left active:opacity-80 transition-opacity"
+    style={{ borderColor }}
+  >
+    <div className="min-w-0">
+      <div className="text-sm font-medium leading-tight" style={{ color: textColor }}>
+        {label}
+      </div>
+      {description && (
+        <div className="text-[11px] mt-0.5 leading-snug" style={{ color: secondaryColor }}>
+          {description}
+        </div>
+      )}
+    </div>
+    <span
+      className="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors duration-200"
+      style={{
+        backgroundColor: checked
+          ? accentColor
+          : isDark
+            ? 'rgba(255,255,255,0.16)'
+            : 'rgba(0,0,0,0.15)',
+      }}
+    >
+      <span
+        className="inline-block h-[18px] w-[18px] rounded-full bg-white shadow-sm transition-transform duration-200"
+        style={{
+          transform: checked ? 'translateX(23px)' : 'translateX(3px)',
+        }}
+      />
+    </span>
+  </button>
+);
+
+function formatSecShort(sec: number): string {
+  return Number(sec.toFixed(1)).toString();
+}
+
+function renderHighlightedSnippet(snippet: string, keyword: string, accent: string): React.ReactNode {
+  const kw = keyword.trim();
+  if (!kw) return snippet;
+  const idx = snippet.toLowerCase().indexOf(kw.toLowerCase());
+  if (idx < 0) return snippet;
+  return (
+    <>
+      {snippet.slice(0, idx)}
+      <span className="font-semibold rounded px-0.5" style={{ color: accent }}>
+        {snippet.slice(idx, idx + kw.length)}
+      </span>
+      {snippet.slice(idx + kw.length)}
+    </>
+  );
+}
+
+export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
+  visible,
+  activeOverlay,
+  onSetOverlay,
+  onCloseAll,
+  onBackToShelf,
+  onOpenToc,
+  onOpenSources,
+  theme,
+  currentPageMetrics,
+}) => {
+  const settings = useReaderStore((s) => s.settings);
+  const books = useReaderStore((s) => s.books);
+  const activeBookId = useReaderStore((s) => s.activeBookId);
+  const chapters = useReaderStore((s) => s.chapters);
+  const activeChapterIndex = useReaderStore((s) => s.activeChapterIndex);
+  const loadingChapter = useReaderStore((s) => s.loadingChapter);
+  const autoScroll = useReaderStore((s) => s.autoScroll);
+  const loadChapter = useReaderStore((s) => s.loadChapter);
+  const createBookmark = useReaderStore((s) => s.createBookmark);
+  const updateSettings = useReaderStore((s) => s.updateSettings);
+  const toggleAutoScroll = useReaderStore((s) => s.toggleAutoScroll);
+
+  const activeBook = useMemo(
+    () => books.find((b) => b.id === activeBookId) ?? null,
+    [books, activeBookId],
+  );
+
+  const hasBookmarkInCurrent = useMemo(
+    () => Boolean(activeBook?.bookmarks.some((bm) => bm.chapterIndex === activeChapterIndex)),
+    [activeBook, activeChapterIndex],
+  );
+
+  // Remember last light theme for one-tap day/night toggle
+  const lastLightThemeRef = useRef<string>(theme.isDark ? 'paper-warm' : theme.id);
+  useEffect(() => {
+    if (!theme.isDark) {
+      lastLightThemeRef.current = theme.id;
+    }
+  }, [theme.id, theme.isDark]);
+
+  // Chapter scrubber drag state
+  const [scrubberIdx, setScrubberIdx] = useState<number | null>(null);
+  const scrubberRef = useRef<number | null>(null);
+  const isPointerDraggingRef = useRef(false);
+
+  const maxChapterIdx = Math.max(0, chapters.length - 1);
+  const displayIdx = Math.max(
+    0,
+    Math.min(maxChapterIdx, scrubberIdx !== null ? scrubberIdx : activeChapterIndex),
+  );
+  const scrubberChapter = chapters[displayIdx] ?? null;
+
+  useEffect(() => {
+    // Reset local scrubber when switching books or chapter count shrinks
+    setScrubberIdx(null);
+    scrubberRef.current = null;
+    isPointerDraggingRef.current = false;
+  }, [activeBookId]);
+
+  const commitScrubber = (idxOverride?: number) => {
+    const target = idxOverride !== undefined ? idxOverride : scrubberRef.current;
+    scrubberRef.current = null;
+    isPointerDraggingRef.current = false;
+    setScrubberIdx(null);
+    if (target === null || chapters.length === 0) return;
+    const clamped = Math.max(0, Math.min(maxChapterIdx, target));
+    if (clamped !== activeChapterIndex) {
+      void loadChapter(clamped, false, 0);
+    }
+  };
+
+  const handleToggleDayNight = () => {
+    if (theme.isDark) {
+      const target = lastLightThemeRef.current || 'paper-warm';
+      void updateSettings({ mobileThemeId: target });
+    } else {
+      lastLightThemeRef.current = theme.id;
+      void updateSettings({ mobileThemeId: 'night-soft' });
+    }
+  };
+
+  // In-book search state
+  const [searchInput, setSearchInput] = useState('');
+  const [committedQuery, setCommittedQuery] = useState('');
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchResults, setSearchResults] = useState<TextSearchHit[]>([]);
+  const searchSeqRef = useRef(0);
+
+  useEffect(() => {
+    searchSeqRef.current += 1;
+    setSearchInput('');
+    setCommittedQuery('');
+    setSearchLoading(false);
+    setSearchError(null);
+    setSearchResults([]);
+  }, [activeBookId]);
+
+  const handleSearchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const kw = searchInput.trim();
+    if (!activeBookId || !kw) return;
+    const seq = ++searchSeqRef.current;
+    setCommittedQuery(kw);
+    setSearchLoading(true);
+    setSearchError(null);
+    try {
+      const hits = await api.searchInBook(activeBookId, kw);
+      if (seq !== searchSeqRef.current) return;
+      setSearchResults(hits);
+    } catch (err) {
+      if (seq !== searchSeqRef.current) return;
+      setSearchResults([]);
+      setSearchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === searchSeqRef.current) {
+        setSearchLoading(false);
+      }
+    }
+  };
+
+  const showBars = visible && activeOverlay === null;
+  const subtleCardBg = theme.isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.035)';
+  const subtleBtnBg = theme.isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.05)';
+
+  // Auto-read schedule estimates
+  const currentSchedule = useMemo(
+    () => computeAutoPageSchedule(settings, currentPageMetrics),
+    [settings, currentPageMetrics],
+  );
+  const sampleSchedules = useMemo(
+    () =>
+      SAMPLE_PAGES.map((sample) => ({
+        ...sample,
+        schedule: computeAutoPageSchedule(settings, sample),
+      })),
+    [settings],
+  );
+
+  const canGoPrev = activeChapterIndex > 0 && chapters.length > 0;
+  const canGoNext = chapters.length > 0 && activeChapterIndex < chapters.length - 1;
+  const scrubberProgressPct =
+    maxChapterIdx > 0 ? Math.min(100, Math.max(0, (displayIdx / maxChapterIdx) * 100)) : 0;
+
+  return (
+    <>
+      {/* Top Overlay Bar */}
+      <header
+        aria-hidden={!showBars}
+        className={`fixed top-0 inset-x-0 z-40 safe-pt border-b shadow-md transition-all duration-200 ease-out ${
+          showBars
+            ? 'translate-y-0 opacity-100 pointer-events-auto'
+            : '-translate-y-full opacity-0 pointer-events-none'
+        }`}
+        style={{
+          backgroundColor: theme.surface,
+          borderColor: theme.border,
+          color: theme.text,
+        }}
+      >
+        <div className="h-[52px] px-2 flex items-center justify-between gap-2">
+          <div className="flex items-center min-w-0 flex-1 gap-1">
+            <button
+              type="button"
+              onClick={onBackToShelf}
+              aria-label="返回书架"
+              className="w-10 h-10 shrink-0 rounded-full flex items-center justify-center active:opacity-70 transition-opacity"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+            <h1 className="text-[15px] font-semibold truncate min-w-0">
+              {activeBook?.title ?? '未打开书籍'}
+            </h1>
+          </div>
+
+          <div className="flex items-center shrink-0 gap-0.5">
+            <button
+              type="button"
+              onClick={() => void loadChapter(activeChapterIndex, true)}
+              disabled={!activeBookId || loadingChapter}
+              aria-label="刷新当前章"
+              className="w-10 h-10 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-40 transition-opacity"
+            >
+              <RefreshCw className={`w-[18px] h-[18px] ${loadingChapter ? 'animate-spin' : ''}`} />
+            </button>
+            <button
+              type="button"
+              onClick={() => void createBookmark(activeBook?.scrollRatio ?? 0)}
+              disabled={!activeBookId}
+              aria-label="添加书签"
+              className="w-10 h-10 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-40 transition-opacity"
+              style={hasBookmarkInCurrent ? { color: theme.accent } : undefined}
+            >
+              <Bookmark
+                className="w-[18px] h-[18px]"
+                fill={hasBookmarkInCurrent ? theme.accent : 'none'}
+              />
+            </button>
+            <button
+              type="button"
+              onClick={() => onSetOverlay('search')}
+              disabled={!activeBookId}
+              aria-label="全书搜索"
+              className="w-10 h-10 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-40 transition-opacity"
+            >
+              <Search className="w-[18px] h-[18px]" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Bottom Tomato-style Dock */}
+      <footer
+        aria-hidden={!showBars}
+        className={`fixed bottom-0 inset-x-0 z-40 safe-pb border-t shadow-[0_-6px_24px_rgba(0,0,0,0.12)] transition-all duration-200 ease-out ${
+          showBars
+            ? 'translate-y-0 opacity-100 pointer-events-auto'
+            : 'translate-y-full opacity-0 pointer-events-none'
+        }`}
+        style={{
+          backgroundColor: theme.surface,
+          borderColor: theme.border,
+          color: theme.text,
+        }}
+      >
+        {/* Floating chapter preview pill while dragging scrubber */}
+        {showBars && scrubberIdx !== null && (
+          <div className="pointer-events-none absolute -top-14 inset-x-0 flex justify-center px-6">
+            <div
+              className="max-w-full rounded-full px-4 py-2 shadow-lg border text-xs flex items-center gap-2"
+              style={{
+                backgroundColor: theme.surface,
+                borderColor: theme.border,
+                color: theme.text,
+              }}
+            >
+              <span className="font-semibold truncate max-w-[62vw]">
+                {scrubberChapter?.title ?? `第 ${displayIdx + 1} 章`}
+              </span>
+              {chapters.length > 0 && (
+                <span className="shrink-0 tabular-nums" style={{ color: theme.secondary }}>
+                  {displayIdx + 1}/{chapters.length}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Chapter Scrubber Row */}
+        <div className="px-2 pt-2 pb-1 flex items-center gap-1">
+          <button
+            type="button"
+            disabled={!canGoPrev}
+            onClick={() => void loadChapter(activeChapterIndex - 1, false, 0)}
+            className="h-10 px-2.5 shrink-0 rounded-lg text-[13px] font-medium flex items-center gap-0.5 active:opacity-70 disabled:opacity-35 transition-opacity"
+          >
+            <ChevronLeft className="w-4 h-4 -ml-0.5" />
+            <span>上一章</span>
+          </button>
+
+          <div className="relative flex-1 min-w-0 h-10 flex items-center px-1">
+            <div
+              className="w-full h-1 rounded-full overflow-hidden pointer-events-none"
+              style={{
+                backgroundColor: theme.isDark ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0.12)',
+              }}
+            >
+              <div
+                className="h-full rounded-full transition-[width] duration-75"
+                style={{ width: `${scrubberProgressPct}%`, backgroundColor: theme.accent }}
+              />
+            </div>
+            <input
+              type="range"
+              aria-label="章节进度"
+              min={0}
+              max={maxChapterIdx}
+              step={1}
+              value={displayIdx}
+              disabled={chapters.length <= 1}
+              onPointerDown={() => {
+                isPointerDraggingRef.current = true;
+              }}
+              onTouchStart={() => {
+                isPointerDraggingRef.current = true;
+              }}
+              onMouseDown={() => {
+                isPointerDraggingRef.current = true;
+              }}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                scrubberRef.current = next;
+                setScrubberIdx(next);
+                if (!isPointerDraggingRef.current) {
+                  commitScrubber(next);
+                }
+              }}
+              onPointerUp={() => commitScrubber()}
+              onPointerCancel={() => commitScrubber()}
+              onTouchEnd={() => commitScrubber()}
+              onMouseUp={() => commitScrubber()}
+              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer disabled:cursor-default"
+            />
+            <div
+              className="pointer-events-none absolute top-1/2 w-4 h-4 rounded-full shadow-md border-2 border-white -translate-y-1/2 -translate-x-1/2 transition-[left] duration-75"
+              style={{
+                left: `calc(4px + (100% - 8px) * ${scrubberProgressPct / 100})`,
+                backgroundColor: theme.accent,
+                opacity: chapters.length > 0 ? 1 : 0.35,
+              }}
+            />
+          </div>
+
+          <button
+            type="button"
+            disabled={!canGoNext}
+            onClick={() => void loadChapter(activeChapterIndex + 1, false, 0)}
+            className="h-10 px-2.5 shrink-0 rounded-lg text-[13px] font-medium flex items-center gap-0.5 active:opacity-70 disabled:opacity-35 transition-opacity"
+          >
+            <span>下一章</span>
+            <ChevronRight className="w-4 h-4 -mr-0.5" />
+          </button>
+        </div>
+
+        {/* 5-Button Navigation Dock */}
+        <nav className="grid grid-cols-5 px-1 pb-1">
+          <button
+            type="button"
+            onClick={onOpenToc}
+            className="min-h-[52px] flex flex-col items-center justify-center gap-1 rounded-xl active:opacity-65 transition-opacity"
+          >
+            <List className="w-5 h-5" />
+            <span className="text-[11px] leading-none">目录</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSetOverlay('autoread')}
+            className="relative min-h-[52px] flex flex-col items-center justify-center gap-1 rounded-xl active:opacity-65 transition-opacity"
+            style={autoScroll ? { color: theme.accent } : undefined}
+          >
+            <span className="relative flex items-center justify-center">
+              <Timer className="w-5 h-5" />
+              {autoScroll && (
+                <span
+                  className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full"
+                  style={{
+                    backgroundColor: theme.accent,
+                    boxShadow: `0 0 0 2px ${theme.surface}`,
+                  }}
+                />
+              )}
+            </span>
+            <span className="text-[11px] leading-none font-medium">自动阅读</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleDayNight}
+            className="min-h-[52px] flex flex-col items-center justify-center gap-1 rounded-xl active:opacity-65 transition-opacity"
+          >
+            {theme.isDark ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+            <span className="text-[11px] leading-none">{theme.isDark ? '日间' : '夜间'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSetOverlay('settings')}
+            className="min-h-[52px] flex flex-col items-center justify-center gap-1 rounded-xl active:opacity-65 transition-opacity"
+          >
+            <SlidersHorizontal className="w-5 h-5" />
+            <span className="text-[11px] leading-none">设置</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenSources}
+            className="min-h-[52px] flex flex-col items-center justify-center gap-1 rounded-xl active:opacity-65 transition-opacity"
+          >
+            <Database className="w-5 h-5" />
+            <span className="text-[11px] leading-none">书源</span>
+          </button>
+        </nav>
+      </footer>
+
+      {/* Reading Settings Bottom Sheet */}
+      <MobileSheet
+        open={activeOverlay === 'settings'}
+        onClose={() => onSetOverlay(null)}
+        title="阅读设置"
+        surfaceBg={theme.surface}
+        textColor={theme.text}
+        borderColor={theme.border}
+      >
+        <div className="px-4 py-3 space-y-5">
+          {/* Brightness */}
+          <div className="flex items-center gap-3">
+            <SunDim className="w-4 h-4 shrink-0" style={{ color: theme.secondary }} />
+            <input
+              type="range"
+              aria-label="屏幕亮度"
+              min={0.35}
+              max={1.0}
+              step={0.05}
+              value={settings.mobileBrightness}
+              onChange={(e) => void updateSettings({ mobileBrightness: Number(e.target.value) })}
+              className="flex-1 min-w-0 h-8 cursor-pointer"
+              style={{ accentColor: theme.accent }}
+            />
+            <Sun className="w-4 h-4 shrink-0" style={{ color: theme.secondary }} />
+            <span
+              className="w-10 text-right text-xs tabular-nums shrink-0"
+              style={{ color: theme.secondary }}
+            >
+              {Math.round(settings.mobileBrightness * 100)}%
+            </span>
+          </div>
+
+          {/* Font Size */}
+          <div className="flex items-center gap-3">
+            <span className="text-xs w-10 shrink-0" style={{ color: theme.secondary }}>
+              字号
+            </span>
+            <div className="flex-1 flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                disabled={settings.mobileFontSize <= 14}
+                onClick={() =>
+                  void updateSettings({
+                    mobileFontSize: Math.max(14, settings.mobileFontSize - 1),
+                  })
+                }
+                className="flex-1 min-h-[42px] rounded-xl text-sm font-semibold active:opacity-75 disabled:opacity-35 transition-opacity"
+                style={{ backgroundColor: subtleBtnBg }}
+              >
+                A-
+              </button>
+              <span
+                className="min-w-[54px] h-[42px] px-2 rounded-xl flex items-center justify-center text-sm font-semibold tabular-nums"
+                style={{ backgroundColor: subtleCardBg, color: theme.text }}
+              >
+                {settings.mobileFontSize}px
+              </span>
+              <button
+                type="button"
+                disabled={settings.mobileFontSize >= 30}
+                onClick={() =>
+                  void updateSettings({
+                    mobileFontSize: Math.min(30, settings.mobileFontSize + 1),
+                  })
+                }
+                className="flex-1 min-h-[42px] rounded-xl text-sm font-semibold active:opacity-75 disabled:opacity-35 transition-opacity"
+                style={{ backgroundColor: subtleBtnBg }}
+              >
+                A+
+              </button>
+            </div>
+          </div>
+
+          {/* Line Height Presets */}
+          <div className="flex items-center gap-3">
+            <span className="text-xs w-10 shrink-0" style={{ color: theme.secondary }}>
+              行距
+            </span>
+            <div className="flex-1 grid grid-cols-3 gap-2 min-w-0">
+              {LINE_HEIGHT_PRESETS.map((preset) => {
+                const active = Math.abs(settings.mobileLineHeight - preset.value) < 0.05;
+                return (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onClick={() => void updateSettings({ mobileLineHeight: preset.value })}
+                    className="min-h-[40px] rounded-xl text-xs font-medium border transition-colors active:opacity-80"
+                    style={{
+                      backgroundColor: active ? theme.accent : subtleBtnBg,
+                      borderColor: active ? theme.accent : 'transparent',
+                      color: active ? '#FFFFFF' : theme.text,
+                    }}
+                  >
+                    {preset.label} {preset.value}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Paragraph Gap & Horizontal Margin */}
+          <div className="space-y-3">
+            <div className="flex items-center gap-3">
+              <span className="text-xs w-10 shrink-0" style={{ color: theme.secondary }}>
+                段距
+              </span>
+              <input
+                type="range"
+                aria-label="段落间距"
+                min={6}
+                max={26}
+                step={2}
+                value={settings.mobileParagraphGap}
+                onChange={(e) =>
+                  void updateSettings({ mobileParagraphGap: Number(e.target.value) })
+                }
+                className="flex-1 min-w-0 h-8 cursor-pointer"
+                style={{ accentColor: theme.accent }}
+              />
+              <span
+                className="w-10 text-right text-xs tabular-nums shrink-0"
+                style={{ color: theme.secondary }}
+              >
+                {settings.mobileParagraphGap}px
+              </span>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <span className="text-xs w-10 shrink-0" style={{ color: theme.secondary }}>
+                边距
+              </span>
+              <input
+                type="range"
+                aria-label="左右边距"
+                min={12}
+                max={32}
+                step={2}
+                value={settings.mobilePaddingX}
+                onChange={(e) => void updateSettings({ mobilePaddingX: Number(e.target.value) })}
+                className="flex-1 min-w-0 h-8 cursor-pointer"
+                style={{ accentColor: theme.accent }}
+              />
+              <span
+                className="w-10 text-right text-xs tabular-nums shrink-0"
+                style={{ color: theme.secondary }}
+              >
+                {settings.mobilePaddingX}px
+              </span>
+            </div>
+          </div>
+
+          {/* 6 Theme Swatches */}
+          <div className="space-y-2">
+            <div className="text-xs" style={{ color: theme.secondary }}>
+              阅读背景
+            </div>
+            <div className="grid grid-cols-6 gap-2">
+              {MOBILE_READING_THEMES.map((t) => {
+                const active = t.id === settings.mobileThemeId;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => void updateSettings({ mobileThemeId: t.id })}
+                    className="min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 border transition-transform active:scale-95"
+                    style={{
+                      backgroundColor: t.bg,
+                      color: t.text,
+                      borderColor: active ? theme.accent : t.border,
+                      boxShadow: active ? `0 0 0 2px ${theme.accent}` : undefined,
+                    }}
+                    aria-label={t.name}
+                    aria-pressed={active}
+                  >
+                    <span className="text-[11px] font-semibold leading-none">{t.shortName}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 4 Page-Turn Mode Pills */}
+          <div className="space-y-2">
+            <div className="text-xs" style={{ color: theme.secondary }}>
+              翻页模式
+            </div>
+            <div className="grid grid-cols-4 gap-1.5">
+              {PAGE_TURN_OPTIONS.map((opt) => {
+                const active = settings.mobilePageTurnMode === opt.mode;
+                return (
+                  <button
+                    key={opt.mode}
+                    type="button"
+                    onClick={() => void updateSettings({ mobilePageTurnMode: opt.mode })}
+                    className="min-h-[40px] px-1 rounded-xl text-xs font-medium border transition-colors active:opacity-80"
+                    style={{
+                      backgroundColor: active ? theme.accent : subtleBtnBg,
+                      borderColor: active ? theme.accent : 'transparent',
+                      color: active ? '#FFFFFF' : theme.text,
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Toggles */}
+          <div
+            className="rounded-2xl overflow-hidden border"
+            style={{ backgroundColor: subtleCardBg, borderColor: theme.border }}
+          >
+            <ToggleRow
+              label="首行缩进"
+              checked={settings.textIndent}
+              onChange={(val) => void updateSettings({ textIndent: val })}
+              accentColor={theme.accent}
+              borderColor={theme.border}
+              textColor={theme.text}
+              secondaryColor={theme.secondary}
+              isDark={theme.isDark}
+            />
+            <ToggleRow
+              label="显示章节标题"
+              checked={settings.showChapterTitle}
+              onChange={(val) => void updateSettings({ showChapterTitle: val })}
+              accentColor={theme.accent}
+              borderColor={theme.border}
+              textColor={theme.text}
+              secondaryColor={theme.secondary}
+              isDark={theme.isDark}
+            />
+            <ToggleRow
+              label="阅读时屏幕常亮"
+              checked={settings.mobileKeepScreenOn}
+              onChange={(val) => void updateSettings({ mobileKeepScreenOn: val })}
+              accentColor={theme.accent}
+              borderColor={theme.border}
+              textColor={theme.text}
+              secondaryColor={theme.secondary}
+              isDark={theme.isDark}
+            />
+          </div>
+        </div>
+      </MobileSheet>
+
+      {/* Auto-Read Bottom Sheet */}
+      <MobileSheet
+        open={activeOverlay === 'autoread'}
+        onClose={() => onSetOverlay(null)}
+        title="自动阅读设置"
+        surfaceBg={theme.surface}
+        textColor={theme.text}
+        borderColor={theme.border}
+      >
+        <div className="px-4 py-3 space-y-4">
+          {/* Status & Primary CTA */}
+          <div
+            className="rounded-2xl p-3.5 border flex items-center justify-between gap-3"
+            style={{ backgroundColor: subtleCardBg, borderColor: theme.border }}
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{
+                    backgroundColor: autoScroll ? theme.accent : theme.secondary,
+                  }}
+                />
+                <span className="text-sm font-semibold">
+                  {autoScroll ? '正在自动阅读' : '已暂停'}
+                </span>
+              </div>
+              <div className="text-[11px] mt-1 truncate" style={{ color: theme.secondary }}>
+                {describeAutoReadMode(settings)}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={toggleAutoScroll}
+              className="shrink-0 min-h-[42px] px-4 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 shadow-sm active:opacity-85 transition-opacity"
+              style={{ backgroundColor: theme.accent }}
+            >
+              {autoScroll ? (
+                <>
+                  <Pause className="w-3.5 h-3.5" />
+                  <span>暂停自动阅读</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3.5 h-3.5" />
+                  <span>开始自动阅读</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* 3 Mode Cards */}
+          <div className="grid grid-cols-3 gap-2">
+            {AUTO_MODE_OPTIONS.map((opt) => {
+              const active = settings.autoPageMode === opt.mode;
+              return (
+                <button
+                  key={opt.mode}
+                  type="button"
+                  onClick={() => void updateSettings({ autoPageMode: opt.mode })}
+                  className="min-h-[60px] px-2 py-2.5 rounded-xl border text-center flex flex-col items-center justify-center gap-1 transition-colors active:opacity-80"
+                  style={{
+                    backgroundColor: active
+                      ? theme.isDark
+                        ? 'rgba(255, 106, 61, 0.16)'
+                        : 'rgba(250, 84, 28, 0.10)'
+                      : subtleCardBg,
+                    borderColor: active ? theme.accent : theme.border,
+                    color: active ? theme.accent : theme.text,
+                  }}
+                >
+                  <span className="text-xs font-semibold leading-tight">{opt.label}</span>
+                  <span
+                    className="text-[10px] leading-tight"
+                    style={{ color: active ? theme.accent : theme.secondary }}
+                  >
+                    {opt.desc}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Mode-Specific Controls */}
+          <div
+            className="rounded-2xl p-3.5 border space-y-3.5"
+            style={{ backgroundColor: subtleCardBg, borderColor: theme.border }}
+          >
+            {settings.autoPageMode === 'fixed' && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span style={{ color: theme.secondary }}>每页停留时间</span>
+                  <span className="font-semibold tabular-nums" style={{ color: theme.accent }}>
+                    {formatSecShort(settings.autoPageInterval)} 秒/页
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  aria-label="每页停留时间"
+                  min={0.5}
+                  max={60}
+                  step={0.5}
+                  value={settings.autoPageInterval}
+                  onChange={(e) =>
+                    void updateSettings({ autoPageInterval: Number(e.target.value) })
+                  }
+                  className="w-full h-8 cursor-pointer"
+                  style={{ accentColor: theme.accent }}
+                />
+                <div className="flex justify-between text-[10px]" style={{ color: theme.secondary }}>
+                  <span>0.5s</span>
+                  <span>60s</span>
+                </div>
+              </div>
+            )}
+
+            {settings.autoPageMode === 'chars' && (
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span style={{ color: theme.secondary }}>阅读速度</span>
+                    <span className="font-semibold tabular-nums" style={{ color: theme.accent }}>
+                      {settings.autoPageCharsPerMin} 字/分
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="阅读速度"
+                    min={100}
+                    max={1500}
+                    step={25}
+                    value={settings.autoPageCharsPerMin}
+                    onChange={(e) =>
+                      void updateSettings({ autoPageCharsPerMin: Number(e.target.value) })
+                    }
+                    className="w-full h-8 cursor-pointer"
+                    style={{ accentColor: theme.accent }}
+                  />
+                </div>
+
+                <div className="grid grid-cols-4 gap-2">
+                  {CHAR_SPEED_PRESETS.map((speed) => {
+                    const active = settings.autoPageCharsPerMin === speed;
+                    return (
+                      <button
+                        key={speed}
+                        type="button"
+                        onClick={() => void updateSettings({ autoPageCharsPerMin: speed })}
+                        className="min-h-[40px] rounded-xl text-xs font-medium tabular-nums border active:opacity-80"
+                        style={{
+                          backgroundColor: active ? theme.accent : subtleBtnBg,
+                          borderColor: active ? theme.accent : 'transparent',
+                          color: active ? '#FFFFFF' : theme.text,
+                        }}
+                      >
+                        {speed}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {settings.autoPageMode === 'lines' && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span style={{ color: theme.secondary }}>每行阅读时长</span>
+                  <span className="font-semibold tabular-nums" style={{ color: theme.accent }}>
+                    {formatSecShort(settings.autoPageSecPerLine)} 秒/行
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  aria-label="每行阅读时长"
+                  min={0.3}
+                  max={6.0}
+                  step={0.1}
+                  value={settings.autoPageSecPerLine}
+                  onChange={(e) =>
+                    void updateSettings({ autoPageSecPerLine: Number(e.target.value) })
+                  }
+                  className="w-full h-8 cursor-pointer"
+                  style={{ accentColor: theme.accent }}
+                />
+                <div className="flex justify-between text-[10px]" style={{ color: theme.secondary }}>
+                  <span>0.3s/行</span>
+                  <span>6.0s/行</span>
+                </div>
+              </div>
+            )}
+
+            {(settings.autoPageMode === 'chars' || settings.autoPageMode === 'lines') && (
+              <div
+                className="pt-3 border-t space-y-3"
+                style={{ borderColor: theme.border }}
+              >
+                <div className="flex items-center gap-3">
+                  <span className="text-xs w-16 shrink-0" style={{ color: theme.secondary }}>
+                    翻页停顿
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="翻页停顿"
+                    min={0}
+                    max={10}
+                    step={0.5}
+                    value={settings.autoPageExtraPause}
+                    onChange={(e) =>
+                      void updateSettings({ autoPageExtraPause: Number(e.target.value) })
+                    }
+                    className="flex-1 min-w-0 h-8 cursor-pointer"
+                    style={{ accentColor: theme.accent }}
+                  />
+                  <span
+                    className="w-10 text-right text-xs tabular-nums shrink-0"
+                    style={{ color: theme.secondary }}
+                  >
+                    {formatSecShort(settings.autoPageExtraPause)}s
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <span className="text-xs w-16 shrink-0" style={{ color: theme.secondary }}>
+                    最短间隔
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="最短间隔"
+                    min={0.5}
+                    max={15}
+                    step={0.5}
+                    value={settings.autoPageMinInterval}
+                    onChange={(e) => {
+                      const nextMin = Number(e.target.value);
+                      void updateSettings({
+                        autoPageMinInterval: nextMin,
+                        autoPageMaxInterval: Math.max(nextMin, settings.autoPageMaxInterval),
+                      });
+                    }}
+                    className="flex-1 min-w-0 h-8 cursor-pointer"
+                    style={{ accentColor: theme.accent }}
+                  />
+                  <span
+                    className="w-10 text-right text-xs tabular-nums shrink-0"
+                    style={{ color: theme.secondary }}
+                  >
+                    {formatSecShort(settings.autoPageMinInterval)}s
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <span className="text-xs w-16 shrink-0" style={{ color: theme.secondary }}>
+                    最长间隔
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="最长间隔"
+                    min={5}
+                    max={120}
+                    step={1}
+                    value={settings.autoPageMaxInterval}
+                    onChange={(e) => {
+                      const nextMax = Number(e.target.value);
+                      void updateSettings({
+                        autoPageMaxInterval: nextMax,
+                        autoPageMinInterval: Math.min(nextMax, settings.autoPageMinInterval),
+                      });
+                    }}
+                    className="flex-1 min-w-0 h-8 cursor-pointer"
+                    style={{ accentColor: theme.accent }}
+                  />
+                  <span
+                    className="w-10 text-right text-xs tabular-nums shrink-0"
+                    style={{ color: theme.secondary }}
+                  >
+                    {formatSecShort(settings.autoPageMaxInterval)}s
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Countdown Toggle */}
+          <div
+            className="rounded-2xl overflow-hidden border"
+            style={{ backgroundColor: subtleCardBg, borderColor: theme.border }}
+          >
+            <ToggleRow
+              label="顶部显示倒计时与本页字数/行数"
+              checked={settings.autoPageShowCountdown}
+              onChange={(val) => void updateSettings({ autoPageShowCountdown: val })}
+              accentColor={theme.accent}
+              borderColor={theme.border}
+              textColor={theme.text}
+              secondaryColor={theme.secondary}
+              isDark={theme.isDark}
+            />
+          </div>
+
+          {/* Live Current Page Estimate & 3-Column Sample Preview */}
+          <div
+            className="rounded-2xl p-3.5 border space-y-3"
+            style={{ backgroundColor: subtleCardBg, borderColor: theme.border }}
+          >
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium" style={{ color: theme.secondary }}>
+                  本页预估翻页节奏
+                </span>
+                {currentSchedule.clamped && (
+                  <span
+                    className="text-[10px] px-1.5 py-0.5 rounded-full"
+                    style={{
+                      backgroundColor: subtleBtnBg,
+                      color: theme.accent,
+                    }}
+                  >
+                    已按上下限保护
+                  </span>
+                )}
+              </div>
+              <div className="text-[13px] font-semibold tabular-nums leading-snug">
+                当前页 {currentSchedule.visibleChars} 字 · {currentSchedule.visibleLines} 行 → 预计{' '}
+                <span style={{ color: theme.accent }}>
+                  {formatSecShort(currentSchedule.intervalSec)}s
+                </span>{' '}
+                后翻页
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 pt-1">
+              {sampleSchedules.map((item) => (
+                <div
+                  key={item.label}
+                  className="rounded-xl p-2 text-center border"
+                  style={{
+                    backgroundColor: theme.surface,
+                    borderColor: theme.border,
+                  }}
+                >
+                  <div className="text-[10px]" style={{ color: theme.secondary }}>
+                    {item.label}
+                  </div>
+                  <div
+                    className="text-xs font-semibold tabular-nums mt-0.5"
+                    style={{ color: theme.accent }}
+                  >
+                    {formatSecShort(item.schedule.intervalSec)}s
+                  </div>
+                  <div
+                    className="text-[10px] tabular-nums mt-0.5"
+                    style={{ color: theme.secondary }}
+                  >
+                    {item.visibleChars}字/{item.visibleLines}行
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </MobileSheet>
+
+      {/* In-Book Search Bottom Sheet */}
+      <MobileSheet
+        open={activeOverlay === 'search'}
+        onClose={() => onSetOverlay(null)}
+        title="全书搜索"
+        maxHeightClass="max-h-[85vh]"
+        surfaceBg={theme.surface}
+        textColor={theme.text}
+        borderColor={theme.border}
+      >
+        <div className="flex flex-col">
+          <form
+            onSubmit={handleSearchSubmit}
+            className="px-4 py-3 flex items-center gap-2 border-b sticky top-0 z-10"
+            style={{ backgroundColor: theme.surface, borderColor: theme.border }}
+          >
+            <div className="relative flex-1 min-w-0">
+              <Search
+                className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                style={{ color: theme.secondary }}
+              />
+              <input
+                type="text"
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder="输入关键词搜索全书..."
+                enterKeyHint="search"
+                className="w-full h-10 pl-9 pr-10 rounded-xl text-sm outline-none border"
+                style={{
+                  backgroundColor: subtleCardBg,
+                  borderColor: theme.border,
+                  color: theme.text,
+                }}
+              />
+              {searchInput && (
+                <button
+                  type="button"
+                  onClick={() => setSearchInput('')}
+                  aria-label="清空关键词"
+                  className="absolute right-0 top-1/2 -translate-y-1/2 w-10 h-10 flex items-center justify-center rounded-full opacity-60 active:opacity-100"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            <button
+              type="submit"
+              disabled={!activeBookId || !searchInput.trim() || searchLoading}
+              className="h-10 px-4 shrink-0 rounded-xl text-xs font-semibold text-white active:opacity-85 disabled:opacity-45 transition-opacity"
+              style={{ backgroundColor: theme.accent }}
+            >
+              搜索
+            </button>
+          </form>
+
+          <div className="px-4 py-3 min-h-[180px]">
+            {searchLoading && (
+              <div
+                className="py-10 flex flex-col items-center justify-center gap-2 text-xs"
+                style={{ color: theme.secondary }}
+              >
+                <Loader2 className="w-5 h-5 animate-spin" style={{ color: theme.accent }} />
+                <span>正在检索「{committedQuery}」...</span>
+              </div>
+            )}
+
+            {!searchLoading && searchError && (
+              <div
+                className="p-3 rounded-xl text-xs border"
+                style={{
+                  backgroundColor: theme.isDark
+                    ? 'rgba(239,68,68,0.12)'
+                    : 'rgba(239,68,68,0.08)',
+                  borderColor: theme.isDark
+                    ? 'rgba(239,68,68,0.35)'
+                    : 'rgba(239,68,68,0.28)',
+                  color: theme.isDark ? '#FCA5A5' : '#B91C1C',
+                }}
+              >
+                搜索失败：{searchError}
+              </div>
+            )}
+
+            {!searchLoading && !searchError && !committedQuery && (
+              <div
+                className="py-12 text-center text-xs"
+                style={{ color: theme.secondary }}
+              >
+                输入关键词后点击搜索，结果将在当前书籍的全部已缓存/本地章节中检索
+              </div>
+            )}
+
+            {!searchLoading && !searchError && committedQuery && searchResults.length === 0 && (
+              <div
+                className="py-12 text-center text-xs"
+                style={{ color: theme.secondary }}
+              >
+                未找到与「{committedQuery}」相关的内容
+              </div>
+            )}
+
+            {!searchLoading && !searchError && searchResults.length > 0 && (
+              <div className="space-y-2">
+                <div className="text-[11px] pb-1" style={{ color: theme.secondary }}>
+                  找到 {searchResults.length} 条结果
+                </div>
+                {searchResults.map((hit, idx) => (
+                  <button
+                    key={`${hit.chapterIndex}-${idx}`}
+                    type="button"
+                    onClick={() => {
+                      void loadChapter(hit.chapterIndex, false, 0);
+                      onCloseAll();
+                    }}
+                    className="w-full text-left p-3 rounded-xl border active:opacity-75 transition-opacity"
+                    style={{
+                      backgroundColor: subtleCardBg,
+                      borderColor: theme.border,
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span
+                        className="text-xs font-semibold truncate"
+                        style={{ color: theme.accent }}
+                      >
+                        {hit.chapterTitle}
+                      </span>
+                      <span
+                        className="text-[10px] shrink-0 tabular-nums"
+                        style={{ color: theme.secondary }}
+                      >
+                        第 {hit.chapterIndex + 1} 章
+                      </span>
+                    </div>
+                    <p
+                      className="text-xs leading-relaxed line-clamp-3"
+                      style={{ color: theme.text }}
+                    >
+                      {renderHighlightedSnippet(hit.snippet, committedQuery, theme.accent)}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </MobileSheet>
+    </>
+  );
+};

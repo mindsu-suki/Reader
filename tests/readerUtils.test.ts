@@ -24,6 +24,14 @@ import {
   VisualLine,
 } from '../src/utils/linePagination';
 import { computeAutoPageSchedule, describeAutoReadMode } from '../src/utils/autoRead';
+import {
+  computeColumnGeometry,
+  computeTotalPages,
+  pageIndexToRatio,
+  ratioToPageIndex,
+  resolveSwipeCommit,
+} from '../src/mobile/reader/horizontalPagination';
+import { getBookCoverStyle, getMobileTheme, MOBILE_READING_THEMES } from '../src/mobile/mobileThemes';
 
 describe('hotkeys utility', () => {
   test('matches single-key W/S/F11 with strict modifier check and Chinese IME resilience', () => {
@@ -450,5 +458,101 @@ describe('autoRead utility', () => {
     expect(nanGuard.intervalSec).toBe(45);
     expect(Number.isFinite(nanGuard.intervalMs)).toBe(true);
     expect(describeAutoReadMode({ ...DEFAULT_SETTINGS, autoPageMode: 'lines', autoPageSecPerLine: 1.2 })).toContain('按行数');
+  });
+});
+
+describe('mobile horizontalPagination & themes', () => {
+  test('computeColumnGeometry and computeTotalPages calculate exact multi-column stride', () => {
+    const geo = computeColumnGeometry(390, 20);
+    expect(geo).toEqual({ stride: 390, columnWidth: 350, columnGap: 40 });
+
+    expect(computeTotalPages(350, 40, 390)).toBe(1);
+    expect(computeTotalPages(740, 40, 390)).toBe(2);
+    expect(computeTotalPages(1130, 40, 390, 820)).toBe(3);
+    // Sentinel forces page count up if trailing whitespace column exists
+    expect(computeTotalPages(740, 40, 390, 800)).toBe(3);
+    expect(computeTotalPages(0, 0, 390)).toBe(1);
+  });
+
+  test('ratioToPageIndex and pageIndexToRatio map chapter boundaries accurately', () => {
+    expect(ratioToPageIndex(0, 5)).toBe(0);
+    expect(ratioToPageIndex(0.5, 5)).toBe(2);
+    expect(ratioToPageIndex(1, 5)).toBe(4);
+    expect(ratioToPageIndex(0.9995, 5)).toBe(4);
+    expect(ratioToPageIndex(Number.NaN, 5)).toBe(0);
+
+    expect(pageIndexToRatio(0, 5)).toBe(0);
+    expect(pageIndexToRatio(2, 5)).toBe(0.5);
+    expect(pageIndexToRatio(4, 5)).toBe(1);
+    expect(pageIndexToRatio(0, 1)).toBe(0);
+  });
+
+  test('resolveSwipeCommit handles page turns, velocity flicks, and chapter boundaries', () => {
+    expect(
+      resolveSwipeCommit({
+        dragX: -90,
+        velocityX: -0.1,
+        viewportWidth: 390,
+        pageIndex: 0,
+        totalPages: 3,
+        hasPrevChapter: true,
+        hasNextChapter: true,
+      }),
+    ).toBe('next-page');
+
+    expect(
+      resolveSwipeCommit({
+        dragX: -25,
+        velocityX: -0.5,
+        viewportWidth: 390,
+        pageIndex: 2,
+        totalPages: 3,
+        hasPrevChapter: true,
+        hasNextChapter: true,
+      }),
+    ).toBe('next-chapter');
+
+    expect(
+      resolveSwipeCommit({
+        dragX: 90,
+        velocityX: 0.2,
+        viewportWidth: 390,
+        pageIndex: 0,
+        totalPages: 3,
+        hasPrevChapter: true,
+        hasNextChapter: true,
+      }),
+    ).toBe('prev-chapter');
+
+    expect(
+      resolveSwipeCommit({
+        dragX: 90,
+        velocityX: 0.2,
+        viewportWidth: 390,
+        pageIndex: 0,
+        totalPages: 3,
+        hasPrevChapter: false,
+        hasNextChapter: true,
+      }),
+    ).toBe('snap-back');
+
+    expect(
+      resolveSwipeCommit({
+        dragX: -12,
+        velocityX: -0.05,
+        viewportWidth: 390,
+        pageIndex: 1,
+        totalPages: 3,
+        hasPrevChapter: true,
+        hasNextChapter: true,
+      }),
+    ).toBe('snap-back');
+  });
+
+  test('getMobileTheme and getBookCoverStyle are deterministic with safe fallback', () => {
+    expect(MOBILE_READING_THEMES.length).toBe(6);
+    expect(getMobileTheme('paper-green').name).toBe('豆沙护眼');
+    expect(getMobileTheme('non-existent').id).toBe('paper-warm');
+    expect(getBookCoverStyle('诡秘之主')).toEqual(getBookCoverStyle('诡秘之主'));
   });
 });

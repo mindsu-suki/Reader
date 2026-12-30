@@ -1389,6 +1389,14 @@ mod tests {
         assert!((parsed.auto_page_max_interval - 45.0).abs() < f32::EPSILON);
         assert!((parsed.auto_page_extra_pause - 0.5).abs() < f32::EPSILON);
         assert!(parsed.auto_page_show_countdown);
+        assert_eq!(parsed.mobile_theme_id, "paper-warm");
+        assert_eq!(parsed.mobile_page_turn_mode, "slide");
+        assert!((parsed.mobile_font_size - 19.0).abs() < f32::EPSILON);
+        assert!((parsed.mobile_line_height - 1.85).abs() < f32::EPSILON);
+        assert!((parsed.mobile_paragraph_gap - 14.0).abs() < f32::EPSILON);
+        assert_eq!(parsed.mobile_padding_x, 20);
+        assert!((parsed.mobile_brightness - 1.0).abs() < f32::EPSILON);
+        assert!(parsed.mobile_keep_screen_on);
     }
 
     #[test]

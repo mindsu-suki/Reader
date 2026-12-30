@@ -31,6 +31,11 @@ export function isTauriRuntime(): boolean {
 }
 
 export function isMobileRuntime(): boolean {
+  if (typeof window !== 'undefined') {
+    if (new URLSearchParams(window.location.search).get('mobile') === '1') {
+      return true;
+    }
+  }
   if (typeof navigator === 'undefined') return false;
   return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
 }
@@ -76,6 +81,14 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoPageMaxInterval: 45.0,
   autoPageExtraPause: 0.5,
   autoPageShowCountdown: true,
+  mobileThemeId: 'paper-warm',
+  mobilePageTurnMode: 'slide',
+  mobileFontSize: 19,
+  mobileLineHeight: 1.85,
+  mobileParagraphGap: 14,
+  mobilePaddingX: 20,
+  mobileBrightness: 1.0,
+  mobileKeepScreenOn: true,
   enableBuiltinAdClean: true,
   customCleanRules: [],
   chapterRegex: '',

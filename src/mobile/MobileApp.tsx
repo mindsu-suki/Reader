@@ -1,0 +1,184 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { BookOpen, Compass, Database, User } from 'lucide-react';
+import { useReaderStore } from '../store/useReaderStore';
+import { getAppChromeColors, getMobileTheme } from './mobileThemes';
+import { MobileReaderView } from './reader/MobileReaderView';
+import { MobileBookshelfView } from './views/MobileBookshelfView';
+import { MobileDiscoverView } from './views/MobileDiscoverView';
+import { MobileProfileView } from './views/MobileProfileView';
+import { MobileSourcesView } from './views/MobileSourcesView';
+
+type HomeTab = 'shelf' | 'discover' | 'sources' | 'profile';
+type DiscoverSubTab = 'search' | 'smart-url' | 'legado';
+
+export const MobileApp: React.FC = () => {
+  const { settings, toast, init } = useReaderStore();
+  const [screen, setScreen] = useState<'home' | 'reader'>('home');
+  const [homeTab, setHomeTab] = useState<HomeTab>('shelf');
+  const [discoverSubTab, setDiscoverSubTab] = useState<DiscoverSubTab>('search');
+  const pushedReaderStateRef = useRef(false);
+
+  const theme = getMobileTheme(settings.mobileThemeId);
+  const chrome = getAppChromeColors(theme.isDark);
+
+  useEffect(() => {
+    void init(false);
+  }, [init]);
+
+  // Flush reading progress on app background/unload
+  useEffect(() => {
+    const onUnload = () => {
+      useReaderStore.getState().flushPendingProgress();
+    };
+    const onVis = () => {
+      if (document.hidden) {
+        useReaderStore.getState().flushPendingProgress();
+      }
+    };
+    window.addEventListener('beforeunload', onUnload);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('beforeunload', onUnload);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, []);
+
+  // Support Android hardware Back button returning from Reader -> Bookshelf
+  useEffect(() => {
+    const onPopState = () => {
+      if (pushedReaderStateRef.current) {
+        pushedReaderStateRef.current = false;
+        useReaderStore.getState().flushPendingProgress();
+        useReaderStore.getState().setAutoScroll(false);
+        setScreen('home');
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const enterReader = useCallback((bookId: string) => {
+    const st = useReaderStore.getState();
+    const alreadyLoaded =
+      st.activeBookId === bookId && st.loadedChapters.length > 0 && !st.loadingChapter;
+    if (!alreadyLoaded) {
+      void st.openBook(bookId);
+    }
+    if (!pushedReaderStateRef.current) {
+      try {
+        window.history.pushState({ reader: true, bookId }, '');
+        pushedReaderStateRef.current = true;
+      } catch {
+        // ignore history API failures in restricted webviews
+      }
+    }
+    setScreen('reader');
+  }, []);
+
+  const exitReaderToHome = useCallback((targetTab: HomeTab = 'shelf') => {
+    useReaderStore.getState().flushPendingProgress();
+    useReaderStore.getState().setAutoScroll(false);
+    setHomeTab(targetTab);
+    setScreen('home');
+    if (pushedReaderStateRef.current) {
+      pushedReaderStateRef.current = false;
+      try {
+        window.history.back();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const handleGoDiscover = useCallback((subTab: DiscoverSubTab = 'search') => {
+    setDiscoverSubTab(subTab);
+    setHomeTab('discover');
+    setScreen('home');
+  }, []);
+
+  const navItems: { id: HomeTab; label: string; icon: React.ReactNode }[] = [
+    { id: 'shelf', label: '书架', icon: <BookOpen className="w-5 h-5" /> },
+    { id: 'discover', label: '找书', icon: <Compass className="w-5 h-5" /> },
+    { id: 'sources', label: '书源', icon: <Database className="w-5 h-5" /> },
+    { id: 'profile', label: '我的', icon: <User className="w-5 h-5" /> },
+  ];
+
+  return (
+    <div
+      className="w-screen h-screen relative overflow-hidden flex flex-col"
+      style={{ backgroundColor: screen === 'reader' ? theme.bg : chrome.bg, color: chrome.text }}
+    >
+      {screen === 'reader' ? (
+        <MobileReaderView
+          onBackToShelf={() => exitReaderToHome('shelf')}
+          onOpenSources={() => exitReaderToHome('sources')}
+        />
+      ) : (
+        <>
+          <div className="flex-1 min-h-0 overflow-hidden">
+            {homeTab === 'shelf' && (
+              <MobileBookshelfView
+                isDark={theme.isDark}
+                onOpenBook={enterReader}
+                onGoDiscover={handleGoDiscover}
+              />
+            )}
+            {homeTab === 'discover' && (
+              <MobileDiscoverView
+                isDark={theme.isDark}
+                initialSubTab={discoverSubTab}
+                onOpenBook={enterReader}
+                onGoSources={() => setHomeTab('sources')}
+              />
+            )}
+            {homeTab === 'sources' && <MobileSourcesView isDark={theme.isDark} />}
+            {homeTab === 'profile' && <MobileProfileView isDark={theme.isDark} />}
+          </div>
+
+          <nav
+            className="fixed bottom-0 inset-x-0 z-40 border-t grid grid-cols-4 safe-pb shadow-sm"
+            style={{
+              backgroundColor: chrome.card,
+              borderColor: chrome.border,
+            }}
+          >
+            {navItems.map((item) => {
+              const active = homeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setHomeTab(item.id)}
+                  className="h-14 flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-transform"
+                  style={{ color: active ? chrome.accent : chrome.secondary }}
+                >
+                  {item.icon}
+                  <span className={`text-[10px] ${active ? 'font-semibold' : 'font-normal'}`}>
+                    {item.label}
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
+        </>
+      )}
+
+      {toast && (
+        <div
+          className={`fixed left-1/2 -translate-x-1/2 z-[60] px-3.5 py-2 rounded-full shadow-lg text-xs max-w-[88vw] text-center pointer-events-none border ${
+            screen === 'reader' ? 'top-12' : 'bottom-16'
+          }`}
+          style={{
+            backgroundColor: toast.kind === 'error' ? '#DC2626' : theme.isDark ? '#2B2E35' : '#1F2329',
+            borderColor: toast.kind === 'error' ? '#EF4444' : 'rgba(255,255,255,0.12)',
+            color: '#FFFFFF',
+          }}
+        >
+          {toast.text}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default MobileApp;
