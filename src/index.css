@@ -106,3 +106,11 @@ body,
     background-position: 0% 50%;
   }
 }
+
+/* TTS: paragraph currently being read aloud (adapts to current reading theme accent) */
+p[data-tts-active="true"] {
+  background-color: var(--tts-highlight-bg, rgba(250, 84, 28, 0.14));
+  border-radius: 4px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}

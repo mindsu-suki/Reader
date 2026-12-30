@@ -6,6 +6,7 @@ pub mod crawler;
 pub mod legado;
 pub mod models;
 pub mod storage;
+pub mod tts;
 
 #[cfg(desktop)]
 use std::path::PathBuf;
@@ -149,6 +150,10 @@ pub fn run() {
             commands::navigate_main_window,
             commands::import_local_book,
             commands::import_local_book_bytes,
+            commands::import_custom_font_bytes,
+            commands::list_custom_fonts,
+            commands::read_custom_font_bytes,
+            commands::delete_custom_font,
             commands::add_online_book,
             commands::add_smart_url_book,
             commands::get_book_chapters,
@@ -181,11 +186,17 @@ pub fn run() {
             commands::ai_clear_book_memory,
             commands::ai_clear_all_cache,
             commands::ai_ask_book,
+            commands::ai_cancel_ask_stream,
             commands::ai_summarize_chapter,
             commands::ai_recap_recent,
             commands::ai_refine_chapter,
             commands::ai_generate_source_rules,
             commands::ai_recommend_books,
+            tts::tts_synthesize,
+            tts::tts_prefetch,
+            tts::tts_list_voices,
+            tts::tts_cache_size,
+            tts::tts_clear_cache,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Reader v4");

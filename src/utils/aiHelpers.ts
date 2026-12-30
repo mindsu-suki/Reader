@@ -268,3 +268,127 @@ export function computeMemoryProgress(
   const pct = Math.round((memorizedToDate / totalToDate) * 100);
   return { totalToDate, memorizedToDate, missingChapters, pct };
 }
+
+export function isScrollNearBottom(
+  metrics: { scrollTop: number; clientHeight: number; scrollHeight: number },
+  thresholdPx = 48,
+): boolean {
+  const { scrollTop, clientHeight, scrollHeight } = metrics;
+  if (
+    !Number.isFinite(scrollTop) ||
+    !Number.isFinite(clientHeight) ||
+    !Number.isFinite(scrollHeight)
+  ) {
+    return true;
+  }
+  const distance = scrollHeight - scrollTop - clientHeight;
+  return distance <= Math.max(0, thresholdPx);
+}
+
+function normalizeForCitationMatch(raw: string): string {
+  return raw
+    .replace(/^[….\s]+|[….\s]+$/g, '')
+    .replace(/[\s\u00A0\u2000-\u200B\u3000\uFEFF]+/g, '')
+    .toLowerCase();
+}
+
+/**
+ * Locate paragraph indices in a chapter that best match an AI RAG citation snippet.
+ * Handles multi-paragraph snippets, truncated `…` excerpts, and minor whitespace changes.
+ */
+export function findCitationMatchParagraphIndices(
+  paragraphs: readonly string[],
+  snippet: string,
+): number[] {
+  if (!paragraphs.length || !snippet.trim()) return [];
+
+  const normParas = paragraphs.map((p) => normalizeForCitationMatch(p));
+  const rawLines = snippet
+    .split(/\r?\n+/)
+    .map((line) => normalizeForCitationMatch(line))
+    .filter((line) => line.length >= 4);
+
+  const matched = new Set<number>();
+
+  // Pass 1: Direct line containment between snippet lines and chapter paragraphs
+  if (rawLines.length > 0) {
+    for (let i = 0; i < normParas.length; i++) {
+      const p = normParas[i];
+      if (!p) continue;
+      for (const line of rawLines) {
+        if (line.length >= 6 && p.includes(line)) {
+          matched.add(i);
+          break;
+        }
+        if (p.length >= 8 && line.includes(p)) {
+          matched.add(i);
+          break;
+        }
+        // Handle truncated edge line (start or end of snippet sliced mid-sentence)
+        if (line.length >= 16) {
+          const head = line.slice(0, 14);
+          const tail = line.slice(-14);
+          if (p.includes(head) || p.includes(tail)) {
+            matched.add(i);
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (matched.size > 0) {
+    return Array.from(matched).sort((a, b) => a - b);
+  }
+
+  // Pass 2: Full normalized anchor probes
+  const fullNorm = normalizeForCitationMatch(snippet);
+  if (fullNorm.length < 4) return [];
+
+  const anchors: string[] = [];
+  if (fullNorm.length <= 24) {
+    anchors.push(fullNorm);
+  } else {
+    const mid = Math.floor(fullNorm.length / 2) - 10;
+    anchors.push(fullNorm.slice(0, 20));
+    anchors.push(fullNorm.slice(Math.max(0, mid), Math.max(0, mid) + 20));
+    anchors.push(fullNorm.slice(-20));
+  }
+  for (let i = 0; i < normParas.length; i++) {
+    const p = normParas[i];
+    if (!p) continue;
+    if (anchors.some((a) => a.length >= 4 && p.includes(a))) {
+      matched.add(i);
+    }
+  }
+  if (matched.size > 0) {
+    return Array.from(matched).sort((a, b) => a - b);
+  }
+
+  // Pass 3: 4-gram overlap best-paragraph fallback
+  if (fullNorm.length >= 4) {
+    const grams = new Set<string>();
+    const step = fullNorm.length > 200 ? 4 : 2;
+    for (let i = 0; i + 4 <= fullNorm.length; i += step) {
+      grams.add(fullNorm.slice(i, i + 4));
+    }
+    let bestIdx = -1;
+    let bestScore = 0;
+    for (let i = 0; i < normParas.length; i++) {
+      const p = normParas[i];
+      if (p.length < 4) continue;
+      let score = 0;
+      for (const g of grams) {
+        if (p.includes(g)) score += 1;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0 && bestScore >= 2) {
+      return [bestIdx];
+    }
+  }
+
+  return [];
+}

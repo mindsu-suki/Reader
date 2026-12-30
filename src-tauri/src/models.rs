@@ -212,6 +212,10 @@ pub struct AppSettings {
     pub paragraph_gap: f32,
     pub padding_x: u32,
     pub padding_y: u32,
+    #[serde(default)]
+    pub padding_left: Option<u32>,
+    #[serde(default)]
+    pub padding_right: Option<u32>,
     pub text_indent: bool,
     pub show_border: bool,
     pub show_chapter_title: bool,
@@ -246,6 +250,12 @@ pub struct AppSettings {
     pub mobile_line_height: f32,
     pub mobile_paragraph_gap: f32,
     pub mobile_padding_x: u32,
+    #[serde(default)]
+    pub mobile_padding_left: Option<u32>,
+    #[serde(default)]
+    pub mobile_padding_right: Option<u32>,
+    pub mobile_font_family: String,
+    pub mobile_font_weight: u16,
     pub mobile_brightness: f32,
     pub mobile_keep_screen_on: bool,
     pub mobile_skip_first_indent: bool,
@@ -294,6 +304,8 @@ impl Default for AppSettings {
             paragraph_gap: 6.0,
             padding_x: 14,
             padding_y: 10,
+            padding_left: None,
+            padding_right: None,
             text_indent: false,
             show_border: false,
             show_chapter_title: true,
@@ -327,6 +339,10 @@ impl Default for AppSettings {
             mobile_line_height: 1.85,
             mobile_paragraph_gap: 14.0,
             mobile_padding_x: 20,
+            mobile_padding_left: None,
+            mobile_padding_right: None,
+            mobile_font_family: "serif".to_string(),
+            mobile_font_weight: 400,
             mobile_brightness: 1.0,
             mobile_keep_screen_on: true,
             mobile_skip_first_indent: false,
@@ -380,6 +396,8 @@ impl AppSettings {
         self.paragraph_gap = sanitize_f32(self.paragraph_gap, d.paragraph_gap, 0.0, 40.0);
         self.padding_x = self.padding_x.clamp(0, 64);
         self.padding_y = self.padding_y.clamp(0, 64);
+        self.padding_left = self.padding_left.map(|v| v.clamp(0, 64));
+        self.padding_right = self.padding_right.map(|v| v.clamp(0, 64));
         self.auto_scroll_speed = self.auto_scroll_speed.clamp(1, 200);
         self.auto_page_interval =
             sanitize_f32(self.auto_page_interval, d.auto_page_interval, 0.5, 120.0);
@@ -402,7 +420,29 @@ impl AppSettings {
             sanitize_f32(self.mobile_line_height, d.mobile_line_height, 1.2, 3.0);
         self.mobile_paragraph_gap =
             sanitize_f32(self.mobile_paragraph_gap, d.mobile_paragraph_gap, 0.0, 40.0);
-        self.mobile_padding_x = self.mobile_padding_x.clamp(8, 48);
+        self.mobile_padding_x = self.mobile_padding_x.clamp(0, 48);
+        self.mobile_padding_left = self.mobile_padding_left.map(|v| v.clamp(0, 48));
+        self.mobile_padding_right = self.mobile_padding_right.map(|v| v.clamp(0, 48));
+        self.mobile_font_family = self.mobile_font_family.trim().to_string();
+        let valid_mobile_font = matches!(
+            self.mobile_font_family.as_str(),
+            "serif" | "system" | "heiti" | "kaiti" | "mono"
+        ) || self
+            .mobile_font_family
+            .strip_prefix("custom:")
+            .is_some_and(|id| {
+                !id.is_empty()
+                    && id.len() <= 64
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            });
+        if !valid_mobile_font {
+            self.mobile_font_family = d.mobile_font_family;
+        }
+        if !matches!(self.mobile_font_weight, 300 | 400 | 500) {
+            self.mobile_font_weight = d.mobile_font_weight;
+        }
         self.mobile_brightness =
             sanitize_f32(self.mobile_brightness, d.mobile_brightness, 0.2, 1.0);
         if !matches!(
@@ -665,6 +705,16 @@ pub struct AppBootstrap {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CustomFontMeta {
+    pub id: String,
+    pub name: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub added_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TextSearchHit {
     pub chapter_index: usize,
     pub chapter_title: String,
@@ -775,5 +825,46 @@ mod tests {
         assert_eq!(s.mobile_burn_in_shift_amplitude_px, 1);
         assert_eq!(s.mobile_burn_in_idle_minutes, 30);
         assert!((s.mobile_burn_in_idle_dim_opacity - 0.92).abs() < 1e-6);
+    }
+
+    #[test]
+    fn padding_and_font_settings_backward_compat_and_sanitize() {
+        let mut legacy: AppSettings = serde_json::from_str(r#"{"mobilePaddingX":28,"paddingX":22}"#)
+            .expect("legacy JSON without split padding or mobile font should deserialize");
+        legacy.sanitize();
+        assert_eq!(legacy.mobile_padding_x, 28);
+        assert_eq!(legacy.mobile_padding_left, None);
+        assert_eq!(legacy.mobile_padding_right, None);
+        assert_eq!(legacy.padding_x, 22);
+        assert_eq!(legacy.padding_left, None);
+        assert_eq!(legacy.padding_right, None);
+        assert_eq!(legacy.mobile_font_family, "serif");
+        assert_eq!(legacy.mobile_font_weight, 400);
+
+        let mut custom = AppSettings {
+            mobile_padding_left: Some(99),
+            mobile_padding_right: Some(0),
+            padding_left: Some(120),
+            padding_right: Some(4),
+            mobile_font_family: "custom:font-a1b2c3d4".to_string(),
+            mobile_font_weight: 500,
+            ..AppSettings::default()
+        };
+        custom.sanitize();
+        assert_eq!(custom.mobile_padding_left, Some(48));
+        assert_eq!(custom.mobile_padding_right, Some(0));
+        assert_eq!(custom.padding_left, Some(64));
+        assert_eq!(custom.padding_right, Some(4));
+        assert_eq!(custom.mobile_font_family, "custom:font-a1b2c3d4");
+        assert_eq!(custom.mobile_font_weight, 500);
+
+        let mut bad = AppSettings {
+            mobile_font_family: "custom:../evil".to_string(),
+            mobile_font_weight: 999,
+            ..AppSettings::default()
+        };
+        bad.sanitize();
+        assert_eq!(bad.mobile_font_family, "serif");
+        assert_eq!(bad.mobile_font_weight, 400);
     }
 }

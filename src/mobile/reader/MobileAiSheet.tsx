@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event';
 import {
   AlertCircle,
+  ArrowDown,
   BookOpen,
   CheckCircle2,
   Flag,
@@ -32,9 +33,11 @@ import {
   computeMemoryProgress,
   formatTokenCount,
   isAiConfigured,
+  isScrollNearBottom,
   resolveAiMemoryModel,
 } from '../../utils/aiHelpers';
 import { MobileReadingTheme } from '../mobileThemes';
+import { AiCitationViewer } from './AiCitationViewer';
 
 export type AiSheetTab = 'ask' | 'memory' | 'tools';
 
@@ -76,6 +79,70 @@ const QUICK_PROMPTS = ['总结本章', '前情提要', '梳理人物关系', '�
 const RECAP_COUNT_OPTIONS = [3, 5, 10] as const;
 const BATCH_CHUNK_SIZE = 5;
 const BATCH_CONCURRENCY = 10;
+const AI_CHAT_STORAGE_KEY = 'reader-v44-ai-chat-history-v1';
+const MAX_STORED_MESSAGES_PER_BOOK = 40;
+const MAX_STORED_CHAT_BOOKS = 20;
+const CHAT_BOTTOM_PIN_THRESHOLD_PX = 48;
+
+function loadPersistedChatMap(): Record<string, ChatMessage[]> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(AI_CHAT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, ChatMessage[]> = {};
+    for (const [bookId, list] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!bookId || !Array.isArray(list)) continue;
+      const cleaned: ChatMessage[] = [];
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Partial<ChatMessage>;
+        if (
+          typeof rec.id === 'string' &&
+          (rec.role === 'user' || rec.role === 'assistant') &&
+          typeof rec.content === 'string' &&
+          typeof rec.maxChapterIndex === 'number' &&
+          Number.isFinite(rec.maxChapterIndex)
+        ) {
+          cleaned.push({
+            id: rec.id,
+            role: rec.role,
+            content: rec.content,
+            maxChapterIndex: Math.max(0, Math.floor(rec.maxChapterIndex)),
+            ...(Array.isArray(rec.citations) ? { citations: rec.citations } : {}),
+            ...(typeof rec.usedMemoryChapters === 'number'
+              ? { usedMemoryChapters: rec.usedMemoryChapters }
+              : {}),
+          });
+        }
+      }
+      if (cleaned.length > 0) {
+        out[bookId] = cleaned.slice(-MAX_STORED_MESSAGES_PER_BOOK);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function savePersistedChatMap(map: Record<string, ChatMessage[]>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const entries = Object.entries(map)
+      .filter(([, msgs]) => msgs.length > 0)
+      .slice(-MAX_STORED_CHAT_BOOKS)
+      .map(([bookId, msgs]) => [bookId, msgs.slice(-MAX_STORED_MESSAGES_PER_BOOK)] as const);
+    if (entries.length === 0) {
+      localStorage.removeItem(AI_CHAT_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(AI_CHAT_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore storage quota or restricted context errors
+  }
+}
 
 function formatChapterSpan(firstChapter: number, lastChapter: number): string {
   const start = Math.max(0, firstChapter) + 1;
@@ -122,12 +189,19 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
   const [tab, setTab] = useState<AiSheetTab>(initialTab);
   const [memorySubTab, setMemorySubTab] = useState<MemorySubTab>('chapters');
 
-  // Ask tab state (messages isolated per bookId)
-  const [messagesByBook, setMessagesByBook] = useState<Record<string, ChatMessage[]>>({});
+  // Ask tab state (messages isolated per bookId and persisted across sessions)
+  const [messagesByBook, setMessagesByBook] = useState<Record<string, ChatMessage[]>>(() =>
+    loadPersistedChatMap(),
+  );
   const [askInput, setAskInput] = useState('');
   const [askLoading, setAskLoading] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
   const [streamingAnswer, setStreamingAnswer] = useState('');
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [citationPreview, setCitationPreview] = useState<{
+    citations: RagCitation[];
+    index: number;
+  } | null>(null);
 
   // Memory tab state
   const [memory, setMemory] = useState<BookAiMemory | null>(null);
@@ -176,6 +250,8 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
 
   const askSeqRef = useRef(0);
   const activeAskStreamIdRef = useRef<string | null>(null);
+  const streamingAnswerRef = useRef('');
+  streamingAnswerRef.current = streamingAnswer;
   const memorySeqRef = useRef(0);
   const memorizeOneSeqRef = useRef(0);
   const rerunSeqRef = useRef(0);
@@ -186,8 +262,58 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
   const summarySeqRef = useRef(0);
   const recapSeqRef = useRef(0);
   const refineSeqRef = useRef(0);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const isPinnedToBottomRef = useRef(true);
+  const isUserTouchingRef = useRef(false);
+  const isProgrammaticScrollRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
   const msgCounterRef = useRef(0);
+
+  useEffect(() => {
+    savePersistedChatMap(messagesByBook);
+  }, [messagesByBook]);
+
+  const scrollChatToBottom = useCallback((smooth = false) => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    isProgrammaticScrollRef.current = true;
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+    lastScrollTopRef.current = el.scrollTop;
+    requestAnimationFrame(() => {
+      isProgrammaticScrollRef.current = false;
+      if (chatScrollRef.current) {
+        lastScrollTopRef.current = chatScrollRef.current.scrollTop;
+      }
+    });
+  }, []);
+
+  const handleChatScroll = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const nearBottom = isScrollNearBottom(
+      {
+        scrollTop: el.scrollTop,
+        clientHeight: el.clientHeight,
+        scrollHeight: el.scrollHeight,
+      },
+      CHAT_BOTTOM_PIN_THRESHOLD_PX,
+    );
+    const scrolledUp = el.scrollTop < lastScrollTopRef.current - 2;
+    lastScrollTopRef.current = el.scrollTop;
+
+    if (nearBottom) {
+      isPinnedToBottomRef.current = true;
+      setShowScrollToBottom(false);
+    } else if (scrolledUp || !isProgrammaticScrollRef.current) {
+      isPinnedToBottomRef.current = false;
+      setShowScrollToBottom(true);
+    }
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -342,6 +468,9 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
       setTab(initialTab);
       setConfirmClear(false);
       setBackfillPickerOpen(false);
+      setCitationPreview(null);
+      isPinnedToBottomRef.current = true;
+      setShowScrollToBottom(false);
       backdropPointerDownRef.current = false;
       void refreshAiUsage();
       if (activeBookId) {
@@ -349,10 +478,11 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
       }
     } else if (!open) {
       setBackfillPickerOpen(false);
+      setCitationPreview(null);
     }
   }, [open, initialTab, activeBookId, refreshAiUsage, refreshBookMemoryIndex]);
 
-  // Hardware back hook: dismiss inline confirmClear / backfillPicker before closing the sheet
+  // Hardware back hook: dismiss citation preview / confirmClear / backfillPicker before closing the sheet
   useEffect(() => {
     if (!backDismissRef) return;
     if (!open) {
@@ -360,6 +490,10 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
       return;
     }
     backDismissRef.current = () => {
+      if (citationPreview !== null) {
+        setCitationPreview(null);
+        return true;
+      }
       if (confirmClear) {
         setConfirmClear(false);
         return true;
@@ -373,14 +507,18 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     return () => {
       backDismissRef.current = null;
     };
-  }, [backDismissRef, open, confirmClear, isBackfillPickerVisible]);
+  }, [backDismissRef, open, citationPreview, confirmClear, isBackfillPickerVisible]);
 
-  // Escape key dismisses confirmClear / backfillPicker first, then closes sheet
+  // Escape key dismisses citation preview / confirmClear / backfillPicker first, then closes sheet
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
+        if (citationPreview !== null) {
+          setCitationPreview(null);
+          return;
+        }
         if (confirmClear) {
           setConfirmClear(false);
           return;
@@ -394,7 +532,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, confirmClear, isBackfillPickerVisible, onClose]);
+  }, [open, citationPreview, confirmClear, isBackfillPickerVisible, onClose]);
 
   // Reset transient per-book states & cancel guards on book switch
   useEffect(() => {
@@ -412,7 +550,11 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     setAskLoading(false);
     setAskError(null);
     activeAskStreamIdRef.current = null;
+    streamingAnswerRef.current = '';
     setStreamingAnswer('');
+    setCitationPreview(null);
+    isPinnedToBottomRef.current = true;
+    setShowScrollToBottom(false);
 
     setMemory(null);
     setMemoryLoading(false);
@@ -455,15 +597,16 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     setRefineError(null);
   }, [activeChapterIndex]);
 
-  // Auto-scroll chat thread when messages or streamed answer update
+  // Auto-scroll chat thread ONLY when the user is pinned at the bottom and not actively touching
   useEffect(() => {
     if (!open || tab !== 'ask') return;
-    const behavior: ScrollBehavior = streamingAnswer ? 'auto' : 'smooth';
+    if (!isPinnedToBottomRef.current || isUserTouchingRef.current) return;
     const raf = requestAnimationFrame(() => {
-      chatEndRef.current?.scrollIntoView({ behavior, block: 'end' });
+      if (!isPinnedToBottomRef.current || isUserTouchingRef.current) return;
+      scrollChatToBottom(false);
     });
     return () => cancelAnimationFrame(raf);
-  }, [open, tab, currentMessages.length, askLoading, streamingAnswer.length]);
+  }, [open, tab, currentMessages.length, askLoading, streamingAnswer.length, scrollChatToBottom]);
 
   // Subscribe to SSE ask-stream delta events only while an AI Q&A request is in flight
   useEffect(() => {
@@ -615,6 +758,9 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
 
       const streamId = `ask-${Date.now()}-${++msgCounterRef.current}`;
       activeAskStreamIdRef.current = streamId;
+      streamingAnswerRef.current = '';
+      isPinnedToBottomRef.current = true;
+      setShowScrollToBottom(false);
       setAskInput('');
       setAskError(null);
       setStreamingAnswer('');
@@ -623,6 +769,9 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
         ...prev,
         [targetBookId]: [...(prev[targetBookId] ?? []), userMsg],
       }));
+      requestAnimationFrame(() => {
+        scrollChatToBottom(false);
+      });
 
       try {
         const res = await api.aiAskBook(targetBookId, targetChapter, question, history, streamId);
@@ -662,20 +811,58 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
           activeBookIdRef.current === targetBookId
         ) {
           activeAskStreamIdRef.current = null;
+          streamingAnswerRef.current = '';
           setStreamingAnswer('');
           setAskLoading(false);
         }
       }
     },
-    [askLoading, needsConfig, messagesByBook, refreshAiUsage],
+    [askLoading, needsConfig, messagesByBook, refreshAiUsage, scrollChatToBottom],
   );
+
+  const handleStopAsk = useCallback(() => {
+    if (!askLoading) return;
+    const sid = activeAskStreamIdRef.current;
+    const targetBookId = activeBookIdRef.current;
+    const targetChapter = activeChapterIndexRef.current;
+    const partial = stripStreamingThinkTags(streamingAnswerRef.current);
+
+    askSeqRef.current += 1;
+    activeAskStreamIdRef.current = null;
+    streamingAnswerRef.current = '';
+    setStreamingAnswer('');
+    setAskLoading(false);
+    setAskError(null);
+
+    if (sid) {
+      void api.aiCancelAskStream(sid).catch(() => undefined);
+    }
+
+    if (targetBookId && partial.length > 0) {
+      const partialMsg: ChatMessage = {
+        id: `a-${Date.now()}-${++msgCounterRef.current}`,
+        role: 'assistant',
+        content: `${partial}\n\n*（已手动停止生成）*`,
+        maxChapterIndex: targetChapter,
+      };
+      setMessagesByBook((prev) => ({
+        ...prev,
+        [targetBookId]: [...(prev[targetBookId] ?? []), partialMsg],
+      }));
+    } else {
+      notify('已停止本次 AI 回复', 'info');
+    }
+  }, [askLoading, notify]);
 
   const handleClearChat = () => {
     if (!activeBookId || askLoading) return;
     askSeqRef.current += 1;
     activeAskStreamIdRef.current = null;
+    streamingAnswerRef.current = '';
     setStreamingAnswer('');
     setAskError(null);
+    isPinnedToBottomRef.current = true;
+    setShowScrollToBottom(false);
     setMessagesByBook((prev) => ({
       ...prev,
       [activeBookId]: [],
@@ -1242,9 +1429,31 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
           </div>
         ) : tab === 'ask' ? (
           /* ================= ASK TAB ================= */
-          <div className="flex-1 min-h-0 flex flex-col">
+          <div className="flex-1 min-h-0 flex flex-col relative">
             {/* Scrollable thread */}
-            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain no-scrollbar px-4 py-3 space-y-3">
+            <div
+              ref={chatScrollRef}
+              onScroll={handleChatScroll}
+              onTouchStart={() => {
+                isUserTouchingRef.current = true;
+              }}
+              onTouchEnd={() => {
+                isUserTouchingRef.current = false;
+              }}
+              onTouchCancel={() => {
+                isUserTouchingRef.current = false;
+              }}
+              onPointerDown={() => {
+                isUserTouchingRef.current = true;
+              }}
+              onPointerUp={() => {
+                isUserTouchingRef.current = false;
+              }}
+              onPointerCancel={() => {
+                isUserTouchingRef.current = false;
+              }}
+              className="flex-1 min-h-0 overflow-y-auto overscroll-contain no-scrollbar px-4 py-3 space-y-3"
+            >
               {/* Anti-spoiler & Memory count badges */}
               <div className="flex flex-wrap items-center gap-1.5">
                 <span
@@ -1355,7 +1564,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                       )}
                   </div>
 
-                  {/* Clickable original chapter citations */}
+                  {/* Compact horizontal citation chips (opens standalone read-only preview page) */}
                   {(() => {
                     const visibleCitations =
                       msg.role === 'assistant' && msg.citations
@@ -1363,51 +1572,44 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                         : [];
                     if (visibleCitations.length === 0) return null;
                     return (
-                    <div className="mt-2 w-full max-w-[96%] space-y-1.5">
-                      <div
-                        className="text-[10px] font-medium px-0.5"
-                        style={{ color: theme.secondary }}
-                      >
-                        原文章节引用
-                      </div>
-                      {visibleCitations.map((c, idx) => (
-                        <button
-                          key={`${msg.id}-c-${c.chapterIndex}-${idx}`}
-                          type="button"
-                          onClick={() => handleJumpToChapter(c.chapterIndex)}
-                          className="w-full min-h-[44px] text-left rounded-xl p-2.5 border active:opacity-75 transition-opacity"
-                          style={{
-                            backgroundColor: theme.isDark
-                              ? 'rgba(255,255,255,0.03)'
-                              : 'rgba(0,0,0,0.02)',
-                            borderColor: theme.border,
-                          }}
+                      <div className="mt-1.5 w-full max-w-[96%] flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+                        <span
+                          className="shrink-0 text-[10px] font-medium whitespace-nowrap"
+                          style={{ color: theme.secondary }}
                         >
-                          <div className="flex items-center justify-between gap-2">
+                          引用({visibleCitations.length})
+                        </span>
+                        {visibleCitations.map((c, idx) => (
+                          <button
+                            key={`${msg.id}-c-${c.chapterIndex}-${idx}`}
+                            type="button"
+                            onClick={() =>
+                              setCitationPreview({ citations: visibleCitations, index: idx })
+                            }
+                            className="shrink-0 h-7 px-2.5 rounded-full border inline-flex items-center gap-1 text-[11px] active:opacity-75 transition-opacity whitespace-nowrap"
+                            style={{
+                              backgroundColor: theme.isDark
+                                ? 'rgba(255,255,255,0.04)'
+                                : 'rgba(0,0,0,0.03)',
+                              borderColor: theme.border,
+                              color: theme.text,
+                            }}
+                          >
                             <span
-                              className="text-[11px] font-semibold truncate min-w-0"
+                              className="font-semibold tabular-nums shrink-0"
                               style={{ color: theme.accent }}
+                            >
+                              第{c.chapterIndex + 1}章
+                            </span>
+                            <span
+                              className="max-w-[120px] truncate"
+                              style={{ color: theme.secondary }}
                             >
                               {c.chapterTitle}
                             </span>
-                            <span
-                              className="text-[10px] shrink-0 tabular-nums"
-                              style={{ color: theme.secondary }}
-                            >
-                              第 {c.chapterIndex + 1} 章
-                            </span>
-                          </div>
-                          {c.snippet && (
-                            <p
-                              className="text-[11px] leading-snug mt-1 line-clamp-2 break-words"
-                              style={{ color: theme.secondary }}
-                            >
-                              {c.snippet}
-                            </p>
-                          )}
-                        </button>
-                      ))}
-                    </div>
+                          </button>
+                        ))}
+                      </div>
                     );
                   })()}
                 </div>
@@ -1451,6 +1653,29 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
 
               <div ref={chatEndRef} />
             </div>
+
+            {/* Floating scroll-to-bottom pill when user scrolled up */}
+            {showScrollToBottom && (
+              <div className="pointer-events-none absolute right-4 bottom-[68px] z-10">
+                <button
+                  type="button"
+                  onClick={() => {
+                    isPinnedToBottomRef.current = true;
+                    setShowScrollToBottom(false);
+                    scrollChatToBottom(true);
+                  }}
+                  className="pointer-events-auto h-8 px-3 rounded-full border shadow-md inline-flex items-center gap-1 text-[11px] font-semibold active:scale-95 transition-transform"
+                  style={{
+                    backgroundColor: theme.surface,
+                    borderColor: askLoading ? theme.accent : theme.border,
+                    color: askLoading ? theme.accent : theme.text,
+                  }}
+                >
+                  <ArrowDown className="w-3.5 h-3.5 shrink-0" />
+                  <span>{askLoading ? '有新回复' : '回到底部'}</span>
+                </button>
+              </div>
+            )}
 
             {/* Inline error above input */}
             {askError && (
@@ -1512,19 +1737,27 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                   color: theme.text,
                 }}
               />
-              <button
-                type="submit"
-                disabled={!askInput.trim() || askLoading || needsConfig}
-                aria-label="发送问题"
-                className="min-w-[44px] min-h-[40px] px-3 rounded-xl text-white flex items-center justify-center shrink-0 active:opacity-85 disabled:opacity-40 transition-opacity"
-                style={{ backgroundColor: theme.accent }}
-              >
-                {askLoading ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
+              {askLoading ? (
+                <button
+                  type="button"
+                  onClick={handleStopAsk}
+                  aria-label="停止生成"
+                  className="min-w-[44px] min-h-[40px] px-3 rounded-xl text-white flex items-center justify-center gap-1 shrink-0 active:opacity-85 transition-opacity"
+                  style={{ backgroundColor: '#DC2626' }}
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!askInput.trim() || needsConfig}
+                  aria-label="发送问题"
+                  className="min-w-[44px] min-h-[40px] px-3 rounded-xl text-white flex items-center justify-center shrink-0 active:opacity-85 disabled:opacity-40 transition-opacity"
+                  style={{ backgroundColor: theme.accent }}
+                >
                   <Send className="w-4 h-4" />
-                )}
-              </button>
+                </button>
+              )}
             </form>
           </div>
         ) : tab === 'memory' ? (
@@ -2222,9 +2455,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                   className="rounded-xl p-3 border space-y-2"
                   style={{ backgroundColor: theme.surface, borderColor: theme.border }}
                 >
-                  <p className="text-[13px] leading-relaxed whitespace-pre-wrap break-words">
-                    {currentSummary.summary}
-                  </p>
+                  <SimpleMarkdown content={currentSummary.summary} theme={theme} />
                   {currentSummary.keyEvents.length > 0 && (
                     <ul
                       className="pt-2 border-t space-y-1 text-xs leading-snug list-disc pl-4"
@@ -2303,10 +2534,10 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
 
               {currentRecap && (
                 <div
-                  className="rounded-xl p-3 border text-[13px] leading-relaxed whitespace-pre-wrap break-words"
+                  className="rounded-xl p-3 border"
                   style={{ backgroundColor: theme.surface, borderColor: theme.border }}
                 >
-                  {currentRecap.content}
+                  <SimpleMarkdown content={currentRecap.content} theme={theme} />
                 </div>
               )}
             </div>
@@ -2359,6 +2590,23 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
           </div>
         )}
       </div>
+
+      {/* Standalone read-only citation viewer page (preserves reading progress & AI chat state) */}
+      {activeBookId && citationPreview && (
+        <AiCitationViewer
+          open
+          bookId={activeBookId}
+          citations={citationPreview.citations}
+          initialIndex={citationPreview.index}
+          currentReadingChapter={activeChapterIndex}
+          theme={theme}
+          onBack={() => setCitationPreview(null)}
+          onJumpToChapter={(idx) => {
+            setCitationPreview(null);
+            handleJumpToChapter(idx);
+          }}
+        />
+      )}
     </div>
   );
 };

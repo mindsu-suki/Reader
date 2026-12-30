@@ -1,13 +1,35 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Globe, Loader2, RefreshCw } from 'lucide-react';
+import {
+  AlertCircle,
+  ChevronsRight,
+  Globe,
+  Headphones,
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  Square,
+} from 'lucide-react';
 import { useReaderStore } from '../../store/useReaderStore';
+import { hexToRgba } from '../../themes/ideThemes';
+import { ttsController } from '../../tts/ttsController';
+import { isTtsActive, useTtsStore } from '../../tts/useTtsStore';
 import { ChapterContent } from '../../types/reader';
 import { computeAutoPageSchedule } from '../../utils/autoRead';
 import { measureVisiblePageMetrics } from '../../utils/linePagination';
 import { computeBookProgressPct, getMobileTheme } from '../mobileThemes';
+import {
+  ensureCustomFontLoaded,
+  getCustomFontLoadVersion,
+  resolveMobileFontCss,
+  resolveMobileFontWeight,
+  resolveMobilePadding,
+  subscribeCustomFontReady,
+} from '../mobileFonts';
 import { PixelRefreshOverlay } from '../../components/common/PixelRefreshOverlay';
 import { useBurnInProtection } from '../../hooks/useBurnInProtection';
 import { setAndroidImmersiveMode } from '../../utils/androidBridge';
+import { isTtsAutoScrolling, useTtsFollow } from '../../tts/useTtsFollow';
 import { computeEffectiveDimOpacity } from '../../utils/burnInProtection';
 import {
   computeColumnGeometry,
@@ -50,8 +72,6 @@ interface GestureState {
   maxDist: number;
 }
 
-const LITERARY_FONT_FAMILY =
-  "'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', Georgia, serif";
 const VERTICAL_COL_PAD = 8;
 const SLIDE_TRANSITION_MS = 240;
 const SLIDE_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
@@ -100,6 +120,14 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   const openBook = useReaderStore((s) => s.openBook);
 
   const theme = useMemo(() => getMobileTheme(settings.mobileThemeId), [settings.mobileThemeId]);
+  const ttsHighlightBg = useMemo(
+    () => hexToRgba(theme.accent, theme.isDark ? 0.22 : 0.14),
+    [theme.accent, theme.isDark],
+  );
+  const ttsStatus = useTtsStore((s) => s.status);
+  const ttsSegmentIndex = useTtsStore((s) => s.segmentIndex);
+  const ttsSegmentCount = useTtsStore((s) => s.segmentCount);
+  const ttsActive = isTtsActive(ttsStatus);
   const mode = settings.mobilePageTurnMode;
   const isScrollMode = mode === 'scroll';
 
@@ -210,13 +238,36 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     menuVisible || activeOverlay !== null || tocOpen || pixelRefreshOpen || docHidden;
   const autoPaused = autoMenuPaused || isDragging || pageTransition !== null;
 
-  // Derived horizontal column geometry
-  const { stride, columnWidth, columnGap } = useMemo(
-    () => computeColumnGeometry(viewportSize.width, settings.mobilePaddingX),
-    [viewportSize.width, settings.mobilePaddingX],
+  // Derived horizontal column geometry (independent left & right margins)
+  const mobilePadding = useMemo(
+    () => resolveMobilePadding(settings),
+    [settings.mobilePaddingX, settings.mobilePaddingLeft, settings.mobilePaddingRight],
   );
-  const padX = columnGap / 2;
+  const { stride, columnWidth, columnGap, padLeft, padRight } = useMemo(
+    () => computeColumnGeometry(viewportSize.width, mobilePadding.left, mobilePadding.right),
+    [viewportSize.width, mobilePadding.left, mobilePadding.right],
+  );
   const colHeight = Math.max(100, viewportSize.height - VERTICAL_COL_PAD * 2);
+
+  // Mobile font family, weight & async custom font loading
+  const [customFontVersion, setCustomFontVersion] = useState(() => getCustomFontLoadVersion());
+  useEffect(() => {
+    const unsub = subscribeCustomFontReady(() => {
+      setCustomFontVersion(getCustomFontLoadVersion());
+    });
+    return unsub;
+  }, []);
+  useEffect(() => {
+    void ensureCustomFontLoaded(settings.mobileFontFamily);
+  }, [settings.mobileFontFamily]);
+  const resolvedFontFamily = useMemo(
+    () => resolveMobileFontCss(settings.mobileFontFamily),
+    [settings.mobileFontFamily],
+  );
+  const resolvedFontWeight = useMemo(
+    () => resolveMobileFontWeight(settings.mobileFontWeight),
+    [settings.mobileFontWeight],
+  );
 
   // OLED burn-in protection (pixel shift orbit, idle dim + wake lock release)
   const burnIn = useBurnInProtection({
@@ -224,7 +275,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     pixelShiftEnabled: settings.mobileBurnInPixelShift,
     shiftIntervalSec: settings.mobileBurnInShiftIntervalSec,
     shiftAmplitudePx: settings.mobileBurnInShiftAmplitudePx,
-    maxContentPadX: Math.max(1, padX - 4),
+    maxContentPadX: Math.max(0, Math.min(padLeft, padRight) - 2),
     maxContentPadY: Math.max(1, VERTICAL_COL_PAD - 2),
     idleDimEnabled: settings.mobileBurnInIdleDimEnabled,
     idleMinutes: settings.mobileBurnInIdleMinutes,
@@ -247,6 +298,10 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         return true;
       }
       if (activeOverlay === 'ai' && aiBackDismissRef.current?.()) {
+        return true;
+      }
+      if (activeOverlay === 'fonts' || activeOverlay === 'oled') {
+        setActiveOverlay('settings');
         return true;
       }
       if (activeOverlay !== null) {
@@ -282,6 +337,21 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     bumpShiftRef.current?.();
     setPageIndex(updater);
   }, []);
+
+  // TTS: highlight the paragraph being read and keep it on screen
+  const ttsLayoutKey = `${settings.mobileFontSize}:${settings.mobileLineHeight}:${settings.mobileParagraphGap}:${settings.mobilePaddingX}:${settings.showChapterTitle ? 1 : 0}:${settings.textIndent ? 1 : 0}:${settings.mobileSkipFirstIndent ? 1 : 0}:${settings.mobileFontFamily}:${settings.mobileFontWeight}:${customFontVersion}`;
+  useTtsFollow({
+    isScrollMode,
+    pageTurnMode: mode,
+    contentRef,
+    stride,
+    pageIndexRef,
+    pageTransitionRef,
+    setPageFromTurn,
+    displayedChapterIndex: currentChapter?.chapterIndex,
+    totalPages,
+    layoutKey: ttsLayoutKey,
+  });
 
   // Clear animation timers helper
   const clearTransitionTimers = useCallback(() => {
@@ -541,10 +611,15 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     viewportSize.height,
     columnGap,
     stride,
+    padLeft,
+    padRight,
     settings.mobileFontSize,
     settings.mobileLineHeight,
     settings.mobileParagraphGap,
     settings.mobilePaddingX,
+    resolvedFontFamily,
+    resolvedFontWeight,
+    customFontVersion,
     settings.showChapterTitle,
     settings.textIndent,
     settings.mobileSkipFirstIndent,
@@ -596,9 +671,14 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     loadingChapter,
     columnGap,
     stride,
+    padLeft,
+    padRight,
     settings.mobileFontSize,
     settings.mobileLineHeight,
     settings.mobileParagraphGap,
+    resolvedFontFamily,
+    resolvedFontWeight,
+    customFontVersion,
     settings.textIndent,
     settings.mobileSkipFirstIndent,
     settings.showChapterTitle,
@@ -746,6 +826,11 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     settings.mobileLineHeight,
     settings.mobileParagraphGap,
     settings.mobilePaddingX,
+    padLeft,
+    padRight,
+    resolvedFontFamily,
+    resolvedFontWeight,
+    customFontVersion,
     settings.showChapterTitle,
     settings.textIndent,
     settings.mobileSkipFirstIndent,
@@ -1324,7 +1409,9 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   const handleVerticalScroll = useCallback(() => {
     const container = scrollContainerRef.current;
     if (!container || loadedChapters.length === 0) return;
-    burnIn.recordActivity();
+    if (!isTtsAutoScrolling()) {
+      burnIn.recordActivity();
+    }
 
     const cRect = container.getBoundingClientRect();
     const probeY = cRect.top + Math.min(80, cRect.height * 0.25);
@@ -1536,14 +1623,15 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         style={{
           position: 'absolute',
           top: VERTICAL_COL_PAD + burnIn.contentShift.y,
-          left: padX - targetPageIndex * stride + burnIn.contentShift.x,
+          left: padLeft - targetPageIndex * stride + burnIn.contentShift.x,
           width: `${columnWidth}px`,
           height: `${colHeight}px`,
           columnWidth: `${columnWidth}px`,
           columnGap: `${columnGap}px`,
           columnFill: 'auto',
           overflow: 'visible',
-          fontFamily: LITERARY_FONT_FAMILY,
+          fontFamily: resolvedFontFamily,
+          fontWeight: resolvedFontWeight,
           fontSize: `${settings.mobileFontSize}px`,
           lineHeight: settings.mobileLineHeight,
           color: theme.text,
@@ -1587,6 +1675,8 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
               <p
                 key={idx}
                 data-line-block="true"
+                data-tts-chapter={options.isPrimary ? chapter.chapterIndex : undefined}
+                data-tts-para={options.isPrimary ? idx : undefined}
                 style={{
                   marginTop: 0,
                   marginBottom:
@@ -1859,7 +1949,13 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   return (
     <div
       className="w-full h-full relative overflow-hidden select-none flex flex-col"
-      style={{ backgroundColor: theme.bg, color: theme.text }}
+      style={
+        {
+          backgroundColor: theme.bg,
+          color: theme.text,
+          '--tts-highlight-bg': ttsHighlightBg,
+        } as React.CSSProperties
+      }
     >
       {/* Brightness overlay (above menus/sheets/TOC so entire UI dims consistently) */}
       <div
@@ -1963,15 +2059,17 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         <div className="flex-1 min-h-0 relative overflow-hidden">
           <div
             ref={scrollContainerRef}
+            data-tts-viewport="true"
             onScroll={handleVerticalScroll}
             onPointerDown={handleScrollPointerDown}
             onPointerUp={handleScrollPointerUp}
             onPointerCancel={handleScrollPointerCancel}
             className="w-full h-full overflow-y-auto no-scrollbar relative"
             style={{
-              paddingLeft: `${padX}px`,
-              paddingRight: `${padX}px`,
-              fontFamily: LITERARY_FONT_FAMILY,
+              paddingLeft: `${padLeft}px`,
+              paddingRight: `${padRight}px`,
+              fontFamily: resolvedFontFamily,
+              fontWeight: resolvedFontWeight,
               fontSize: `${settings.mobileFontSize}px`,
               lineHeight: settings.mobileLineHeight,
               color: theme.text,
@@ -2048,6 +2146,8 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
                           <p
                             key={idx}
                             data-line-block="true"
+                            data-tts-chapter={ch.chapterIndex}
+                            data-tts-para={idx}
                             style={{
                               marginTop: 0,
                               marginBottom: `${settings.mobileParagraphGap}px`,
@@ -2117,6 +2217,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
       ) : (
         <div
           ref={viewportRef}
+          data-tts-viewport="true"
           onPointerDown={handleHorizontalPointerDown}
           onPointerMove={handleHorizontalPointerMove}
           onPointerUp={handleHorizontalPointerUp}
@@ -2132,6 +2233,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
                 {frameState && frameState.showDup && (
                   <div
                     key="page-dup"
+                    data-tts-dup="true"
                     className="absolute inset-0 overflow-hidden pointer-events-none"
                     style={{
                       zIndex: frameState.dupZ,
@@ -2231,6 +2333,76 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
               {boundaryHint.label}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Floating Mini TTS Control Bar while listening */}
+      {ttsActive && !menuVisible && activeOverlay === null && !tocOpen && !pixelRefreshOpen && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed right-3 bottom-[34px] z-30 safe-pb"
+        >
+          <div
+            className="h-10 pl-2.5 pr-1.5 rounded-full border shadow-lg flex items-center gap-1"
+            style={{
+              backgroundColor: theme.surface,
+              borderColor: theme.border,
+              color: theme.text,
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setActiveOverlay('tts')}
+              aria-label="打开听书控制面板"
+              className="h-8 px-1.5 rounded-full inline-flex items-center gap-1.5 text-[11px] font-medium active:opacity-70"
+            >
+              {ttsStatus === 'loading' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: theme.accent }} />
+              ) : (
+                <Headphones className="w-3.5 h-3.5 shrink-0" style={{ color: theme.accent }} />
+              )}
+              <span className="tabular-nums">
+                {ttsSegmentCount > 0 ? `${ttsSegmentIndex + 1}/${ttsSegmentCount}` : '听书'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => ttsController.toggle()}
+              aria-label={ttsStatus === 'paused' ? '继续朗读' : '暂停朗读'}
+              className="w-8 h-8 rounded-full flex items-center justify-center active:opacity-75"
+              style={{ backgroundColor: theme.accent, color: '#FFFFFF' }}
+            >
+              {ttsStatus === 'paused' ? (
+                <Play className="w-3.5 h-3.5 fill-current" />
+              ) : (
+                <Pause className="w-3.5 h-3.5 fill-current" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              disabled={ttsSegmentCount > 0 && ttsSegmentIndex + 1 >= ttsSegmentCount}
+              onClick={() => ttsController.skipSegments(1)}
+              aria-label="下一段"
+              className="w-8 h-8 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-35"
+              style={{ color: theme.text }}
+            >
+              <ChevronsRight className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => ttsController.stop()}
+              aria-label="停止听书"
+              className="w-8 h-8 rounded-full flex items-center justify-center active:opacity-70"
+              style={{ color: theme.secondary }}
+            >
+              <Square className="w-3 h-3 fill-current" />
+            </button>
+          </div>
         </div>
       )}
 

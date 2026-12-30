@@ -18,10 +18,10 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::sync::Semaphore;
 
 use crate::ai::client::{
-    chat_completion, chat_completion_stream_with_deltas, chat_completion_with_meta,
+    chat_completion_stream_with_effort_and_cancel, chat_completion_stream_with_progress,
     chat_completion_with_timeout, extract_json_block, list_models, truncate_chars,
-    AI_COMPLETION_TIMEOUT_SECS, AI_META_TIMEOUT_SECS, AI_STREAM_IDLE_TIMEOUT_SECS,
-    AI_STREAM_TOTAL_TIMEOUT_SECS,
+    StreamCancelHandle, AI_META_TIMEOUT_SECS, AI_REASONING_EFFORT_DEFAULT,
+    AI_STREAM_IDLE_TIMEOUT_SECS, AI_STREAM_TOTAL_TIMEOUT_SECS,
 };
 use crate::ai::memory::{
     build_memory_context, filter_memory_for_chapter, recap_recent_chapters,
@@ -46,8 +46,8 @@ use crate::models::{
     AiAskResponse, AiBookRecommendation, AiChapterSummaryResult, AiChatTurn,
     AiGeneratedSourceRules, AiMemorySyncResult, AiModelInfo, AiRecommendResult, AiRefineResult,
     AiTestResult, AiTextResult, AiUsageStats, AppBootstrap, AppSettings, BookAiMemory, BookKind,
-    BookMemoryIndex, BookMeta, BookSource, Bookmark, ChapterContent, ChapterMeta, RuleTestPreview,
-    SearchResultItem, SourceHealthResult, TextSearchHit,
+    BookMemoryIndex, BookMeta, BookSource, Bookmark, ChapterContent, ChapterMeta, CustomFontMeta,
+    RuleTestPreview, SearchResultItem, SourceHealthResult, TextSearchHit,
 };
 use crate::storage::{
     demo_chapter_content, demo_chapters_meta, pick_disguise_filename, stable_id, validate_book_id,
@@ -56,6 +56,7 @@ use crate::storage::{
 
 const MAX_HEALTH_CONCURRENCY: usize = 8;
 const MAX_IMPORT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MOBILE_EXPORT_CONTENT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,6 +136,7 @@ pub struct AppState {
     pub ai_global_clear_seq: Arc<AtomicU64>,
     pub ai_book_clear_seqs: Mutex<HashMap<String, Arc<AtomicU64>>>,
     pub ai_book_sync_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub ai_ask_cancels: Arc<Mutex<HashMap<String, StreamCancelHandle>>>,
 }
 
 impl AppState {
@@ -156,6 +158,7 @@ impl AppState {
             ai_global_clear_seq: Arc::new(AtomicU64::new(0)),
             ai_book_clear_seqs: Mutex::new(HashMap::new()),
             ai_book_sync_locks: Mutex::new(HashMap::new()),
+            ai_ask_cancels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -691,6 +694,116 @@ pub fn import_local_book_bytes(
             Err(e)
         }
     }
+}
+
+fn sanitize_font_filename(raw: &str) -> Result<(String, String), String> {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .trim();
+    if base.is_empty() {
+        return Err("字体文件名不能为空".to_string());
+    }
+    let Some((raw_stem, raw_ext)) = base.rsplit_once('.') else {
+        return Err("字体文件缺少扩展名（仅支持 .ttf / .otf / .woff2 / .woff）".to_string());
+    };
+    let ext = raw_ext.trim().to_ascii_lowercase();
+    if !matches!(ext.as_str(), "ttf" | "otf" | "woff2" | "woff") {
+        return Err(format!(
+            "暂不支持的字体格式: .{ext}（支持 .ttf / .otf / .woff2 / .woff）"
+        ));
+    }
+    let safe_stem = sanitize_safe_stem(raw_stem, "custom_font");
+    Ok((safe_stem, ext))
+}
+
+fn validate_font_magic(ext: &str, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 4 {
+        return Err("所选文件过小，不是有效的字体文件".to_string());
+    }
+    let head = &bytes[..4];
+    let ok = match ext {
+        "woff2" => head == b"wOF2",
+        "woff" => head == b"wOFF",
+        "ttf" => {
+            head == [0x00, 0x01, 0x00, 0x00]
+                || head == b"true"
+                || head == b"typ1"
+                || head == b"OTTO"
+                || head == b"ttcf"
+        }
+        "otf" => {
+            head == b"OTTO"
+                || head == [0x00, 0x01, 0x00, 0x00]
+                || head == b"ttcf"
+        }
+        _ => false,
+    };
+    if !ok {
+        return Err("所选文件不是有效的字体文件（文件头校验失败）".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn import_custom_font_bytes(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<CustomFontMeta, String> {
+    let raw_bytes: Vec<u8> = match request.body() {
+        tauri::ipc::InvokeBody::Raw(b) => {
+            if b.is_empty() {
+                return Err("字体文件内容为空".to_string());
+            }
+            if b.len() > MAX_FONT_BYTES {
+                return Err("字体文件超过 32 MB 大小上限".to_string());
+            }
+            b.clone()
+        }
+        _ => return Err("预期原始二进制字体数据".to_string()),
+    };
+    let raw_filename = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| percent_decode_str(s).decode_utf8_lossy().into_owned())
+        .ok_or_else(|| "缺少 x-file-name 请求头".to_string())?;
+
+    let display_name = extract_display_stem(&raw_filename);
+    let (safe_stem, ext) = sanitize_font_filename(&raw_filename)?;
+    validate_font_magic(&ext, &raw_bytes)?;
+
+    let hash8 = short_sha256_hex8(&raw_bytes);
+    let id = format!("font-{hash8}");
+    let filename = format!("{id}.{ext}");
+    let meta = CustomFontMeta {
+        id,
+        name: display_name.unwrap_or(safe_stem),
+        filename,
+        size_bytes: raw_bytes.len() as u64,
+        added_at: chrono::Local::now().to_rfc3339(),
+    };
+    state.storage.save_custom_font(meta, &raw_bytes)
+}
+
+#[tauri::command]
+pub fn list_custom_fonts(state: State<'_, AppState>) -> Result<Vec<CustomFontMeta>, String> {
+    Ok(state.storage.list_custom_fonts())
+}
+
+#[tauri::command(async)]
+pub fn read_custom_font_bytes(
+    state: State<'_, AppState>,
+    font_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = state.storage.read_custom_font_bytes(&font_id)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn delete_custom_font(state: State<'_, AppState>, font_id: String) -> Result<(), String> {
+    state.storage.delete_custom_font(&font_id)
 }
 
 #[tauri::command]
@@ -1872,20 +1985,47 @@ pub async fn ai_ask_book(
 
     let (citations, memory_context, used_memory_chapters, fallback_excerpt) =
         tokio::task::spawn_blocking(move || {
-            let citations =
-                search_book_bm25(&storage, &bid_bg, is_demo, current_chapter, &q_bg, 4);
+            // 预算分配：记忆 35% / BM25 原文 35% / 当前章 30%，记忆用不满的额度让给当前章
+            let mem_budget = (max_ctx * 35 / 100).clamp(800, 6000);
+            let rag_budget = (max_ctx * 35 / 100).clamp(800, 6000);
+            let chapter_budget_base = (max_ctx * 30 / 100).clamp(1200, 4000);
+
             let memory = storage.load_book_ai_memory(&bid_bg);
             let filtered = filter_memory_for_chapter(&memory, current_chapter);
             let used_mem_count = filtered.chapters.len();
-            let mem_budget = (max_ctx * 45 / 100).clamp(800, 6000);
             let memory_context = build_memory_context(&memory, current_chapter, mem_budget);
-            let fallback_excerpt = if citations.is_empty() && used_mem_count == 0 {
+            let mem_leftover = mem_budget.saturating_sub(memory_context.chars().count());
+
+            let mut citations =
+                search_book_bm25(&storage, &bid_bg, is_demo, current_chapter, &q_bg, 6);
+            let mut rag_used = 0usize;
+            let mut kept = 0usize;
+            for c in &citations {
+                let len = c.snippet.chars().count();
+                if kept > 0 && rag_used + len > rag_budget {
+                    break;
+                }
+                rag_used += len;
+                kept += 1;
+            }
+            citations.truncate(kept);
+            let rag_leftover = rag_budget.saturating_sub(rag_used);
+
+            // 始终附带当前章末尾原文（读者最近读到的位置），不再仅作兜底
+            let chapter_budget = chapter_budget_base + mem_leftover + rag_leftover;
+            let fallback_excerpt =
                 load_local_chapter(&storage, &bid_bg, is_demo, current_chapter)
-                    .map(|ch| truncate_chars(&ch.paragraphs.join("\n"), 1800))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+                    .map(|ch| {
+                        let full = ch.paragraphs.join("\n");
+                        let total = full.chars().count();
+                        if total <= chapter_budget {
+                            full
+                        } else {
+                            let tail: String = full.chars().skip(total - chapter_budget).collect();
+                            format!("…{tail}")
+                        }
+                    })
+                    .unwrap_or_default();
             (citations, memory_context, used_mem_count, fallback_excerpt)
         })
         .await
@@ -1923,9 +2063,10 @@ pub async fn ai_ask_book(
                 c.snippet
             ));
         }
-    } else if !fallback_excerpt.is_empty() {
+    }
+    if !fallback_excerpt.is_empty() {
         system_prompt.push_str(&format!(
-            "\n\n=== 当前第{}章原文节选 ===\n{}\n",
+            "\n\n=== 当前第{}章原文（读者最近读到的部分）===\n{}\n",
             current_chapter.saturating_add(1),
             fallback_excerpt
         ));
@@ -1960,10 +2101,34 @@ pub async fn ai_ask_book(
     let sid = stream_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    struct AskCancelGuard {
+        cancels: Arc<Mutex<HashMap<String, StreamCancelHandle>>>,
+        key: Option<String>,
+    }
+    impl Drop for AskCancelGuard {
+        fn drop(&mut self) {
+            if let Some(ref k) = self.key {
+                lock_unpoisoned(&self.cancels).remove(k);
+            }
+        }
+    }
+
+    let cancels_arc = state.ai_ask_cancels.clone();
+    let cancel_handle = sid.as_ref().map(|k| {
+        let handle = StreamCancelHandle::new();
+        lock_unpoisoned(&cancels_arc).insert(k.clone(), handle.clone());
+        handle
+    });
+    let _cancel_guard = AskCancelGuard {
+        cancels: cancels_arc,
+        key: sid.clone(),
+    };
+
     let mut pending_buf = String::new();
     let mut last_emit: Option<std::time::Instant> = None;
 
-    let out = chat_completion_stream_with_deltas(
+    let out = chat_completion_stream_with_effort_and_cancel(
         &state.storage,
         &settings.ai_base_url,
         &settings.ai_api_key,
@@ -1974,8 +2139,10 @@ pub async fn ai_ask_book(
         settings.ai_temperature,
         settings.ai_daily_call_limit,
         true,
+        Some(AI_REASONING_EFFORT_DEFAULT),
         AI_STREAM_IDLE_TIMEOUT_SECS,
         AI_STREAM_TOTAL_TIMEOUT_SECS,
+        cancel_handle,
         |delta, _chars| {
             let Some(ref active_sid) = sid else {
                 return;
@@ -2025,6 +2192,24 @@ pub async fn ai_ask_book(
         used_memory_chapters,
         usage: out.usage,
     })
+}
+
+#[tauri::command]
+pub fn ai_cancel_ask_stream(
+    stream_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let trimmed = stream_id.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let handle = lock_unpoisoned(&state.ai_ask_cancels).get(trimmed).cloned();
+    if let Some(h) = handle {
+        h.cancel();
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 #[tauri::command]
@@ -2134,7 +2319,7 @@ pub async fn ai_refine_chapter(
     } else {
         0.15
     };
-    let out = chat_completion_with_meta(
+    let out = chat_completion_stream_with_progress(
         &state.storage,
         &settings.ai_base_url,
         &settings.ai_api_key,
@@ -2145,7 +2330,9 @@ pub async fn ai_refine_chapter(
         temp,
         settings.ai_daily_call_limit,
         true,
-        AI_COMPLETION_TIMEOUT_SECS,
+        AI_STREAM_IDLE_TIMEOUT_SECS,
+        AI_STREAM_TOTAL_TIMEOUT_SECS,
+        |_| {},
     )
     .await?;
 
@@ -2253,19 +2440,24 @@ pub async fn ai_recommend_books(
         },
     ];
 
-    let (reply, usage) = chat_completion(
+    let out = chat_completion_stream_with_progress(
         &state.storage,
         &settings.ai_base_url,
         &settings.ai_api_key,
         &settings.proxy_url,
         &settings.ai_model,
         messages,
-        1200,
+        2048,
         settings.ai_temperature,
         settings.ai_daily_call_limit,
         true,
+        AI_STREAM_IDLE_TIMEOUT_SECS,
+        AI_STREAM_TOTAL_TIMEOUT_SECS,
+        |_| {},
     )
     .await?;
+    let reply = out.text;
+    let usage = out.usage;
 
     let slice = extract_json_block(&reply);
     let raw_list: Vec<AiBookRecommendation> =
@@ -2310,7 +2502,10 @@ mod tests {
 
     #[cfg(desktop)]
     use super::normalize_global_shortcut;
-    use super::{sanitize_import_filename, sanitize_scroll_ratio, validate_regex_pattern};
+    use super::{
+        sanitize_font_filename, sanitize_import_filename, sanitize_scroll_ratio,
+        validate_font_magic, validate_regex_pattern,
+    };
     use crate::models::AppSettings;
 
     #[cfg(desktop)]
@@ -2478,5 +2673,25 @@ mod tests {
         let cut_dot_name = format!("{}. .z.txt", "c".repeat(78));
         let (stem3, _) = sanitize_import_filename(&cut_dot_name).unwrap();
         assert_eq!(stem3, "c".repeat(78));
+    }
+
+    #[test]
+    fn custom_font_validation_checks_extension_and_magic_header() {
+        assert_eq!(
+            sanitize_font_filename("LXGWWenKai-Regular.ttf").unwrap(),
+            ("LXGWWenKai-Regular".to_string(), "ttf".to_string())
+        );
+        assert_eq!(
+            sanitize_font_filename("my_font.WOFF2").unwrap(),
+            ("my_font".to_string(), "woff2".to_string())
+        );
+        assert!(sanitize_font_filename("malware.exe").is_err());
+        assert!(sanitize_font_filename("noext").is_err());
+
+        assert!(validate_font_magic("ttf", &[0x00, 0x01, 0x00, 0x00, 0x00]).is_ok());
+        assert!(validate_font_magic("otf", b"OTTO\x00\x00").is_ok());
+        assert!(validate_font_magic("woff2", b"wOF2\x00\x00").is_ok());
+        assert!(validate_font_magic("ttf", b"<html>not a font</html>").is_err());
+        assert!(validate_font_magic("woff2", b"bad").is_err());
     }
 }

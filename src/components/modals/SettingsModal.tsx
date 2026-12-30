@@ -19,6 +19,7 @@ import { useReaderStore } from '../../store/useReaderStore';
 import { IDE_BLEND_PRESETS, hexToRgba, normalizeHexColor } from '../../themes/ideThemes';
 import { AppSettings, AutoPageMode, CleanRule, PrefixStyle } from '../../types/reader';
 import { computeAutoPageSchedule, describeAutoReadMode } from '../../utils/autoRead';
+import { resolveDesktopPadding } from '../../mobile/mobileFonts';
 import {
   eventToHotkeyString,
   formatHotkeyLabel,
@@ -168,6 +169,10 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
   } = useReaderStore();
 
   const [tab, setTab] = useState<'blend' | 'font' | 'autoread' | 'hotkeys' | 'cleaner' | 'window'>('blend');
+  const desktopPadding = resolveDesktopPadding(settings);
+  const [syncDesktopPadding, setSyncDesktopPadding] = useState(
+    () => desktopPadding.left === desktopPadding.right,
+  );
   const [newRuleName, setNewRuleName] = useState('');
   const [newRulePattern, setNewRulePattern] = useState('');
   const [newRuleRegex, setNewRuleRegex] = useState(false);
@@ -581,26 +586,79 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                 step={1}
                 onChange={(v) => void updateSettings({ paragraphGap: v })}
               />
-              <div className="grid grid-cols-2 gap-3">
-                <RangeRow
-                  label="左右边距"
-                  value={settings.paddingX}
-                  suffix="px"
-                  min={4}
-                  max={36}
-                  step={2}
-                  onChange={(v) => void updateSettings({ paddingX: v })}
-                />
-                <RangeRow
-                  label="上下边距"
-                  value={settings.paddingY}
-                  suffix="px"
-                  min={2}
-                  max={28}
-                  step={2}
-                  onChange={(v) => void updateSettings({ paddingY: v })}
-                />
+              <div className="space-y-2.5 p-2.5 rounded border" style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-editor)' }}>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium">左右边距（支持独立控制）</span>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer select-none" style={{ color: 'var(--fg-secondary)' }}>
+                    <input
+                      type="checkbox"
+                      checked={syncDesktopPadding}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setSyncDesktopPadding(next);
+                        if (next && desktopPadding.left !== desktopPadding.right) {
+                          const avg = Math.round((desktopPadding.left + desktopPadding.right) / 2);
+                          void updateSettings({
+                            paddingX: avg,
+                            paddingLeft: avg,
+                            paddingRight: avg,
+                          });
+                        }
+                      }}
+                    />
+                    <span>左右同步</span>
+                  </label>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <RangeRow
+                    label="左边距"
+                    value={desktopPadding.left}
+                    suffix="px"
+                    min={0}
+                    max={64}
+                    step={1}
+                    onChange={(v) => {
+                      if (syncDesktopPadding) {
+                        void updateSettings({ paddingX: v, paddingLeft: v, paddingRight: v });
+                      } else {
+                        void updateSettings({
+                          paddingX: Math.round((v + desktopPadding.right) / 2),
+                          paddingLeft: v,
+                          paddingRight: desktopPadding.right,
+                        });
+                      }
+                    }}
+                  />
+                  <RangeRow
+                    label="右边距"
+                    value={desktopPadding.right}
+                    suffix="px"
+                    min={0}
+                    max={64}
+                    step={1}
+                    onChange={(v) => {
+                      if (syncDesktopPadding) {
+                        void updateSettings({ paddingX: v, paddingLeft: v, paddingRight: v });
+                      } else {
+                        void updateSettings({
+                          paddingX: Math.round((desktopPadding.left + v) / 2),
+                          paddingLeft: desktopPadding.left,
+                          paddingRight: v,
+                        });
+                      }
+                    }}
+                  />
+                </div>
               </div>
+              <RangeRow
+                label="上下边距"
+                value={settings.paddingY}
+                suffix="px"
+                min={2}
+                max={28}
+                step={2}
+                onChange={(v) => void updateSettings({ paddingY: v })}
+              />
 
               <div className="grid grid-cols-2 gap-2">
                 <ToggleRow

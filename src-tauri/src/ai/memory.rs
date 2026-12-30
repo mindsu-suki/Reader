@@ -5,8 +5,9 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use crate::ai::client::{
-    chat_completion, chat_completion_stream_with_effort, extract_json_block, truncate_chars,
-    AI_REASONING_EFFORT_COMPLEX, AI_STREAM_IDLE_TIMEOUT_SECS, AI_STREAM_TOTAL_TIMEOUT_SECS,
+    chat_completion_stream_with_effort, chat_completion_stream_with_progress, extract_json_block,
+    truncate_chars, AI_REASONING_EFFORT_COMPLEX, AI_STREAM_IDLE_TIMEOUT_SECS,
+    AI_STREAM_TOTAL_TIMEOUT_SECS,
 };
 use crate::ai::rag::load_local_chapter;
 use crate::models::{
@@ -940,24 +941,27 @@ pub async fn recap_recent_chapters(
         },
     ];
 
-    let (reply, usage) = chat_completion(
+    let out = chat_completion_stream_with_progress(
         storage,
         &settings.ai_base_url,
         &settings.ai_api_key,
         &settings.proxy_url,
         &settings.ai_model,
         messages,
-        1200,
+        2048,
         settings.ai_temperature,
         settings.ai_daily_call_limit,
         true,
+        AI_STREAM_IDLE_TIMEOUT_SECS,
+        AI_STREAM_TOTAL_TIMEOUT_SECS,
+        |_| {},
     )
     .await?;
 
     Ok(AiTextResult {
-        content: reply,
+        content: out.text,
         from_cache: false,
-        usage,
+        usage: out.usage,
     })
 }
 

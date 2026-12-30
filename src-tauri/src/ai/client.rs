@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
@@ -20,8 +20,56 @@ pub const AI_STREAM_IDLE_TIMEOUT_SECS: u64 = 90;
 pub const AI_STREAM_TOTAL_TIMEOUT_SECS: u64 = 300;
 pub const AI_REASONING_EFFORT_DEFAULT: &str = "high";
 pub const AI_REASONING_EFFORT_COMPLEX: &str = "xhigh";
+pub const AI_STREAM_CANCELLED_ERR: &str = "已停止生成";
 const MAX_AI_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CLIENT_CACHE_ENTRIES: usize = 12;
+
+#[derive(Debug, Clone)]
+pub struct StreamCancelHandle {
+    tx: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl StreamCancelHandle {
+    pub fn new() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        Self { tx: Arc::new(tx) }
+    }
+
+    pub fn cancel(&self) {
+        self.tx.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+}
+
+impl Default for StreamCancelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+async fn wait_for_cancel(cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match cancel_rx {
+        Some(rx) => {
+            if *rx.borrow() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ChatCompletionOutput {
@@ -876,7 +924,7 @@ pub async fn chat_completion_with_meta(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn chat_completion_stream_with_effort<F>(
+pub async fn chat_completion_stream_with_effort_and_cancel<F>(
     storage: &Storage,
     base_url: &str,
     api_key: &str,
@@ -890,11 +938,17 @@ pub async fn chat_completion_stream_with_effort<F>(
     reasoning_effort: Option<&str>,
     idle_timeout_secs: u64,
     total_timeout_secs: u64,
+    cancel_handle: Option<StreamCancelHandle>,
     mut on_delta: F,
 ) -> Result<ChatCompletionOutput, String>
 where
     F: FnMut(&str, usize),
 {
+    let mut cancel_rx = cancel_handle.as_ref().map(|h| h.subscribe());
+    if cancel_handle.as_ref().is_some_and(|h| h.is_cancelled()) {
+        return Err(AI_STREAM_CANCELLED_ERR.to_string());
+    }
+
     let normalized = normalize_ai_base_url(base_url)?;
     let key = validate_api_key(&normalized, api_key)?;
     let model_trimmed = model.trim();
@@ -947,6 +1001,9 @@ where
 
     let mut chosen_resp: Option<reqwest::Response> = None;
     for (attempt_idx, effort) in effort_chain.iter().enumerate() {
+        if cancel_handle.as_ref().is_some_and(|h| h.is_cancelled()) {
+            return Err(AI_STREAM_CANCELLED_ERR.to_string());
+        }
         let payload = build_chat_payload(
             model_trimmed,
             &messages,
@@ -969,12 +1026,18 @@ where
             ));
         }
         let send_wait = idle_budget.min(remaining_total);
-        let resp = tokio::time::timeout(send_wait, req.send())
-            .await
-            .map_err(|_| {
-                format!("AI 流式请求首包响应超时（{idle_secs} 秒），请检查 AI 网关或网络后重试")
-            })?
-            .map_err(|e| friendly_send_error(e, &key))?;
+        let resp = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                return Err(AI_STREAM_CANCELLED_ERR.to_string());
+            }
+            res = tokio::time::timeout(send_wait, req.send()) => {
+                res.map_err(|_| {
+                    format!("AI 流式请求首包响应超时（{idle_secs} 秒），请检查 AI 网关或网络后重试")
+                })?
+                .map_err(|e| friendly_send_error(e, &key))?
+            }
+        };
 
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
@@ -1032,6 +1095,9 @@ where
     let mut acc = SseStreamAccumulator::new();
     let mut total_bytes = 0usize;
     loop {
+        if cancel_handle.as_ref().is_some_and(|h| h.is_cancelled()) {
+            return Err(AI_STREAM_CANCELLED_ERR.to_string());
+        }
         let remaining_total = deadline.saturating_duration_since(Instant::now());
         if remaining_total.is_zero() {
             return Err(format!(
@@ -1039,25 +1105,31 @@ where
             ));
         }
         let wait = idle_budget.min(remaining_total);
-        let next_chunk = tokio::time::timeout(wait, resp.chunk())
-            .await
-            .map_err(|_| {
-                if remaining_total <= idle_budget {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                return Err(AI_STREAM_CANCELLED_ERR.to_string());
+            }
+            res = tokio::time::timeout(wait, resp.chunk()) => {
+                res.map_err(|_| {
+                    if remaining_total <= idle_budget {
+                        format!(
+                            "AI 流式请求超过总时长限制（{total_secs} 秒），请缩小批次或稍后重试"
+                        )
+                    } else {
+                        format!(
+                            "AI 流式响应中断（连续 {idle_secs} 秒无新数据），请检查 AI 网关或网络后重试"
+                        )
+                    }
+                })?
+                .map_err(|e| {
                     format!(
-                        "AI 流式请求超过总时长限制（{total_secs} 秒），请缩小批次或稍后重试"
+                        "读取 AI 流式响应失败: {}",
+                        redact_text(&e.to_string(), &key, 180)
                     )
-                } else {
-                    format!(
-                        "AI 流式响应中断（连续 {idle_secs} 秒无新数据），请检查 AI 网关或网络后重试"
-                    )
-                }
-            })?
-            .map_err(|e| {
-                format!(
-                    "读取 AI 流式响应失败: {}",
-                    redact_text(&e.to_string(), &key, 180)
-                )
-            })?;
+                })?
+            }
+        };
 
         let Some(chunk) = next_chunk else {
             break;
@@ -1094,6 +1166,46 @@ where
         acc.completion_tokens,
         count_against_limit,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn chat_completion_stream_with_effort<F>(
+    storage: &Storage,
+    base_url: &str,
+    api_key: &str,
+    proxy_url: &str,
+    model: &str,
+    messages: Vec<AiChatTurn>,
+    max_tokens: u32,
+    temperature: f32,
+    daily_call_limit: u32,
+    count_against_limit: bool,
+    reasoning_effort: Option<&str>,
+    idle_timeout_secs: u64,
+    total_timeout_secs: u64,
+    on_delta: F,
+) -> Result<ChatCompletionOutput, String>
+where
+    F: FnMut(&str, usize),
+{
+    chat_completion_stream_with_effort_and_cancel(
+        storage,
+        base_url,
+        api_key,
+        proxy_url,
+        model,
+        messages,
+        max_tokens,
+        temperature,
+        daily_call_limit,
+        count_against_limit,
+        reasoning_effort,
+        idle_timeout_secs,
+        total_timeout_secs,
+        None,
+        on_delta,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1413,5 +1525,26 @@ mod tests {
             400,
             "context_length_exceeded"
         ));
+    }
+
+    #[tokio::test]
+    async fn stream_cancel_handle_signals_before_and_during_wait() {
+        let h1 = StreamCancelHandle::new();
+        assert!(!h1.is_cancelled());
+        h1.cancel();
+        assert!(h1.is_cancelled());
+        let mut rx1 = Some(h1.subscribe());
+        wait_for_cancel(&mut rx1).await;
+
+        let h2 = StreamCancelHandle::new();
+        let mut rx2 = Some(h2.subscribe());
+        let h2_clone = h2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            h2_clone.cancel();
+        });
+        tokio::time::timeout(Duration::from_secs(1), wait_for_cancel(&mut rx2))
+            .await
+            .expect("wait_for_cancel should resolve promptly");
     }
 }

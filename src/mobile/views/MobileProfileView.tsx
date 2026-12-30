@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   Filter,
+  Link2,
   Loader2,
   Plus,
   RefreshCw,
@@ -18,6 +19,8 @@ import {
   Sparkles,
   Timer,
   Trash2,
+  Type,
+  Unlink2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -50,6 +53,8 @@ import {
   getAppChromeColors,
   getMobileTheme,
 } from '../mobileThemes';
+import { resolveMobilePadding } from '../mobileFonts';
+import { MobileFontPicker } from '../components/MobileFontPicker';
 import { MobileSheet } from '../components/MobileSheet';
 
 export interface MobileProfileViewProps {
@@ -176,6 +181,13 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
   const [activeSubPage, setActiveSubPage] = useState<ProfileSubPage | null>(null);
   const [subPageEntered, setSubPageEntered] = useState(false);
   const [pixelRefreshOpen, setPixelRefreshOpen] = useState(false);
+  const profileMobilePadding = useMemo(
+    () => resolveMobilePadding(settings),
+    [settings.mobilePaddingX, settings.mobilePaddingLeft, settings.mobilePaddingRight],
+  );
+  const [syncProfilePadding, setSyncProfilePadding] = useState(
+    () => profileMobilePadding.left === profileMobilePadding.right,
+  );
 
   // AI settings drafts
   const [aiBaseUrlDraft, setAiBaseUrlDraft] = useState(settings.aiBaseUrl);
@@ -979,7 +991,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                     className="text-[10.5px] font-mono font-semibold px-1.5 py-0.5 rounded-full shrink-0"
                     style={{ backgroundColor: c.input, color: c.secondary }}
                   >
-                    v4.4.3
+                    v4.5.0
                   </span>
                 </div>
                 <p className="text-[12px] mt-0.5 truncate" style={{ color: c.muted }}>
@@ -1134,7 +1146,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
           <span className="truncate font-mono min-w-0" title={dataDir}>
             {dataDir ? `数据目录：${dataDir}` : '本地存储已就绪'}
           </span>
-          <span className="shrink-0 font-mono whitespace-nowrap">v4.4.3</span>
+          <span className="shrink-0 font-mono whitespace-nowrap">v4.5.0</span>
         </footer>
       </div>
 
@@ -2022,18 +2034,105 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                     }
                   />
 
-                  <MobileRangeRow
-                    label="左右页边距"
-                    value={settings.mobilePaddingX}
-                    suffix="px"
-                    min={12}
-                    max={32}
-                    step={2}
-                    accent={c.accent}
-                    labelColor={c.secondary}
-                    valueColor={c.text}
-                    onChange={(v) => void updateSettings({ mobilePaddingX: v }, { debounce: true })}
-                  />
+                  <div
+                    className="rounded-xl border p-3 space-y-3"
+                    style={{ backgroundColor: c.input, borderColor: c.border }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12.5px] font-medium" style={{ color: c.secondary }}>
+                        左右屏幕边距
+                      </span>
+                      <button
+                        type="button"
+                        aria-pressed={syncProfilePadding}
+                        onClick={() => {
+                          const next = !syncProfilePadding;
+                          setSyncProfilePadding(next);
+                          if (next && profileMobilePadding.left !== profileMobilePadding.right) {
+                            const avg = Math.round(
+                              (profileMobilePadding.left + profileMobilePadding.right) / 2,
+                            );
+                            void updateSettings({
+                              mobilePaddingX: avg,
+                              mobilePaddingLeft: avg,
+                              mobilePaddingRight: avg,
+                            });
+                          }
+                        }}
+                        className="min-h-[30px] px-2.5 rounded-full text-[11px] font-medium border inline-flex items-center gap-1 active:opacity-75"
+                        style={{
+                          backgroundColor: syncProfilePadding ? c.accent : c.card,
+                          borderColor: syncProfilePadding ? c.accent : c.border,
+                          color: syncProfilePadding ? '#FFFFFF' : c.secondary,
+                        }}
+                      >
+                        {syncProfilePadding ? (
+                          <Link2 className="w-3 h-3 shrink-0" />
+                        ) : (
+                          <Unlink2 className="w-3 h-3 shrink-0" />
+                        )}
+                        <span>{syncProfilePadding ? '左右同步' : '独立调节'}</span>
+                      </button>
+                    </div>
+
+                    <MobileRangeRow
+                      label="左边距"
+                      value={profileMobilePadding.left}
+                      suffix="px"
+                      min={0}
+                      max={48}
+                      step={1}
+                      accent={c.accent}
+                      labelColor={c.secondary}
+                      valueColor={c.text}
+                      onChange={(v) => {
+                        if (syncProfilePadding) {
+                          void updateSettings(
+                            { mobilePaddingX: v, mobilePaddingLeft: v, mobilePaddingRight: v },
+                            { debounce: true },
+                          );
+                        } else {
+                          void updateSettings(
+                            {
+                              mobilePaddingX: Math.round((v + profileMobilePadding.right) / 2),
+                              mobilePaddingLeft: v,
+                              mobilePaddingRight: profileMobilePadding.right,
+                            },
+                            { debounce: true },
+                          );
+                        }
+                      }}
+                    />
+
+                    <MobileRangeRow
+                      label="右边距"
+                      value={profileMobilePadding.right}
+                      suffix="px"
+                      min={0}
+                      max={48}
+                      step={1}
+                      accent={c.accent}
+                      labelColor={c.secondary}
+                      valueColor={c.text}
+                      onChange={(v) => {
+                        if (syncProfilePadding) {
+                          void updateSettings(
+                            { mobilePaddingX: v, mobilePaddingLeft: v, mobilePaddingRight: v },
+                            { debounce: true },
+                          );
+                        } else {
+                          void updateSettings(
+                            {
+                              mobilePaddingX: Math.round((profileMobilePadding.left + v) / 2),
+                              mobilePaddingLeft: profileMobilePadding.left,
+                              mobilePaddingRight: v,
+                            },
+                            { debounce: true },
+                          );
+                        }
+                      }}
+                    />
+                  </div>
 
                   <div className="divide-y border-t" style={{ borderColor: c.border }}>
                     <MobileToggleRow
@@ -2055,6 +2154,25 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                       onChange={(v) => void updateSettings({ mobileKeepScreenOn: v })}
                     />
                   </div>
+                </section>
+
+                <section
+                  className="rounded-2xl border p-4 space-y-3"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
+                >
+                  <div className="flex items-center gap-2">
+                    <Type className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
+                    <h3 className="text-[15px] font-bold">阅读字体与字重</h3>
+                  </div>
+                  <MobileFontPicker
+                    accentColor={c.accent}
+                    surfaceBg={c.card}
+                    subtleCardBg={c.input}
+                    subtleBtnBg={c.input}
+                    borderColor={c.border}
+                    textColor={c.text}
+                    secondaryColor={c.secondary}
+                  />
                 </section>
               </>
             )}

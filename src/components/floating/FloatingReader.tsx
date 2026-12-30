@@ -3,6 +3,7 @@ import { Loader2, RefreshCw } from 'lucide-react';
 import { api, isMobileRuntime } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { computeAutoPageSchedule } from '../../utils/autoRead';
+import { resolveDesktopPadding } from '../../mobile/mobileFonts';
 import {
   computeContainerBottomClip,
   computeContainerPageDown,
@@ -106,6 +107,7 @@ export const FloatingReader: React.FC<{
 
   const activeBook = books.find((b) => b.id === activeBookId) ?? null;
 
+  const desktopPadding = resolveDesktopPadding(settings);
   const firstLoadedIdx = loadedChapters[0]?.chapterIndex ?? 0;
   const lastLoadedIdx = loadedChapters[loadedChapters.length - 1]?.chapterIndex ?? 0;
   const hasMoreNext = chapters.length > 0 && lastLoadedIdx + 1 < chapters.length;
@@ -806,7 +808,7 @@ export const FloatingReader: React.FC<{
           fontSize: `${settings.fontSize}px`,
           lineHeight: settings.lineHeight,
           letterSpacing: `${settings.letterSpacing}px`,
-          padding: `${settings.paddingY}px ${settings.paddingX}px`,
+          padding: `${settings.paddingY}px ${desktopPadding.right}px ${settings.paddingY}px ${desktopPadding.left}px`,
           boxSizing: 'border-box',
           userSelect: 'none',
           WebkitUserSelect: 'none',

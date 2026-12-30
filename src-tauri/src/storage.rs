@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::crawler::presets::builtin_presets;
 use crate::models::{
     AiUsageStats, AppSettings, BookAiMemory, BookKind, BookMemoryIndex, BookMeta, BookSource,
-    ChapterContent, ChapterMeta,
+    ChapterContent, ChapterMeta, CustomFontMeta,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -40,6 +40,29 @@ pub fn validate_book_id(book_id: &str) -> Result<(), String> {
         return Err("无效的 book_id".to_string());
     }
     Ok(())
+}
+
+pub fn validate_font_id(font_id: &str) -> Result<(), String> {
+    if font_id.is_empty()
+        || font_id.len() > 64
+        || !font_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("无效的字体 ID".to_string());
+    }
+    Ok(())
+}
+
+fn is_safe_font_filename(filename: &str) -> bool {
+    !filename.is_empty()
+        && filename.len() <= 128
+        && !filename.contains('/')
+        && !filename.contains('\\')
+        && !filename.contains("..")
+        && filename
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
 }
 
 pub fn stable_id(input: &str) -> String {
@@ -196,6 +219,102 @@ impl Storage {
         let dir = self.root.join("exports");
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    pub fn fonts_dir(&self) -> PathBuf {
+        let dir = self.root.join("fonts");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn fonts_index_path(&self) -> PathBuf {
+        self.fonts_dir().join("fonts.json")
+    }
+
+    fn load_custom_fonts_unlocked(&self) -> Vec<CustomFontMeta> {
+        let dir = self.fonts_dir();
+        let path = dir.join("fonts.json");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let Ok(list) = serde_json::from_str::<Vec<CustomFontMeta>>(&raw) else {
+            return Vec::new();
+        };
+        list.into_iter()
+            .filter(|f| {
+                validate_font_id(&f.id).is_ok()
+                    && is_safe_font_filename(&f.filename)
+                    && dir.join(&f.filename).is_file()
+            })
+            .collect()
+    }
+
+    pub fn list_custom_fonts(&self) -> Vec<CustomFontMeta> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_custom_fonts_unlocked()
+    }
+
+    pub fn save_custom_font(
+        &self,
+        meta: CustomFontMeta,
+        bytes: &[u8],
+    ) -> Result<CustomFontMeta, String> {
+        validate_font_id(&meta.id)?;
+        if !is_safe_font_filename(&meta.filename) {
+            return Err("无效的字体文件名".to_string());
+        }
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = self.fonts_dir();
+        let font_path = dir.join(&meta.filename);
+        write_bytes_atomic(&font_path, bytes)?;
+        let mut list = self.load_custom_fonts_unlocked();
+        if let Some(existing) = list.iter_mut().find(|f| f.id == meta.id) {
+            *existing = meta.clone();
+        } else {
+            list.push(meta.clone());
+        }
+        Self::write_json_atomic_unlocked(&self.fonts_index_path(), &list, true)?;
+        Ok(meta)
+    }
+
+    pub fn read_custom_font_bytes(&self, font_id: &str) -> Result<Vec<u8>, String> {
+        validate_font_id(font_id)?;
+        let filename = {
+            let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.load_custom_fonts_unlocked()
+                .into_iter()
+                .find(|f| f.id == font_id)
+                .map(|f| f.filename)
+                .ok_or_else(|| "未找到该自定义字体".to_string())?
+        };
+        if !is_safe_font_filename(&filename) {
+            return Err("无效的字体文件名".to_string());
+        }
+        let path = self.fonts_dir().join(filename);
+        fs::read(&path).map_err(|e| format!("读取字体文件失败: {e}"))
+    }
+
+    pub fn delete_custom_font(&self, font_id: &str) -> Result<(), String> {
+        validate_font_id(font_id)?;
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = self.fonts_dir();
+        let mut list = self.load_custom_fonts_unlocked();
+        let mut removed_filenames = Vec::new();
+        list.retain(|f| {
+            if f.id == font_id {
+                removed_filenames.push(f.filename.clone());
+                false
+            } else {
+                true
+            }
+        });
+        Self::write_json_atomic_unlocked(&self.fonts_index_path(), &list, true)?;
+        for fname in removed_filenames {
+            if is_safe_font_filename(&fname) {
+                let _ = fs::remove_file(dir.join(fname));
+            }
+        }
+        Ok(())
     }
 
     pub fn data_dir_string(&self) -> String {

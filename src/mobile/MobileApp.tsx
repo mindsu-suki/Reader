@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { BookOpen, Compass, Database, User } from 'lucide-react';
+import { BookOpen, Compass, Database, Headphones, Loader2, Pause, Play, Square, User } from 'lucide-react';
 import { useReaderStore } from '../store/useReaderStore';
+import { ttsController } from '../tts/ttsController';
+import { isTtsActive, useTtsStore } from '../tts/useTtsStore';
 import { getAppChromeColors, getMobileTheme } from './mobileThemes';
 import { MobileReaderView } from './reader/MobileReaderView';
 import { MobileBookshelfView } from './views/MobileBookshelfView';
@@ -37,6 +39,12 @@ export const MobileApp: React.FC = () => {
 
   const theme = getMobileTheme(settings.mobileThemeId);
   const chrome = getAppChromeColors(theme.isDark);
+  const ttsStatus = useTtsStore((s) => s.status);
+  const ttsBookId = useTtsStore((s) => s.bookId);
+  const ttsBookTitle = useTtsStore((s) => s.bookTitle);
+  const ttsSegmentIndex = useTtsStore((s) => s.segmentIndex);
+  const ttsSegmentCount = useTtsStore((s) => s.segmentCount);
+  const ttsActive = isTtsActive(ttsStatus);
 
   useEffect(() => {
     void init(false);
@@ -103,6 +111,7 @@ export const MobileApp: React.FC = () => {
     if (now - lastBackExitAtRef.current < 2000) {
       lastBackExitAtRef.current = 0;
       st.flushPendingProgress();
+      ttsController.stop();
       return false;
     }
     lastBackExitAtRef.current = now;
@@ -261,6 +270,69 @@ export const MobileApp: React.FC = () => {
               />
             )}
           </div>
+
+          {ttsActive && (
+            <div
+              className="fixed inset-x-3 z-40"
+              style={{ bottom: 'calc(4.1rem + env(safe-area-inset-bottom, 0px))' }}
+            >
+              <div
+                className="h-11 pl-3 pr-1.5 rounded-full border shadow-lg flex items-center gap-2"
+                style={{
+                  backgroundColor: chrome.card,
+                  borderColor: chrome.border,
+                  color: chrome.text,
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetBookId = ttsBookId ?? useReaderStore.getState().activeBookId;
+                    if (targetBookId) {
+                      enterReader(targetBookId);
+                    }
+                  }}
+                  className="flex-1 min-w-0 flex items-center gap-2 text-left active:opacity-75"
+                >
+                  {ttsStatus === 'loading' ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" style={{ color: chrome.accent }} />
+                  ) : (
+                    <Headphones className="w-4 h-4 shrink-0" style={{ color: chrome.accent }} />
+                  )}
+                  <span className="truncate text-xs font-medium">
+                    {ttsBookTitle || '正在听书'}
+                  </span>
+                  {ttsSegmentCount > 0 && (
+                    <span className="text-[11px] tabular-nums shrink-0" style={{ color: chrome.secondary }}>
+                      {ttsSegmentIndex + 1}/{ttsSegmentCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => ttsController.toggle()}
+                  aria-label={ttsStatus === 'paused' ? '继续朗读' : '暂停朗读'}
+                  className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 active:opacity-75"
+                  style={{ backgroundColor: chrome.accent, color: '#FFFFFF' }}
+                >
+                  {ttsStatus === 'paused' ? (
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                  ) : (
+                    <Pause className="w-3.5 h-3.5 fill-current" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => ttsController.stop()}
+                  aria-label="停止听书"
+                  className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 active:opacity-70"
+                  style={{ color: chrome.secondary }}
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                </button>
+              </div>
+            </div>
+          )}
 
           <nav
             className="fixed bottom-0 inset-x-0 z-40 border-t grid grid-cols-4 safe-pb shadow-sm"

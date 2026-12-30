@@ -33,6 +33,7 @@ import {
   ChapterContent,
   ChapterMemoryEntry,
   ChapterMeta,
+  CustomFontMeta,
   LegadoShelfItem,
   RagCitation,
   RuleTestPreview,
@@ -69,6 +70,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   paragraphGap: 6,
   paddingX: 14,
   paddingY: 10,
+  paddingLeft: null,
+  paddingRight: null,
   textIndent: false,
   showBorder: false,
   showChapterTitle: true,
@@ -102,6 +105,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   mobileLineHeight: 1.85,
   mobileParagraphGap: 14,
   mobilePaddingX: 20,
+  mobilePaddingLeft: null,
+  mobilePaddingRight: null,
+  mobileFontFamily: 'serif',
+  mobileFontWeight: 400,
   mobileBrightness: 1.0,
   mobileKeepScreenOn: true,
   mobileSkipFirstIndent: false,
@@ -539,6 +546,32 @@ export const api = {
     return invoke<BookMeta>('import_local_book_bytes', bytes, {
       headers: { 'x-file-name': encodeURIComponent(filename) },
     });
+  },
+
+  async importCustomFontBytes(filename: string, bytes: Uint8Array): Promise<CustomFontMeta> {
+    if (!isTauriRuntime()) {
+      throw new Error('浏览器预览模式不支持导入本地字体，请在客户端使用。');
+    }
+    return invoke<CustomFontMeta>('import_custom_font_bytes', bytes, {
+      headers: { 'x-file-name': encodeURIComponent(filename) },
+    });
+  },
+
+  async listCustomFonts(): Promise<CustomFontMeta[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<CustomFontMeta[]>('list_custom_fonts');
+  },
+
+  async readCustomFontBytes(fontId: string): Promise<ArrayBuffer> {
+    if (!isTauriRuntime()) {
+      throw new Error('浏览器预览模式不支持读取自定义字体');
+    }
+    return invoke<ArrayBuffer>('read_custom_font_bytes', { fontId });
+  },
+
+  async deleteCustomFont(fontId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke<void>('delete_custom_font', { fontId });
   },
 
   async addOnlineBook(payload: {
@@ -1050,6 +1083,11 @@ export const api = {
       history,
       ...(streamId ? { streamId } : {}),
     });
+  },
+
+  async aiCancelAskStream(streamId: string): Promise<boolean> {
+    if (!isTauriRuntime() || !streamId.trim()) return false;
+    return invoke<boolean>('ai_cancel_ask_stream', { streamId });
   },
 
   async aiSummarizeChapter(

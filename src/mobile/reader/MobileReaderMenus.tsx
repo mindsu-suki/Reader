@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Database,
+  Link2,
   List,
   Loader2,
   Moon,
@@ -18,22 +19,34 @@ import {
   Sun,
   SunDim,
   Timer,
+  Type,
+  Unlink2,
   X,
+  Headphones,
 } from 'lucide-react';
 import { useReaderStore } from '../../store/useReaderStore';
 import { api, isTauriRuntime } from '../../services/api';
-import { AutoPageMode, MobilePageTurnMode, TextSearchHit } from '../../types/reader';
+import { AutoPageMode, CustomFontMeta, MobilePageTurnMode, TextSearchHit } from '../../types/reader';
 import { isAiConfigured } from '../../utils/aiHelpers';
 import { computeAutoPageSchedule, describeAutoReadMode } from '../../utils/autoRead';
+import { MobileTtsSheet } from './MobileTtsSheet';
+import { isTtsActive, useTtsStore } from '../../tts/useTtsStore';
 import {
   BURN_IN_PRESETS,
   describeBurnInProtection,
   getBurnInPresetPatch,
 } from '../../utils/burnInProtection';
 import { MOBILE_READING_THEMES, MobileReadingTheme } from '../mobileThemes';
+import {
+  MOBILE_FONT_WEIGHT_OPTIONS,
+  getMobileFontDisplayName,
+  resolveMobileFontWeight,
+  resolveMobilePadding,
+} from '../mobileFonts';
+import { MobileFontPicker } from '../components/MobileFontPicker';
 import { MobileSheet } from '../components/MobileSheet';
 
-export type ReaderOverlayKind = null | 'settings' | 'autoread' | 'search' | 'ai' | 'oled';
+export type ReaderOverlayKind = null | 'settings' | 'autoread' | 'search' | 'ai' | 'oled' | 'tts' | 'fonts';
 
 export interface MobileReaderMenusProps {
   visible: boolean;
@@ -293,6 +306,84 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
       window.removeEventListener('pointercancel', onWindowCancel);
     };
   }, [isScrubbing]);
+
+  const ttsActive = useTtsStore((st) => isTtsActive(st.status));
+  const mobilePadding = useMemo(
+    () => resolveMobilePadding(settings),
+    [settings.mobilePaddingX, settings.mobilePaddingLeft, settings.mobilePaddingRight],
+  );
+  const [syncSidePadding, setSyncSidePadding] = useState(
+    () => mobilePadding.left === mobilePadding.right,
+  );
+  const [customFontsList, setCustomFontsList] = useState<CustomFontMeta[]>([]);
+
+  useEffect(() => {
+    if (activeOverlay !== 'settings' && activeOverlay !== 'fonts') return;
+    if (!isTauriRuntime()) return;
+    let alive = true;
+    void api
+      .listCustomFonts()
+      .then((list) => {
+        if (alive) setCustomFontsList(list);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [activeOverlay]);
+
+  const currentFontLabel = useMemo(
+    () => getMobileFontDisplayName(settings.mobileFontFamily, customFontsList),
+    [settings.mobileFontFamily, customFontsList],
+  );
+  const currentWeightLabel = useMemo(() => {
+    const w = resolveMobileFontWeight(settings.mobileFontWeight);
+    return MOBILE_FONT_WEIGHT_OPTIONS.find((o) => o.value === w)?.label ?? '标准';
+  }, [settings.mobileFontWeight]);
+
+  const handleMobileLeftPaddingChange = (nextLeft: number) => {
+    if (syncSidePadding) {
+      void updateSettings(
+        {
+          mobilePaddingX: nextLeft,
+          mobilePaddingLeft: nextLeft,
+          mobilePaddingRight: nextLeft,
+        },
+        { debounce: true },
+      );
+    } else {
+      void updateSettings(
+        {
+          mobilePaddingX: Math.round((nextLeft + mobilePadding.right) / 2),
+          mobilePaddingLeft: nextLeft,
+          mobilePaddingRight: mobilePadding.right,
+        },
+        { debounce: true },
+      );
+    }
+  };
+
+  const handleMobileRightPaddingChange = (nextRight: number) => {
+    if (syncSidePadding) {
+      void updateSettings(
+        {
+          mobilePaddingX: nextRight,
+          mobilePaddingLeft: nextRight,
+          mobilePaddingRight: nextRight,
+        },
+        { debounce: true },
+      );
+    } else {
+      void updateSettings(
+        {
+          mobilePaddingX: Math.round((mobilePadding.left + nextRight) / 2),
+          mobilePaddingLeft: mobilePadding.left,
+          mobilePaddingRight: nextRight,
+        },
+        { debounce: true },
+      );
+    }
+  };
 
   const handleToggleDayNight = () => {
     if (theme.isDark) {
@@ -627,15 +718,15 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
           </button>
         </div>
 
-        {/* 5-Button Navigation Dock */}
-        <nav className="grid grid-cols-5 px-1 pb-1">
+        {/* 6-Button Navigation Dock */}
+        <nav className="grid grid-cols-6 px-1 pb-1">
           <button
             type="button"
             onClick={onOpenToc}
             className="min-h-[52px] flex flex-col items-center justify-center gap-1 rounded-xl active:opacity-65 transition-opacity"
           >
             <List className="w-5 h-5" />
-            <span className="text-[11px] leading-none">目录</span>
+            <span className="text-[11px] leading-none whitespace-nowrap">目录</span>
           </button>
 
           <button
@@ -656,7 +747,28 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
                 />
               )}
             </span>
-            <span className="text-[11px] leading-none font-medium">自动阅读</span>
+            <span className="text-[11px] leading-none whitespace-nowrap">自动阅读</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSetOverlay('tts')}
+            className="relative min-h-[52px] flex flex-col items-center justify-center gap-1 rounded-xl active:opacity-65 transition-opacity"
+            style={ttsActive ? { color: theme.accent } : undefined}
+          >
+            <span className="relative flex items-center justify-center">
+              <Headphones className="w-5 h-5" />
+              {ttsActive && (
+                <span
+                  className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full"
+                  style={{
+                    backgroundColor: theme.accent,
+                    boxShadow: `0 0 0 2px ${theme.surface}`,
+                  }}
+                />
+              )}
+            </span>
+            <span className="text-[11px] leading-none whitespace-nowrap">听书</span>
           </button>
 
           <button
@@ -665,7 +777,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
             className="min-h-[52px] flex flex-col items-center justify-center gap-1 rounded-xl active:opacity-65 transition-opacity"
           >
             {theme.isDark ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
-            <span className="text-[11px] leading-none">{theme.isDark ? '日间' : '夜间'}</span>
+            <span className="text-[11px] leading-none whitespace-nowrap">{theme.isDark ? '日间' : '夜间'}</span>
           </button>
 
           <button
@@ -674,7 +786,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
             className="min-h-[52px] flex flex-col items-center justify-center gap-1 rounded-xl active:opacity-65 transition-opacity"
           >
             <SlidersHorizontal className="w-5 h-5" />
-            <span className="text-[11px] leading-none">设置</span>
+            <span className="text-[11px] leading-none whitespace-nowrap">设置</span>
           </button>
 
           <button
@@ -683,7 +795,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
             className="min-h-[52px] flex flex-col items-center justify-center gap-1 rounded-xl active:opacity-65 transition-opacity"
           >
             <Database className="w-5 h-5" />
-            <span className="text-[11px] leading-none">书源</span>
+            <span className="text-[11px] leading-none whitespace-nowrap">书源</span>
           </button>
         </nav>
       </footer>
@@ -831,7 +943,36 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
             </div>
           </div>
 
-          {/* Paragraph Gap & Horizontal Margin */}
+          {/* Font & Weight Entry */}
+          <div className="flex items-center gap-3">
+            <span className="text-xs w-10 shrink-0" style={{ color: theme.secondary }}>
+              字体
+            </span>
+            <button
+              type="button"
+              onClick={() => onSetOverlay('fonts')}
+              className="flex-1 min-w-0 min-h-[42px] px-3 rounded-xl border flex items-center justify-between gap-2 text-left active:opacity-75 transition-opacity"
+              style={{
+                backgroundColor: subtleCardBg,
+                borderColor: theme.border,
+                color: theme.text,
+              }}
+            >
+              <span className="flex items-center gap-1.5 min-w-0">
+                <Type className="w-3.5 h-3.5 shrink-0" style={{ color: theme.accent }} />
+                <span className="text-xs font-medium truncate">{currentFontLabel}</span>
+                <span
+                  className="text-[10px] px-1.5 py-0.5 rounded-md shrink-0"
+                  style={{ backgroundColor: subtleBtnBg, color: theme.secondary }}
+                >
+                  {currentWeightLabel}
+                </span>
+              </span>
+              <ChevronRight className="w-4 h-4 shrink-0 opacity-60" />
+            </button>
+          </div>
+
+          {/* Paragraph Gap & Independent Left/Right Margins */}
           <div className="space-y-3">
             <div className="flex items-center gap-3">
               <span className="text-xs w-10 shrink-0" style={{ color: theme.secondary }}>
@@ -858,27 +999,90 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
               </span>
             </div>
 
-            <div className="flex items-center gap-3">
-              <span className="text-xs w-10 shrink-0" style={{ color: theme.secondary }}>
-                边距
-              </span>
-              <input
-                type="range"
-                aria-label="左右边距"
-                min={12}
-                max={32}
-                step={2}
-                value={settings.mobilePaddingX}
-                onChange={(e) => void updateSettings({ mobilePaddingX: Number(e.target.value) })}
-                className="flex-1 min-w-0 h-8 cursor-pointer"
-                style={{ accentColor: theme.accent }}
-              />
-              <span
-                className="w-10 text-right text-xs tabular-nums shrink-0"
-                style={{ color: theme.secondary }}
-              >
-                {settings.mobilePaddingX}px
-              </span>
+            <div
+              className="rounded-2xl border p-3 space-y-2.5"
+              style={{ backgroundColor: subtleCardBg, borderColor: theme.border }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium" style={{ color: theme.secondary }}>
+                  左右屏幕边距
+                </span>
+                <button
+                  type="button"
+                  aria-pressed={syncSidePadding}
+                  onClick={() => {
+                    const next = !syncSidePadding;
+                    setSyncSidePadding(next);
+                    if (next && mobilePadding.left !== mobilePadding.right) {
+                      const avg = Math.round((mobilePadding.left + mobilePadding.right) / 2);
+                      void updateSettings({
+                        mobilePaddingX: avg,
+                        mobilePaddingLeft: avg,
+                        mobilePaddingRight: avg,
+                      });
+                    }
+                  }}
+                  className="min-h-[30px] px-2.5 rounded-full text-[11px] font-medium border inline-flex items-center gap-1 active:opacity-75 transition-opacity"
+                  style={{
+                    backgroundColor: syncSidePadding ? theme.accent : theme.surface,
+                    borderColor: syncSidePadding ? theme.accent : theme.border,
+                    color: syncSidePadding ? '#FFFFFF' : theme.secondary,
+                  }}
+                >
+                  {syncSidePadding ? (
+                    <Link2 className="w-3 h-3 shrink-0" />
+                  ) : (
+                    <Unlink2 className="w-3 h-3 shrink-0" />
+                  )}
+                  <span>{syncSidePadding ? '左右同步' : '独立调节'}</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <span className="text-xs w-12 shrink-0" style={{ color: theme.secondary }}>
+                  左边距
+                </span>
+                <input
+                  type="range"
+                  aria-label="左边距"
+                  min={0}
+                  max={48}
+                  step={1}
+                  value={mobilePadding.left}
+                  onChange={(e) => handleMobileLeftPaddingChange(Number(e.target.value))}
+                  className="flex-1 min-w-0 h-8 cursor-pointer"
+                  style={{ accentColor: theme.accent }}
+                />
+                <span
+                  className="w-10 text-right text-xs tabular-nums shrink-0"
+                  style={{ color: theme.secondary }}
+                >
+                  {mobilePadding.left}px
+                </span>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <span className="text-xs w-12 shrink-0" style={{ color: theme.secondary }}>
+                  右边距
+                </span>
+                <input
+                  type="range"
+                  aria-label="右边距"
+                  min={0}
+                  max={48}
+                  step={1}
+                  value={mobilePadding.right}
+                  onChange={(e) => handleMobileRightPaddingChange(Number(e.target.value))}
+                  className="flex-1 min-w-0 h-8 cursor-pointer"
+                  style={{ accentColor: theme.accent }}
+                />
+                <span
+                  className="w-10 text-right text-xs tabular-nums shrink-0"
+                  style={{ color: theme.secondary }}
+                >
+                  {mobilePadding.right}px
+                </span>
+              </div>
             </div>
           </div>
 
@@ -1362,6 +1566,38 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
               <span>启动像素养护 / 残影舒缓（30s）</span>
             </button>
           )}
+        </div>
+      </MobileSheet>
+
+      {/* Text-to-speech (listen in background) */}
+      <MobileTtsSheet
+        open={activeOverlay === 'tts'}
+        onClose={() => onSetOverlay(null)}
+        onCloseAll={onCloseAll}
+        theme={theme}
+      />
+
+      {/* Reading Font & Weight Bottom Sheet */}
+      <MobileSheet
+        open={activeOverlay === 'fonts'}
+        onClose={() => onSetOverlay('settings')}
+        title="阅读字体与字重"
+        maxHeightClass="max-h-[85vh]"
+        surfaceBg={theme.surface}
+        textColor={theme.text}
+        borderColor={theme.border}
+      >
+        <div className="px-4 py-3">
+          <MobileFontPicker
+            accentColor={theme.accent}
+            surfaceBg={theme.surface}
+            subtleCardBg={subtleCardBg}
+            subtleBtnBg={subtleBtnBg}
+            borderColor={theme.border}
+            textColor={theme.text}
+            secondaryColor={theme.secondary}
+            onCustomFontsChange={setCustomFontsList}
+          />
         </div>
       </MobileSheet>
 

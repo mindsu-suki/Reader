@@ -3,10 +3,10 @@ use std::collections::{HashMap, HashSet};
 use crate::models::{ChapterContent, RagCitation};
 use crate::storage::{demo_chapter_content, Storage};
 
-const CHUNK_TARGET_CHARS: usize = 400;
-const CHUNK_STRIDE_CHARS: usize = 320;
+const CHUNK_TARGET_CHARS: usize = 700;
+const CHUNK_STRIDE_CHARS: usize = 560;
 const CHUNK_OVERLAP_CHARS: usize = CHUNK_TARGET_CHARS - CHUNK_STRIDE_CHARS;
-const MAX_SNIPPET_CHARS: usize = 260;
+const MAX_SNIPPET_CHARS: usize = 720;
 const BM25_K1: f32 = 1.5;
 const BM25_B: f32 = 0.75;
 

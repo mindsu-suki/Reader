@@ -8,17 +8,38 @@ export interface ColumnGeometry {
   stride: number;
   columnWidth: number;
   columnGap: number;
+  padLeft: number;
+  padRight: number;
 }
 
-export function computeColumnGeometry(viewportWidth: number, paddingX: number): ColumnGeometry {
+export function computeColumnGeometry(
+  viewportWidth: number,
+  paddingLeft: number,
+  paddingRight?: number,
+): ColumnGeometry {
   const safeW = Number.isFinite(viewportWidth) ? Math.floor(viewportWidth) : 360;
   const stride = Math.max(160, safeW);
-  const maxPad = Math.max(8, Math.floor((stride - 120) / 2));
-  const rawPad = Number.isFinite(paddingX) ? Math.round(paddingX) : 20;
-  const pad = Math.max(8, Math.min(maxPad, rawPad));
-  const columnGap = pad * 2;
+  const maxTotalPad = Math.max(0, stride - 120);
+  const rawLeft = Number.isFinite(paddingLeft) ? Math.max(0, Math.round(paddingLeft)) : 20;
+  const rawRight =
+    paddingRight !== undefined
+      ? Number.isFinite(paddingRight)
+        ? Math.max(0, Math.round(paddingRight))
+        : rawLeft
+      : rawLeft;
+
+  let padLeft = rawLeft;
+  let padRight = rawRight;
+  const totalRaw = padLeft + padRight;
+  if (totalRaw > maxTotalPad && totalRaw > 0) {
+    const scale = maxTotalPad / totalRaw;
+    padLeft = Math.floor(padLeft * scale);
+    padRight = Math.max(0, maxTotalPad - padLeft);
+  }
+
+  const columnGap = padLeft + padRight;
   const columnWidth = Math.max(120, stride - columnGap);
-  return { stride, columnWidth, columnGap };
+  return { stride, columnWidth, columnGap, padLeft, padRight };
 }
 
 export function computeTotalPages(

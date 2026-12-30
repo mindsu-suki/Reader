@@ -122,10 +122,12 @@ jobs:
 
           manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
           text = manifest.read_text(encoding="utf-8")
-          if 'android:usesCleartextTraffic=' not in text:
+          if 'android:usesCleartextTraffic=' in text:
+              text = re.sub(r'android:usesCleartextTraffic="[^"]*"', 'android:usesCleartextTraffic="true"', text, count=1)
+          else:
               assert '<application' in text, 'Missing <application tag'
               text = text.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
-          if 'android.permission.INTERNET' not in text:
+          if '"android.permission.INTERNET"' not in text:
               assert '<application' in text
               text = text.replace('<application', '<uses-permission android:name="android.permission.INTERNET" />\n    <application', 1)
           manifest.write_text(text, encoding="utf-8")
@@ -223,6 +225,9 @@ jobs:
           main_kt.write_text(patched, encoding="utf-8")
           print(f"Patched {main_kt} successfully")
           PY
+
+      - name: Add background-listening (TTS) foreground service
+        run: python3 src-tauri/android-patch/apply.py
 
       - name: Build Android release APK (arm64-v8a)
         run: bun run tauri android build --apk --target aarch64 --ci

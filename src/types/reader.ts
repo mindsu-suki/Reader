@@ -112,6 +112,14 @@ export interface RuleTestPreview {
   error?: string | null;
 }
 
+export interface CustomFontMeta {
+  id: string;
+  name: string;
+  filename: string;
+  sizeBytes: number;
+  addedAt: string;
+}
+
 export interface TextSearchHit {
   chapterIndex: number;
   chapterTitle: string;
@@ -143,6 +151,8 @@ export interface AppSettings {
   paragraphGap: number;
   paddingX: number;
   paddingY: number;
+  paddingLeft?: number | null;
+  paddingRight?: number | null;
   textIndent: boolean;
   showBorder: boolean;
   showChapterTitle: boolean;
@@ -176,6 +186,10 @@ export interface AppSettings {
   mobileLineHeight: number;
   mobileParagraphGap: number;
   mobilePaddingX: number;
+  mobilePaddingLeft?: number | null;
+  mobilePaddingRight?: number | null;
+  mobileFontFamily: string;
+  mobileFontWeight: number;
   mobileBrightness: number;
   mobileKeepScreenOn: boolean;
   mobileSkipFirstIndent: boolean;

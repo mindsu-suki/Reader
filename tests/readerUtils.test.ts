@@ -46,12 +46,24 @@ import {
 import {
   AI_PROVIDER_PRESETS,
   computeMemoryProgress,
+  findCitationMatchParagraphIndices,
   formatTokenCount,
   isAiConfigured,
   isLocalAiBaseUrl,
+  isScrollNearBottom,
   resolveAiMemoryModel,
   shouldTriggerAutoMemory,
 } from '../src/utils/aiHelpers';
+import {
+  MOBILE_FONT_PRESETS,
+  extractCustomFontId,
+  getMobileFontDisplayName,
+  resolveDesktopPadding,
+  resolveMobileFontCss,
+  resolveMobileFontWeight,
+  resolveMobilePadding,
+  toCustomFontSetting,
+} from '../src/mobile/mobileFonts';
 import {
   BURN_IN_PRESETS,
   computeChromeShiftOffset,
@@ -494,7 +506,19 @@ describe('autoRead utility', () => {
 describe('mobile horizontalPagination & themes', () => {
   test('computeColumnGeometry and computeTotalPages calculate exact multi-column stride', () => {
     const geo = computeColumnGeometry(390, 20);
-    expect(geo).toEqual({ stride: 390, columnWidth: 350, columnGap: 40 });
+    expect(geo).toEqual({ stride: 390, columnWidth: 350, columnGap: 40, padLeft: 20, padRight: 20 });
+
+    const asym = computeColumnGeometry(390, 8, 32);
+    expect(asym).toEqual({ stride: 390, columnWidth: 350, columnGap: 40, padLeft: 8, padRight: 32 });
+    expect(asym.columnWidth + asym.columnGap).toBe(asym.stride);
+
+    const zeroLeft = computeColumnGeometry(390, 0, 24);
+    expect(zeroLeft).toEqual({ stride: 390, columnWidth: 366, columnGap: 24, padLeft: 0, padRight: 24 });
+
+    // Clamps extreme margins proportionally so columnWidth never drops below 120px
+    const cramped = computeColumnGeometry(200, 60, 60);
+    expect(cramped.columnWidth).toBeGreaterThanOrEqual(120);
+    expect(cramped.columnWidth + cramped.columnGap).toBe(cramped.stride);
 
     expect(computeTotalPages(350, 40, 390)).toBe(1);
     expect(computeTotalPages(740, 40, 390)).toBe(2);
@@ -909,5 +933,96 @@ describe('markdown utility', () => {
       url: 'https://example.com',
     });
     expect(nodes).toContainEqual({ type: 'text', text: '[恶意](javascript:alert(1))' });
+  });
+});
+
+describe('AI chat scroll pin, citation matching & mobile fonts/margins', () => {
+  test('isScrollNearBottom distinguishes bottom-pinned vs scrolled-up states', () => {
+    expect(isScrollNearBottom({ scrollTop: 500, clientHeight: 500, scrollHeight: 1000 })).toBe(true);
+    expect(isScrollNearBottom({ scrollTop: 452, clientHeight: 500, scrollHeight: 1000 })).toBe(true);
+    expect(isScrollNearBottom({ scrollTop: 451, clientHeight: 500, scrollHeight: 1000 })).toBe(false);
+    expect(isScrollNearBottom({ scrollTop: 0, clientHeight: 600, scrollHeight: 400 })).toBe(true);
+    expect(isScrollNearBottom({ scrollTop: Number.NaN, clientHeight: 500, scrollHeight: 1000 })).toBe(true);
+  });
+
+  test('findCitationMatchParagraphIndices locates exact, multi-paragraph, truncated, and fuzzy passages', () => {
+    const paras = [
+      '清晨的薄雾笼罩着青云山脉，石阶上落满松针。',
+      '林凡握紧袖中那枚温热的古玉，耳畔再次响起师尊临终前的嘱托。',
+      '“切记，在突破筑基之前，绝不可在众人面前显露玉佩异象。”',
+      '他深吸一口气，推开演武场沉重的木门，径直走向测试石碑。',
+    ];
+
+    expect(findCitationMatchParagraphIndices(paras, '林凡握紧袖中那枚温热的古玉')).toEqual([1]);
+    expect(
+      findCitationMatchParagraphIndices(
+        paras,
+        '…握紧袖中那枚温热的古玉，耳畔再次响起师尊临终前的嘱托。\n“切记，在突破筑基之前，绝不可在众人面前显露玉佩异象。”…',
+      ),
+    ).toEqual([1, 2]);
+    expect(findCitationMatchParagraphIndices(paras, '完全不存在的一段文字')).toEqual([]);
+    expect(findCitationMatchParagraphIndices([], '林凡')).toEqual([]);
+  });
+
+  test('resolveMobilePadding and resolveDesktopPadding preserve legacy fallback and support asymmetric margins', () => {
+    expect(
+      resolveMobilePadding({
+        mobilePaddingX: 28,
+        mobilePaddingLeft: null,
+        mobilePaddingRight: null,
+      }),
+    ).toEqual({ left: 28, right: 28 });
+
+    expect(
+      resolveMobilePadding({
+        mobilePaddingX: 20,
+        mobilePaddingLeft: 6,
+        mobilePaddingRight: 36,
+      }),
+    ).toEqual({ left: 6, right: 36 });
+
+    expect(
+      resolveMobilePadding({
+        mobilePaddingX: 20,
+        mobilePaddingLeft: -5,
+        mobilePaddingRight: 99,
+      }),
+    ).toEqual({ left: 0, right: 48 });
+
+    expect(
+      resolveDesktopPadding({
+        paddingX: 18,
+        paddingLeft: undefined,
+        paddingRight: 4,
+      }),
+    ).toEqual({ left: 18, right: 4 });
+  });
+
+  test('mobile font presets, custom font identifiers, and font weight resolve safely', () => {
+    expect(MOBILE_FONT_PRESETS.length).toBeGreaterThanOrEqual(5);
+    expect(resolveMobileFontCss('serif')).toContain('Noto Serif SC');
+    expect(resolveMobileFontCss('kaiti')).toContain('LXGW WenKai');
+    expect(resolveMobileFontCss('unknown-id')).toBe(resolveMobileFontCss('serif'));
+
+    const customKey = toCustomFontSetting('font-1a2b3c4d');
+    expect(extractCustomFontId(customKey)).toBe('font-1a2b3c4d');
+    expect(extractCustomFontId('custom:../evil')).toBeNull();
+    expect(resolveMobileFontCss(customKey)).toContain('ReaderCustom_font-1a2b3c4d');
+
+    expect(
+      getMobileFontDisplayName(customKey, [
+        {
+          id: 'font-1a2b3c4d',
+          name: '霞鹜文楷',
+          filename: 'font-1a2b3c4d.ttf',
+          sizeBytes: 123456,
+          addedAt: '2026-12-30T00:00:00Z',
+        },
+      ]),
+    ).toBe('霞鹜文楷');
+
+    expect(resolveMobileFontWeight(300)).toBe(300);
+    expect(resolveMobileFontWeight(500)).toBe(500);
+    expect(resolveMobileFontWeight(700)).toBe(400);
   });
 });
