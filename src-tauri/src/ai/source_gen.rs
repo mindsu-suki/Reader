@@ -32,7 +32,7 @@ fn should_skip_tag(tag: &str) -> bool {
     )
 }
 
-fn element_classes(el: &ElementRef<'_>) -> Vec<&str> {
+fn element_classes<'a>(el: &ElementRef<'a>) -> Vec<&'a str> {
     el.value()
         .attr("class")
         .unwrap_or("")

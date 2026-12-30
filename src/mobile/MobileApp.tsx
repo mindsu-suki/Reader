@@ -27,6 +27,7 @@ export const MobileApp: React.FC = () => {
   const readerBackHandlerRef = useRef<(() => boolean) | null>(null);
   const shelfBackHandlerRef = useRef<(() => boolean) | null>(null);
   const sourcesBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const profileBackHandlerRef = useRef<(() => boolean) | null>(null);
   const suppressNextPopStateRef = useRef<number>(0);
   const lastBackExitAtRef = useRef<number>(0);
   const screenRef = useRef<'home' | 'reader'>(screen);
@@ -88,6 +89,10 @@ export const MobileApp: React.FC = () => {
       lastBackExitAtRef.current = 0;
       return true;
     }
+    if (homeTabRef.current === 'profile' && profileBackHandlerRef.current?.()) {
+      lastBackExitAtRef.current = 0;
+      return true;
+    }
     if (homeTabRef.current !== 'shelf') {
       lastBackExitAtRef.current = 0;
       setHomeTab('shelf');
@@ -143,6 +148,8 @@ export const MobileApp: React.FC = () => {
         shelfBackHandlerRef.current?.();
       } else if (homeTabRef.current === 'sources') {
         sourcesBackHandlerRef.current?.();
+      } else if (homeTabRef.current === 'profile') {
+        profileBackHandlerRef.current?.();
       }
     };
     window.addEventListener('popstate', onPopState);
@@ -247,7 +254,11 @@ export const MobileApp: React.FC = () => {
               <MobileSourcesView isDark={theme.isDark} backHandlerRef={sourcesBackHandlerRef} />
             )}
             {homeTab === 'profile' && (
-              <MobileProfileView isDark={theme.isDark} focusAiSettingsNonce={focusAiSettingsNonce} />
+              <MobileProfileView
+                isDark={theme.isDark}
+                focusAiSettingsNonce={focusAiSettingsNonce}
+                backHandlerRef={profileBackHandlerRef}
+              />
             )}
           </div>
 

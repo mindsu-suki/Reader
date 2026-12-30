@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   BookOpen,
   CheckCircle2,
+  ChevronRight,
   Download,
   Eye,
   EyeOff,
@@ -42,7 +44,18 @@ import {
 export interface MobileProfileViewProps {
   isDark: boolean;
   focusAiSettingsNonce?: number;
+  backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }
+
+type ProfileSubPage = 'ai' | 'reading' | 'autoread' | 'cleaner' | 'advanced';
+
+const SUB_PAGE_TITLES: Record<ProfileSubPage, string> = {
+  ai: 'AI 伴读与网关设置',
+  reading: '阅读外观与翻页',
+  autoread: '自动阅读策略',
+  cleaner: '正文去广告净化',
+  advanced: '网络、分章正则与导出',
+};
 
 function normalizeAiBaseUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -128,6 +141,7 @@ const CHAR_SPEED_PRESETS: ReadonlyArray<{ label: string; val: number }> = [
 export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
   isDark,
   focusAiSettingsNonce,
+  backHandlerRef,
 }) => {
   const c = getAppChromeColors(isDark);
   const {
@@ -138,6 +152,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
     activeBookId,
     exportingBook,
     aiUsage,
+    memoryCountsByBook,
     updateSettings,
     exportActiveBook,
     refreshAiUsage,
@@ -145,7 +160,9 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
     notify,
   } = useReaderStore();
 
-  const aiCardRef = useRef<HTMLElement | null>(null);
+  // Navigation state: null = root hub; otherwise dedicated full-screen slide-over sub-page
+  const [activeSubPage, setActiveSubPage] = useState<ProfileSubPage | null>(null);
+  const [subPageEntered, setSubPageEntered] = useState(false);
 
   // AI settings drafts
   const [aiBaseUrlDraft, setAiBaseUrlDraft] = useState(settings.aiBaseUrl);
@@ -191,6 +208,8 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
   const aiTestSeqRef = useRef(0);
   const aiUsageSeqRef = useRef(0);
   const aiClearSeqRef = useRef(0);
+  const lastFocusNonceRef = useRef<number>(0);
+
   const aiFlushRef = useRef({
     baseUrl: aiBaseUrlDraft,
     apiKey: aiApiKeyDraft,
@@ -214,6 +233,65 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
   const chapterRegexFlushRef = useRef({ draft: chapterRegexDraft, dirty: chapterRegexDirty });
   chapterRegexFlushRef.current = { draft: chapterRegexDraft, dirty: chapterRegexDirty };
 
+  const flushDirtyDrafts = useCallback(() => {
+    const storeState = useReaderStore.getState();
+
+    const aiSnap = aiFlushRef.current;
+    if (aiSnap.dirty && !validateAiBaseUrl(aiSnap.baseUrl)) {
+      const nextBaseUrl = normalizeAiBaseUrl(aiSnap.baseUrl);
+      const nextApiKey = aiSnap.apiKey.trim();
+      const nextModel = aiSnap.model.trim();
+      const nextMemoryModel = aiSnap.memoryModel.trim();
+      const patch: Partial<AppSettings> = {};
+      if (nextBaseUrl !== storeState.settings.aiBaseUrl) patch.aiBaseUrl = nextBaseUrl;
+      if (nextApiKey !== storeState.settings.aiApiKey) patch.aiApiKey = nextApiKey;
+      if (nextModel !== storeState.settings.aiModel) patch.aiModel = nextModel;
+      if (nextMemoryModel !== storeState.settings.aiMemoryModel) {
+        patch.aiMemoryModel = nextMemoryModel;
+      }
+      if (Object.keys(patch).length > 0) {
+        void storeState.updateSettings(patch);
+      }
+    }
+
+    if (aiSnap.dailyLimitDirty) {
+      const parsed = Math.floor(Number(aiSnap.dailyLimit.trim()));
+      if (Number.isFinite(parsed)) {
+        const clamped = Math.max(0, Math.min(10000, parsed));
+        if (clamped !== storeState.settings.aiDailyCallLimit) {
+          void storeState.updateSettings({ aiDailyCallLimit: clamped });
+        }
+      }
+    }
+
+    const proxySnap = proxyFlushRef.current;
+    if (proxySnap.dirty) {
+      const trimmedProxy = proxySnap.draft.trim();
+      if (!validateProxyUrl(trimmedProxy) && trimmedProxy !== storeState.settings.proxyUrl) {
+        void storeState.updateSettings({ proxyUrl: trimmedProxy });
+      }
+    }
+
+    const chapterSnap = chapterRegexFlushRef.current;
+    if (chapterSnap.dirty) {
+      const trimmedRegex = chapterSnap.draft.trim();
+      if (!trimmedRegex) {
+        if (storeState.settings.chapterRegex !== '') {
+          void storeState.updateSettings({ chapterRegex: '' });
+        }
+      } else {
+        void api.validateRegexPattern(trimmedRegex).then((err) => {
+          if (!err) {
+            const latest = useReaderStore.getState();
+            if (trimmedRegex !== latest.settings.chapterRegex) {
+              void latest.updateSettings({ chapterRegex: trimmedRegex });
+            }
+          }
+        });
+      }
+    }
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     void refreshAiUsage();
@@ -223,64 +301,9 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
       aiTestSeqRef.current += 1;
       aiUsageSeqRef.current += 1;
       aiClearSeqRef.current += 1;
-      const storeState = useReaderStore.getState();
-
-      const aiSnap = aiFlushRef.current;
-      if (aiSnap.dirty && !validateAiBaseUrl(aiSnap.baseUrl)) {
-        const nextBaseUrl = normalizeAiBaseUrl(aiSnap.baseUrl);
-        const nextApiKey = aiSnap.apiKey.trim();
-        const nextModel = aiSnap.model.trim();
-        const nextMemoryModel = aiSnap.memoryModel.trim();
-        const patch: Partial<AppSettings> = {};
-        if (nextBaseUrl !== storeState.settings.aiBaseUrl) patch.aiBaseUrl = nextBaseUrl;
-        if (nextApiKey !== storeState.settings.aiApiKey) patch.aiApiKey = nextApiKey;
-        if (nextModel !== storeState.settings.aiModel) patch.aiModel = nextModel;
-        if (nextMemoryModel !== storeState.settings.aiMemoryModel) {
-          patch.aiMemoryModel = nextMemoryModel;
-        }
-        if (Object.keys(patch).length > 0) {
-          void storeState.updateSettings(patch);
-        }
-      }
-
-      if (aiSnap.dailyLimitDirty) {
-        const parsed = Math.floor(Number(aiSnap.dailyLimit.trim()));
-        if (Number.isFinite(parsed)) {
-          const clamped = Math.max(0, Math.min(10000, parsed));
-          if (clamped !== storeState.settings.aiDailyCallLimit) {
-            void storeState.updateSettings({ aiDailyCallLimit: clamped });
-          }
-        }
-      }
-
-      const proxySnap = proxyFlushRef.current;
-      if (proxySnap.dirty) {
-        const trimmedProxy = proxySnap.draft.trim();
-        if (!validateProxyUrl(trimmedProxy) && trimmedProxy !== storeState.settings.proxyUrl) {
-          void storeState.updateSettings({ proxyUrl: trimmedProxy });
-        }
-      }
-
-      const chapterSnap = chapterRegexFlushRef.current;
-      if (chapterSnap.dirty) {
-        const trimmedRegex = chapterSnap.draft.trim();
-        if (!trimmedRegex) {
-          if (storeState.settings.chapterRegex !== '') {
-            void storeState.updateSettings({ chapterRegex: '' });
-          }
-        } else {
-          void api.validateRegexPattern(trimmedRegex).then((err) => {
-            if (!err) {
-              const latest = useReaderStore.getState();
-              if (trimmedRegex !== latest.settings.chapterRegex) {
-                void latest.updateSettings({ chapterRegex: trimmedRegex });
-              }
-            }
-          });
-        }
-      }
+      flushDirtyDrafts();
     };
-  }, []);
+  }, [flushDirtyDrafts, refreshAiUsage]);
 
   useEffect(() => {
     if (!proxyDirty) {
@@ -319,11 +342,67 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
   }, [settings.aiDailyCallLimit, aiDailyLimitDirty]);
 
   useEffect(() => {
-    if (focusAiSettingsNonce && focusAiSettingsNonce > 0) {
-      aiCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (!activeSubPage) {
+      setSubPageEntered(false);
+      return;
     }
-  }, [focusAiSettingsNonce]);
+    const raf = window.requestAnimationFrame(() => {
+      if (mountedRef.current) setSubPageEntered(true);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeSubPage]);
 
+  // Direct jump from Reader AI Sheet -> 「前往 AI 网关设置」
+  useEffect(() => {
+    if (
+      focusAiSettingsNonce &&
+      focusAiSettingsNonce > 0 &&
+      focusAiSettingsNonce !== lastFocusNonceRef.current
+    ) {
+      lastFocusNonceRef.current = focusAiSettingsNonce;
+      setActiveSubPage('ai');
+      void refreshAiUsage();
+    }
+  }, [focusAiSettingsNonce, refreshAiUsage]);
+
+  const closeSubPage = useCallback(() => {
+    flushDirtyDrafts();
+    setConfirmClearCache(false);
+    setActiveSubPage(null);
+  }, [flushDirtyDrafts]);
+
+  const openSubPage = useCallback(
+    (page: ProfileSubPage) => {
+      setConfirmClearCache(false);
+      if (page === 'ai') {
+        void refreshAiUsage();
+      }
+      setActiveSubPage(page);
+    },
+    [refreshAiUsage],
+  );
+
+  // Android hardware Back handler for active sub-page / inline confirm
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    if (!activeSubPage) {
+      backHandlerRef.current = null;
+      return;
+    }
+    backHandlerRef.current = () => {
+      if (activeSubPage === 'ai' && confirmClearCache) {
+        setConfirmClearCache(false);
+        return true;
+      }
+      closeSubPage();
+      return true;
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [backHandlerRef, activeSubPage, confirmClearCache, closeSubPage]);
+
+  // Derived summaries for clean hub rows
   const currentTheme = getMobileTheme(settings.mobileThemeId);
   const aiReady = useMemo(() => isAiConfigured(settings), [settings]);
   const aiDraftIsLocal = useMemo(() => isLocalAiBaseUrl(aiBaseUrlDraft), [aiBaseUrlDraft]);
@@ -345,6 +424,10 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
     () => sources.filter((s) => s.enabled).length,
     [sources],
   );
+  const totalMemorizedChapters = useMemo(
+    () => Object.values(memoryCountsByBook).reduce((sum, n) => sum + (Number.isFinite(n) ? n : 0), 0),
+    [memoryCountsByBook],
+  );
   const activeBook = useMemo(
     () => books.find((b) => b.id === activeBookId) ?? null,
     [books, activeBookId],
@@ -354,6 +437,31 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
       ? settings.autoPageMode
       : 'fixed';
 
+  const pageTurnLabel =
+    PAGE_TURN_OPTIONS.find((o) => o.id === (settings.mobilePageTurnMode || 'slide'))?.label ??
+    '左右平滑';
+  const indentLabel = !settings.textIndent
+    ? '不缩进'
+    : settings.mobileSkipFirstIndent
+      ? '首段不空'
+      : '全段空两格';
+
+  const aiRowSubtitle = aiReady
+    ? `${settings.aiModel || '已配置'} · ${
+        settings.aiAutoMemoryEnabled
+          ? `自动每${settings.aiAutoMemoryBatchSize}章`
+          : '手动沉淀'
+      } · 今日 ${formatTokenCount(todayTokens)} Token`
+    : '配置 OpenAI 兼容网关、双模型与防剧透 RAG';
+
+  const readingRowSubtitle = `${currentTheme.shortName} · ${pageTurnLabel} · ${settings.mobileFontSize}px · ${indentLabel}`;
+  const autoReadRowSubtitle = describeAutoReadMode(settings);
+  const cleanerRowSubtitle = `${settings.enableBuiltinAdClean ? '内置净化已开' : '内置净化已关'} · ${settings.customCleanRules.length} 条自定义规则`;
+  const advancedRowSubtitle = `${settings.proxyUrl ? '已配置代理' : '网络直连'}${
+    activeBook ? ` · 可导出《${activeBook.title}》` : ''
+  }`;
+
+  // Handlers
   const handleSelectAiPreset = async (preset: AiProviderPreset) => {
     aiModelsSeqRef.current += 1;
     aiTestSeqRef.current += 1;
@@ -384,7 +492,15 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
     }
   };
 
-  const commitAiSettings = async (options?: { silentIfUnchanged?: boolean; overrides?: Partial<{ baseUrl: string; apiKey: string; model: string; memoryModel: string }> }) => {
+  const commitAiSettings = async (options?: {
+    silentIfUnchanged?: boolean;
+    overrides?: Partial<{
+      baseUrl: string;
+      apiKey: string;
+      model: string;
+      memoryModel: string;
+    }>;
+  }) => {
     const rawBase = options?.overrides?.baseUrl ?? aiBaseUrlDraft;
     const rawKey = options?.overrides?.apiKey ?? aiApiKeyDraft;
     const rawModel = options?.overrides?.model ?? aiModelDraft;
@@ -663,32 +779,51 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
       className="h-full w-full overflow-y-auto no-scrollbar safe-pt"
       style={{ backgroundColor: c.bg, color: c.text }}
     >
+      {/* Clean Root「我的」Hub — Zero inline forms */}
       <div
         className="px-3.5 pt-3 space-y-3.5"
         style={{ paddingBottom: 'calc(5.25rem + env(safe-area-inset-bottom, 0px))' }}
       >
-        {/* Summary Header Card */}
+        {/* Summary Card */}
         <section
           className="rounded-2xl border p-4 space-y-3.5"
           style={{ backgroundColor: c.card, borderColor: c.border }}
         >
-          <div className="flex items-center gap-3">
-            <div
-              className="w-11 h-11 rounded-2xl flex items-center justify-center shrink-0"
-              style={{ backgroundColor: c.accentSoft, color: c.accent }}
-            >
-              <BookOpen className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <h1 className="text-[19px] font-bold tracking-tight truncate">Reader 移动阅读</h1>
-              <p className="text-[12px] mt-0.5 truncate" style={{ color: c.muted }}>
-                番茄风格纯净阅读与本地/在线书源同步
-              </p>
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-3 min-w-0">
+              <div
+                className="w-11 h-11 rounded-2xl flex items-center justify-center shrink-0"
+                style={{ backgroundColor: c.accentSoft, color: c.accent }}
+              >
+                <BookOpen className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <h1 className="text-[18px] font-bold tracking-tight truncate">
+                    Reader 移动阅读
+                  </h1>
+                  <span
+                    className="text-[10.5px] font-mono font-semibold px-1.5 py-0.5 rounded-full shrink-0"
+                    style={{ backgroundColor: c.input, color: c.secondary }}
+                  >
+                    v4.4.0
+                  </span>
+                </div>
+                <p className="text-[12px] mt-0.5 truncate" style={{ color: c.muted }}>
+                  纯净阅读 · 防剧透 AI 伴读 · 书源同步
+                </p>
+              </div>
             </div>
           </div>
 
           <div className="grid grid-cols-3 gap-2">
-            <StatTile label="书架书籍" value={`${books.length}`} bg={c.input} text={c.text} muted={c.muted} />
+            <StatTile
+              label="书架书籍"
+              value={`${books.length}`}
+              bg={c.input}
+              text={c.text}
+              muted={c.muted}
+            />
             <StatTile
               label="已启用书源"
               value={`${enabledSourcesCount}`}
@@ -697,1407 +832,1637 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
               muted={c.muted}
             />
             <StatTile
-              label="当前阅读主题"
-              value={currentTheme.shortName}
+              label="已记忆章节"
+              value={`${totalMemorizedChapters}`}
               bg={c.input}
-              text={c.accent}
+              text={totalMemorizedChapters > 0 ? c.accent : c.text}
               muted={c.muted}
             />
           </div>
-
-          {dataDir && (
-            <div
-              className="text-[11px] font-mono truncate pt-2 border-t"
-              style={{ borderColor: c.border, color: c.muted }}
-              title={dataDir}
-            >
-              数据目录：{dataDir}
-            </div>
-          )}
         </section>
 
-        {/* AI 伴读与网关设置 */}
-        <section
-          id="ai-settings-card"
-          ref={aiCardRef}
-          className="rounded-2xl border p-4 space-y-4 scroll-mt-4"
-          style={{ backgroundColor: c.card, borderColor: c.border }}
+        {/* Group 1: 智能伴读 */}
+        <section className="space-y-1.5">
+          <div className="px-1.5 text-[11.5px] font-semibold" style={{ color: c.muted }}>
+            智能伴读
+          </div>
+          <div
+            className="rounded-2xl border overflow-hidden"
+            style={{ backgroundColor: c.card, borderColor: c.border }}
+          >
+            <ProfileNavRow
+              icon={<Sparkles className="w-[18px] h-[18px]" />}
+              iconBg={c.accentSoft}
+              iconColor={c.accent}
+              title="AI 伴读与网关设置"
+              subtitle={aiRowSubtitle}
+              badgeText={aiReady ? '已就绪' : '未配置'}
+              badgeTone={aiReady ? 'ok' : 'muted'}
+              borderColor={c.border}
+              textColor={c.text}
+              mutedColor={c.muted}
+              inputBg={c.input}
+              onClick={() => openSubPage('ai')}
+            />
+          </div>
+        </section>
+
+        {/* Group 2: 阅读体验 */}
+        <section className="space-y-1.5">
+          <div className="px-1.5 text-[11.5px] font-semibold" style={{ color: c.muted }}>
+            阅读体验
+          </div>
+          <div
+            className="rounded-2xl border overflow-hidden"
+            style={{ backgroundColor: c.card, borderColor: c.border }}
+          >
+            <ProfileNavRow
+              icon={<BookOpen className="w-[18px] h-[18px]" />}
+              iconBg={isDark ? 'rgba(56, 189, 248, 0.16)' : 'rgba(14, 165, 233, 0.12)'}
+              iconColor={isDark ? '#38BDF8' : '#0284C7'}
+              title="阅读外观与翻页"
+              subtitle={readingRowSubtitle}
+              borderColor={c.border}
+              textColor={c.text}
+              mutedColor={c.muted}
+              inputBg={c.input}
+              onClick={() => openSubPage('reading')}
+            />
+            <ProfileNavRow
+              icon={<Timer className="w-[18px] h-[18px]" />}
+              iconBg={isDark ? 'rgba(167, 139, 250, 0.16)' : 'rgba(139, 92, 246, 0.12)'}
+              iconColor={isDark ? '#A78BFA' : '#7C3AED'}
+              title="自动阅读策略"
+              subtitle={autoReadRowSubtitle}
+              borderColor={c.border}
+              textColor={c.text}
+              mutedColor={c.muted}
+              inputBg={c.input}
+              onClick={() => openSubPage('autoread')}
+            />
+            <ProfileNavRow
+              icon={<Filter className="w-[18px] h-[18px]" />}
+              iconBg={isDark ? 'rgba(52, 211, 153, 0.16)' : 'rgba(16, 185, 129, 0.12)'}
+              iconColor={isDark ? '#34D399' : '#059669'}
+              title="正文去广告净化"
+              subtitle={cleanerRowSubtitle}
+              borderColor={c.border}
+              textColor={c.text}
+              mutedColor={c.muted}
+              inputBg={c.input}
+              onClick={() => openSubPage('cleaner')}
+            />
+          </div>
+        </section>
+
+        {/* Group 3: 工具与数据 */}
+        <section className="space-y-1.5">
+          <div className="px-1.5 text-[11.5px] font-semibold" style={{ color: c.muted }}>
+            工具与数据
+          </div>
+          <div
+            className="rounded-2xl border overflow-hidden"
+            style={{ backgroundColor: c.card, borderColor: c.border }}
+          >
+            <ProfileNavRow
+              icon={<Shield className="w-[18px] h-[18px]" />}
+              iconBg={isDark ? 'rgba(251, 191, 36, 0.16)' : 'rgba(245, 158, 11, 0.12)'}
+              iconColor={isDark ? '#FBBF24' : '#D97706'}
+              title="网络、分章正则与导出"
+              subtitle={advancedRowSubtitle}
+              borderColor={c.border}
+              textColor={c.text}
+              mutedColor={c.muted}
+              inputBg={c.input}
+              onClick={() => openSubPage('advanced')}
+            />
+          </div>
+        </section>
+
+        {/* Footer Version & Data Directory */}
+        <footer
+          className="px-2 pt-1 flex items-center justify-between gap-2 text-[11px]"
+          style={{ color: c.muted }}
         >
-          <div className="flex items-center justify-between gap-2 min-w-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <Sparkles className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
-              <h2 className="text-[15px] font-bold truncate">AI 伴读与网关设置</h2>
-            </div>
-            <span
-              className="text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap"
-              style={{
-                backgroundColor: aiReady ? 'rgba(16, 185, 129, 0.14)' : c.input,
-                color: aiReady ? '#10B981' : c.muted,
-              }}
-            >
-              {aiReady ? '已就绪' : '未配置'}
-            </span>
-          </div>
+          <span className="truncate font-mono min-w-0" title={dataDir}>
+            {dataDir ? `数据目录：${dataDir}` : '本地存储已就绪'}
+          </span>
+          <span className="shrink-0 font-mono whitespace-nowrap">v4.4.0</span>
+        </footer>
+      </div>
 
-          {/* a. Provider Preset Chips */}
-          <div className="space-y-2">
-            <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
-              快速网关预设
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              {AI_PROVIDER_PRESETS.map((preset) => {
-                const active = activePresetId === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onPointerDown={(e) => e.preventDefault()}
-                    onClick={() => void handleSelectAiPreset(preset)}
-                    title={preset.note}
-                    className="min-h-[34px] px-2.5 rounded-xl border text-[12px] font-medium whitespace-nowrap transition-colors active:opacity-80"
-                    style={{
-                      backgroundColor: active ? c.accentSoft : c.input,
-                      borderColor: active ? c.accent : c.border,
-                      color: active ? c.accent : c.secondary,
-                    }}
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* b. Gateway Credentials & Models */}
-          <div className="space-y-3 pt-1 border-t" style={{ borderColor: c.border }}>
-            <div className="space-y-1.5">
-              <label
-                htmlFor="mobile-ai-baseurl-input"
-                className="text-[12px] font-medium block"
-                style={{ color: c.secondary }}
+      {/* Dedicated Full-Screen Slide-Over Sub-Pages */}
+      {activeSubPage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={SUB_PAGE_TITLES[activeSubPage]}
+          className={`fixed inset-0 z-50 flex flex-col transition-transform duration-200 ease-out ${
+            subPageEntered ? 'translate-x-0' : 'translate-x-full'
+          }`}
+          style={{ backgroundColor: c.bg, color: c.text }}
+        >
+          <header
+            className="shrink-0 safe-pt border-b px-2 flex items-center gap-1"
+            style={{ backgroundColor: c.card, borderColor: c.border }}
+          >
+            <div className="h-[52px] w-full flex items-center gap-1 min-w-0">
+              <button
+                type="button"
+                onClick={closeSubPage}
+                aria-label="返回我的"
+                className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 active:opacity-70"
+                style={{ color: c.text }}
               >
-                API Base URL
-              </label>
-              <input
-                id="mobile-ai-baseurl-input"
-                type="url"
-                inputMode="url"
-                autoCapitalize="none"
-                autoCorrect="off"
-                autoComplete="off"
-                spellCheck={false}
-                value={aiBaseUrlDraft}
-                onChange={(e) => {
-                  aiModelsSeqRef.current += 1;
-                  aiTestSeqRef.current += 1;
-                  setLoadingModels(false);
-                  setTestingAi(false);
-                  setFetchedModels([]);
-                  setModelsErr(null);
-                  setAiBaseUrlDraft(e.target.value);
-                  setAiDraftsDirty(true);
-                  if (aiBaseUrlErr) setAiBaseUrlErr(null);
-                  setAiTestResult(null);
-                  setAiTestErr(null);
-                }}
-                onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
-                placeholder="https://api.openai.com/v1 或 https://your-gateway.example/v1"
-                className="w-full min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
-                style={{
-                  backgroundColor: c.input,
-                  borderColor: aiBaseUrlErr ? '#EF4444' : c.border,
-                  color: c.text,
-                }}
-              />
-              {aiBaseUrlErr && (
-                <span className="block text-[11px] text-red-500">{aiBaseUrlErr}</span>
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+              <h2 className="text-[16px] font-bold truncate min-w-0 flex-1">
+                {SUB_PAGE_TITLES[activeSubPage]}
+              </h2>
+              {activeSubPage === 'ai' && (
+                <span
+                  className="text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0 mr-2 whitespace-nowrap"
+                  style={{
+                    backgroundColor: aiReady ? 'rgba(16, 185, 129, 0.14)' : c.input,
+                    color: aiReady ? '#10B981' : c.muted,
+                  }}
+                >
+                  {aiReady ? '已就绪' : '未配置'}
+                </span>
               )}
             </div>
+          </header>
 
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="mobile-ai-apikey-input"
-                  className="text-[12px] font-medium"
-                  style={{ color: c.secondary }}
+          <div
+            className="flex-1 overflow-y-auto no-scrollbar px-3.5 pt-3.5 space-y-3.5 safe-pb"
+            style={{ paddingBottom: 'calc(1.75rem + env(safe-area-inset-bottom, 0px))' }}
+          >
+            {/* ================= Sub-Page 1: AI 伴读与网关设置 ================= */}
+            {activeSubPage === 'ai' && (
+              <>
+                {/* Card 1: 网关与模型配置 */}
+                <section
+                  id="ai-settings-card"
+                  className="rounded-2xl border p-4 space-y-4"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
                 >
-                  API Key
-                </label>
-                {aiDraftIsLocal && (
-                  <span className="text-[11px]" style={{ color: c.muted }}>
-                    本地服务可留空
-                  </span>
-                )}
-              </div>
-              <div
-                className="flex items-center gap-1 pr-1.5 rounded-xl border"
-                style={{ backgroundColor: c.input, borderColor: c.border }}
-              >
-                <input
-                  id="mobile-ai-apikey-input"
-                  type={showApiKey ? 'text' : 'password'}
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={aiApiKeyDraft}
-                  onChange={(e) => {
-                    aiModelsSeqRef.current += 1;
-                    aiTestSeqRef.current += 1;
-                    setLoadingModels(false);
-                    setTestingAi(false);
-                    setFetchedModels([]);
-                    setModelsErr(null);
-                    setAiApiKeyDraft(e.target.value);
-                    setAiDraftsDirty(true);
-                    setAiTestResult(null);
-                    setAiTestErr(null);
-                  }}
-                  onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
-                  placeholder={aiDraftIsLocal ? '本地 Ollama 通常无需填写' : '输入 sk-... 或网关密钥'}
-                  className="flex-1 min-w-0 min-h-[42px] px-3 bg-transparent font-mono text-[12.5px] outline-none"
-                  style={{ color: c.text }}
-                />
-                <button
-                  type="button"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => setShowApiKey((v) => !v)}
-                  className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 active:opacity-70"
-                  style={{ color: c.muted }}
-                  aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
-                >
-                  {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-            </div>
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
+                    <h3 className="text-[15px] font-bold">网关与模型配置</h3>
+                  </div>
 
-            {/* Action Buttons Row */}
-            <div className="grid grid-cols-3 gap-1.5">
-              <button
-                type="button"
-                onPointerDown={(e) => e.preventDefault()}
-                onClick={() => void commitAiSettings()}
-                className="min-w-0 min-h-[40px] px-1.5 rounded-xl text-[12px] font-semibold whitespace-nowrap overflow-hidden truncate active:opacity-85"
-                style={{
-                  backgroundColor: aiDraftsDirty ? c.accent : c.accentSoft,
-                  color: aiDraftsDirty ? '#FFFFFF' : c.accent,
-                }}
-              >
-                保存配置
-              </button>
-              <button
-                type="button"
-                onPointerDown={(e) => e.preventDefault()}
-                onClick={() => void handleFetchAiModels()}
-                disabled={loadingModels}
-                className="min-w-0 min-h-[40px] px-1.5 rounded-xl border text-[12px] font-semibold whitespace-nowrap overflow-hidden truncate flex items-center justify-center gap-1 disabled:opacity-55 active:opacity-80"
-                style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
-              >
-                {loadingModels && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
-                <span className="truncate">{loadingModels ? '拉取中' : '拉取模型'}</span>
-              </button>
-              <button
-                type="button"
-                onPointerDown={(e) => e.preventDefault()}
-                onClick={() => void handleTestAiConnection()}
-                disabled={testingAi}
-                className="min-w-0 min-h-[40px] px-1.5 rounded-xl border text-[12px] font-semibold whitespace-nowrap overflow-hidden truncate flex items-center justify-center gap-1 disabled:opacity-55 active:opacity-80"
-                style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
-              >
-                {testingAi && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
-                <span className="truncate">{testingAi ? '测试中' : '测试连接'}</span>
-              </button>
-            </div>
+                  {/* Provider Preset Chips */}
+                  <div className="space-y-2">
+                    <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
+                      快速网关预设
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {AI_PROVIDER_PRESETS.map((preset) => {
+                        const active = activePresetId === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onPointerDown={(e) => e.preventDefault()}
+                            onClick={() => void handleSelectAiPreset(preset)}
+                            title={preset.note}
+                            className="min-h-[34px] px-2.5 rounded-xl border text-[12px] font-medium whitespace-nowrap transition-colors active:opacity-80"
+                            style={{
+                              backgroundColor: active ? c.accentSoft : c.input,
+                              borderColor: active ? c.accent : c.border,
+                              color: active ? c.accent : c.secondary,
+                            }}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-            {modelsErr && (
-              <div
-                className="rounded-xl px-3 py-2 text-[11.5px] flex items-start gap-1.5 break-words"
-                style={{
-                  backgroundColor: 'rgba(239, 68, 68, 0.1)',
-                  color: '#EF4444',
-                }}
-              >
-                <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                <span>{modelsErr}</span>
-              </div>
-            )}
+                  {/* Credentials & Models */}
+                  <div className="space-y-3 pt-2 border-t" style={{ borderColor: c.border }}>
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="mobile-ai-baseurl-input"
+                        className="text-[12px] font-medium block"
+                        style={{ color: c.secondary }}
+                      >
+                        API Base URL
+                      </label>
+                      <input
+                        id="mobile-ai-baseurl-input"
+                        type="url"
+                        inputMode="url"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={aiBaseUrlDraft}
+                        onChange={(e) => {
+                          aiModelsSeqRef.current += 1;
+                          aiTestSeqRef.current += 1;
+                          setLoadingModels(false);
+                          setTestingAi(false);
+                          setFetchedModels([]);
+                          setModelsErr(null);
+                          setAiBaseUrlDraft(e.target.value);
+                          setAiDraftsDirty(true);
+                          if (aiBaseUrlErr) setAiBaseUrlErr(null);
+                          setAiTestResult(null);
+                          setAiTestErr(null);
+                        }}
+                        onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
+                        placeholder="https://api.openai.com/v1 或 https://your-gateway.example/v1"
+                        className="w-full min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
+                        style={{
+                          backgroundColor: c.input,
+                          borderColor: aiBaseUrlErr ? '#EF4444' : c.border,
+                          color: c.text,
+                        }}
+                      />
+                      {aiBaseUrlErr && (
+                        <span className="block text-[11px] text-red-500">{aiBaseUrlErr}</span>
+                      )}
+                    </div>
 
-            {(aiTestResult || aiTestErr) && (
-              <div
-                className="rounded-xl border px-3 py-2 text-[11.5px] space-y-1 break-words"
-                style={{
-                  backgroundColor: aiTestResult?.ok
-                    ? 'rgba(16, 185, 129, 0.1)'
-                    : 'rgba(239, 68, 68, 0.1)',
-                  borderColor: aiTestResult?.ok
-                    ? 'rgba(16, 185, 129, 0.35)'
-                    : 'rgba(239, 68, 68, 0.35)',
-                  color: aiTestResult?.ok ? '#10B981' : '#EF4444',
-                }}
-              >
-                <div className="flex items-center gap-1.5 font-semibold min-w-0">
-                  {aiTestResult?.ok ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                  ) : (
-                    <XCircle className="w-3.5 h-3.5 shrink-0" />
-                  )}
-                  <span className="truncate">
-                    {aiTestResult
-                      ? aiTestResult.ok
-                        ? `连接成功 · ${aiTestResult.latencyMs}ms · ${aiTestResult.model}`
-                        : `连接失败 · ${aiTestResult.latencyMs}ms`
-                      : aiTestErr}
-                  </span>
-                </div>
-                {aiTestResult?.reply && (
-                  <p className="text-[11px] opacity-90 line-clamp-2" style={{ color: c.text }}>
-                    回复：{aiTestResult.reply}
-                  </p>
-                )}
-              </div>
-            )}
-
-            {/* Main Model */}
-            <div className="space-y-1.5">
-              <label
-                htmlFor="mobile-ai-model-input"
-                className="text-[12px] font-medium block"
-                style={{ color: c.secondary }}
-              >
-                主模型 (aiModel)
-              </label>
-              <input
-                id="mobile-ai-model-input"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                value={aiModelDraft}
-                onChange={(e) => {
-                  setAiModelDraft(e.target.value);
-                  setAiDraftsDirty(true);
-                }}
-                onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
-                placeholder="例如 gpt-4o-mini / deepseek-chat"
-                className="w-full min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
-                style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
-              />
-              {fetchedModels.length > 0 && (
-                <div className="space-y-1.5">
-                  <select
-                    value={fetchedModels.some((m) => m.id === aiModelDraft) ? aiModelDraft : ''}
-                    onChange={(e) => {
-                      const chosen = e.target.value;
-                      if (!chosen) return;
-                      setAiModelDraft(chosen);
-                      void commitAiSettings({
-                        silentIfUnchanged: true,
-                        overrides: { model: chosen },
-                      });
-                    }}
-                    className="w-full min-w-0 min-h-[38px] px-2.5 rounded-xl border font-mono text-[12px] outline-none"
-                    style={{ backgroundColor: c.card, borderColor: c.border, color: c.text }}
-                    aria-label="从列表选择主模型"
-                  >
-                    <option value="">从已拉取列表快速选择主模型 ({fetchedModels.length})</option>
-                    {fetchedModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.displayName || m.id}
-                      </option>
-                    ))}
-                  </select>
-                  <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                    {fetchedModels.slice(0, 12).map((m) => {
-                      const active = aiModelDraft === m.id;
-                      return (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="mobile-ai-apikey-input"
+                          className="text-[12px] font-medium"
+                          style={{ color: c.secondary }}
+                        >
+                          API Key
+                        </label>
+                        {aiDraftIsLocal && (
+                          <span className="text-[11px]" style={{ color: c.muted }}>
+                            本地服务可留空
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className="flex items-center gap-1 pr-1.5 rounded-xl border"
+                        style={{ backgroundColor: c.input, borderColor: c.border }}
+                      >
+                        <input
+                          id="mobile-ai-apikey-input"
+                          type={showApiKey ? 'text' : 'password'}
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={aiApiKeyDraft}
+                          onChange={(e) => {
+                            aiModelsSeqRef.current += 1;
+                            aiTestSeqRef.current += 1;
+                            setLoadingModels(false);
+                            setTestingAi(false);
+                            setFetchedModels([]);
+                            setModelsErr(null);
+                            setAiApiKeyDraft(e.target.value);
+                            setAiDraftsDirty(true);
+                            setAiTestResult(null);
+                            setAiTestErr(null);
+                          }}
+                          onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
+                          placeholder={
+                            aiDraftIsLocal ? '本地 Ollama 通常无需填写' : '输入 sk-... 或网关密钥'
+                          }
+                          className="flex-1 min-w-0 min-h-[42px] px-3 bg-transparent font-mono text-[12.5px] outline-none"
+                          style={{ color: c.text }}
+                        />
                         <button
-                          key={`main-${m.id}`}
                           type="button"
                           onPointerDown={(e) => e.preventDefault()}
-                          onClick={() => {
-                            setAiModelDraft(m.id);
+                          onClick={() => setShowApiKey((v) => !v)}
+                          className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 active:opacity-70"
+                          style={{ color: c.muted }}
+                          aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
+                        >
+                          {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Action Row */}
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.preventDefault()}
+                        onClick={() => void commitAiSettings()}
+                        className="min-w-0 min-h-[40px] px-1.5 rounded-xl text-[12px] font-semibold whitespace-nowrap overflow-hidden truncate active:opacity-85"
+                        style={{
+                          backgroundColor: aiDraftsDirty ? c.accent : c.accentSoft,
+                          color: aiDraftsDirty ? '#FFFFFF' : c.accent,
+                        }}
+                      >
+                        保存配置
+                      </button>
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.preventDefault()}
+                        onClick={() => void handleFetchAiModels()}
+                        disabled={loadingModels}
+                        className="min-w-0 min-h-[40px] px-1.5 rounded-xl border text-[12px] font-semibold whitespace-nowrap overflow-hidden truncate flex items-center justify-center gap-1 disabled:opacity-55 active:opacity-80"
+                        style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+                      >
+                        {loadingModels && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+                        <span className="truncate">{loadingModels ? '拉取中' : '拉取模型'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.preventDefault()}
+                        onClick={() => void handleTestAiConnection()}
+                        disabled={testingAi}
+                        className="min-w-0 min-h-[40px] px-1.5 rounded-xl border text-[12px] font-semibold whitespace-nowrap overflow-hidden truncate flex items-center justify-center gap-1 disabled:opacity-55 active:opacity-80"
+                        style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+                      >
+                        {testingAi && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+                        <span className="truncate">{testingAi ? '测试中' : '测试连接'}</span>
+                      </button>
+                    </div>
+
+                    {modelsErr && (
+                      <div
+                        className="rounded-xl px-3 py-2 text-[11.5px] flex items-start gap-1.5 break-words"
+                        style={{ backgroundColor: 'rgba(239, 68, 68, 0.1)', color: '#EF4444' }}
+                      >
+                        <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>{modelsErr}</span>
+                      </div>
+                    )}
+
+                    {(aiTestResult || aiTestErr) && (
+                      <div
+                        className="rounded-xl border px-3 py-2 text-[11.5px] space-y-1 break-words"
+                        style={{
+                          backgroundColor: aiTestResult?.ok
+                            ? 'rgba(16, 185, 129, 0.1)'
+                            : 'rgba(239, 68, 68, 0.1)',
+                          borderColor: aiTestResult?.ok
+                            ? 'rgba(16, 185, 129, 0.35)'
+                            : 'rgba(239, 68, 68, 0.35)',
+                          color: aiTestResult?.ok ? '#10B981' : '#EF4444',
+                        }}
+                      >
+                        <div className="flex items-center gap-1.5 font-semibold min-w-0">
+                          {aiTestResult?.ok ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                          <span className="truncate">
+                            {aiTestResult
+                              ? aiTestResult.ok
+                                ? `连接成功 · ${aiTestResult.latencyMs}ms · ${aiTestResult.model}`
+                                : `连接失败 · ${aiTestResult.latencyMs}ms`
+                              : aiTestErr}
+                          </span>
+                        </div>
+                        {aiTestResult?.reply && (
+                          <p className="text-[11px] opacity-90 line-clamp-2" style={{ color: c.text }}>
+                            回复：{aiTestResult.reply}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Main Model */}
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="mobile-ai-model-input"
+                        className="text-[12px] font-medium block"
+                        style={{ color: c.secondary }}
+                      >
+                        主模型
+                        <span className="text-[11px] ml-1.5 opacity-75" style={{ color: c.muted }}>
+                          问答 / 精修 / 书源规则
+                        </span>
+                      </label>
+                      <input
+                        id="mobile-ai-model-input"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        value={aiModelDraft}
+                        onChange={(e) => {
+                          setAiModelDraft(e.target.value);
+                          setAiDraftsDirty(true);
+                        }}
+                        onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
+                        placeholder="例如 gpt-4o-mini / deepseek-chat"
+                        className="w-full min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
+                        style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+                      />
+                      {fetchedModels.length > 0 && (
+                        <div className="space-y-1.5">
+                          <select
+                            value={
+                              fetchedModels.some((m) => m.id === aiModelDraft) ? aiModelDraft : ''
+                            }
+                            onChange={(e) => {
+                              const chosen = e.target.value;
+                              if (!chosen) return;
+                              setAiModelDraft(chosen);
+                              void commitAiSettings({
+                                silentIfUnchanged: true,
+                                overrides: { model: chosen },
+                              });
+                            }}
+                            className="w-full min-w-0 min-h-[38px] px-2.5 rounded-xl border font-mono text-[12px] outline-none"
+                            style={{ backgroundColor: c.card, borderColor: c.border, color: c.text }}
+                            aria-label="从列表选择主模型"
+                          >
+                            <option value="">
+                              从已拉取列表快速选择主模型 ({fetchedModels.length})
+                            </option>
+                            {fetchedModels.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.displayName || m.id}
+                              </option>
+                            ))}
+                          </select>
+                          <div className="flex flex-wrap gap-1.5 pb-0.5">
+                            {fetchedModels.slice(0, 12).map((m) => {
+                              const active = aiModelDraft === m.id;
+                              return (
+                                <button
+                                  key={`main-${m.id}`}
+                                  type="button"
+                                  onPointerDown={(e) => e.preventDefault()}
+                                  onClick={() => {
+                                    setAiModelDraft(m.id);
+                                    void commitAiSettings({
+                                      silentIfUnchanged: true,
+                                      overrides: { model: m.id },
+                                    });
+                                  }}
+                                  className="min-h-[30px] px-2 rounded-lg border font-mono text-[11px] whitespace-nowrap shrink-0"
+                                  style={{
+                                    backgroundColor: active ? c.accentSoft : c.input,
+                                    borderColor: active ? c.accent : c.border,
+                                    color: active ? c.accent : c.secondary,
+                                  }}
+                                >
+                                  {m.id}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Memory Model */}
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="mobile-ai-memory-model-input"
+                        className="text-[12px] font-medium block"
+                        style={{ color: c.secondary }}
+                      >
+                        记忆小模型
+                        <span className="text-[11px] ml-1.5 opacity-75" style={{ color: c.muted }}>
+                          章节摘要与人物沉淀
+                        </span>
+                      </label>
+                      <input
+                        id="mobile-ai-memory-model-input"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        value={aiMemoryModelDraft}
+                        onChange={(e) => {
+                          setAiMemoryModelDraft(e.target.value);
+                          setAiDraftsDirty(true);
+                        }}
+                        onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
+                        placeholder="留空则复用主模型，推荐填便宜快模型"
+                        className="w-full min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
+                        style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+                      />
+                      {fetchedModels.length > 0 && (
+                        <select
+                          value={
+                            fetchedModels.some((m) => m.id === aiMemoryModelDraft)
+                              ? aiMemoryModelDraft
+                              : ''
+                          }
+                          onChange={(e) => {
+                            const chosen = e.target.value;
+                            setAiMemoryModelDraft(chosen);
                             void commitAiSettings({
                               silentIfUnchanged: true,
-                              overrides: { model: m.id },
+                              overrides: { memoryModel: chosen },
                             });
                           }}
-                          className="min-h-[30px] px-2 rounded-lg border font-mono text-[11px] whitespace-nowrap shrink-0"
-                          style={{
-                            backgroundColor: active ? c.accentSoft : c.input,
-                            borderColor: active ? c.accent : c.border,
-                            color: active ? c.accent : c.secondary,
-                          }}
+                          className="w-full min-w-0 min-h-[38px] px-2.5 rounded-xl border font-mono text-[12px] outline-none"
+                          style={{ backgroundColor: c.card, borderColor: c.border, color: c.text }}
+                          aria-label="从列表选择记忆小模型"
                         >
-                          {m.id}
-                        </button>
-                      );
-                    })}
+                          <option value="">留空（复用主模型）或快速选择…</option>
+                          {fetchedModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.displayName || m.id}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
-            </div>
+                </section>
 
-            {/* Memory Model */}
-            <div className="space-y-1.5">
-              <label
-                htmlFor="mobile-ai-memory-model-input"
-                className="text-[12px] font-medium block"
-                style={{ color: c.secondary }}
-              >
-                记忆小模型 (aiMemoryModel)
-              </label>
-              <input
-                id="mobile-ai-memory-model-input"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                value={aiMemoryModelDraft}
-                onChange={(e) => {
-                  setAiMemoryModelDraft(e.target.value);
-                  setAiDraftsDirty(true);
-                }}
-                onBlur={() => void commitAiSettings({ silentIfUnchanged: true })}
-                placeholder="留空则复用主模型，推荐填便宜快模型"
-                className="w-full min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[12.5px] outline-none"
-                style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
-              />
-              {fetchedModels.length > 0 && (
-                <select
-                  value={
-                    fetchedModels.some((m) => m.id === aiMemoryModelDraft)
-                      ? aiMemoryModelDraft
-                      : ''
-                  }
-                  onChange={(e) => {
-                    const chosen = e.target.value;
-                    setAiMemoryModelDraft(chosen);
-                    void commitAiSettings({
-                      silentIfUnchanged: true,
-                      overrides: { memoryModel: chosen },
-                    });
-                  }}
-                  className="w-full min-w-0 min-h-[38px] px-2.5 rounded-xl border font-mono text-[12px] outline-none"
-                  style={{ backgroundColor: c.card, borderColor: c.border, color: c.text }}
-                  aria-label="从列表选择记忆小模型"
+                {/* Card 2: 自动 RAG 记忆与省钱护栏 */}
+                <section
+                  className="rounded-2xl border p-4 space-y-3.5"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
                 >
-                  <option value="">留空（复用主模型）或快速选择…</option>
-                  {fetchedModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.displayName || m.id}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-          </div>
+                  <div className="flex items-center gap-2">
+                    <Timer className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
+                    <h3 className="text-[15px] font-bold">自动 RAG 记忆与省钱护栏</h3>
+                  </div>
 
-          {/* c. Auto-RAG & Token Guardrails */}
-          <div className="space-y-3.5 pt-2 border-t" style={{ borderColor: c.border }}>
-            <MobileToggleRow
-              label="读完章节自动沉淀 RAG 记忆"
-              subtitle="在当前章停留≥8秒翻到下一章时后台静默沉淀"
-              checked={settings.aiAutoMemoryEnabled}
-              isDark={isDark}
-              accent={c.accent}
-              borderColor={c.border}
-              textColor={c.text}
-              subtitleColor={c.muted}
-              onChange={(v) => void updateSettings({ aiAutoMemoryEnabled: v })}
-            />
+                  <MobileToggleRow
+                    label="读完章节自动沉淀 RAG 记忆"
+                    subtitle="在当前章停留≥8秒翻到下一章时后台静默沉淀"
+                    checked={settings.aiAutoMemoryEnabled}
+                    isDark={isDark}
+                    accent={c.accent}
+                    borderColor={c.border}
+                    textColor={c.text}
+                    subtitleColor={c.muted}
+                    onChange={(v) => void updateSettings({ aiAutoMemoryEnabled: v })}
+                  />
 
-            <div className="space-y-2">
-              <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
-                自动沉淀频率
-              </span>
-              <div className="grid grid-cols-3 gap-2">
-                {AI_BATCH_OPTIONS.map((opt) => {
-                  const active = settings.aiAutoMemoryBatchSize === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => void updateSettings({ aiAutoMemoryBatchSize: opt.value })}
-                      className="min-h-[48px] px-1.5 py-1.5 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition-colors"
-                      style={{
-                        backgroundColor: active ? c.accentSoft : c.input,
-                        borderColor: active ? c.accent : c.border,
-                        color: active ? c.accent : c.secondary,
-                      }}
-                    >
-                      <span className="text-[12.5px] font-semibold whitespace-nowrap">
-                        {opt.label}
+                  <div className="space-y-2 pt-2 border-t" style={{ borderColor: c.border }}>
+                    <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
+                      自动沉淀频率
+                    </span>
+                    <div className="grid grid-cols-3 gap-2">
+                      {AI_BATCH_OPTIONS.map((opt) => {
+                        const active = settings.aiAutoMemoryBatchSize === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => void updateSettings({ aiAutoMemoryBatchSize: opt.value })}
+                            className="min-h-[48px] px-1.5 py-1.5 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition-colors"
+                            style={{
+                              backgroundColor: active ? c.accentSoft : c.input,
+                              borderColor: active ? c.accent : c.border,
+                              color: active ? c.accent : c.secondary,
+                            }}
+                          >
+                            <span className="text-[12.5px] font-semibold whitespace-nowrap">
+                              {opt.label}
+                            </span>
+                            <span className="text-[10px] opacity-80 whitespace-nowrap">
+                              {opt.hint}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 pt-2 border-t" style={{ borderColor: c.border }}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-medium" style={{ color: c.secondary }}>
+                        每日调用上限
                       </span>
-                      <span className="text-[10px] opacity-80 whitespace-nowrap">{opt.hint}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[12px] font-medium" style={{ color: c.secondary }}>
-                  每日调用上限
-                </span>
-                <span className="text-[11px] font-mono" style={{ color: c.muted }}>
-                  {settings.aiDailyCallLimit === 0
-                    ? '不限次数'
-                    : `${settings.aiDailyCallLimit} 次/天`}
-                </span>
-              </div>
-              <div className="grid grid-cols-4 gap-1.5">
-                {AI_DAILY_LIMIT_PRESETS.map((preset) => {
-                  const active = settings.aiDailyCallLimit === preset.value;
-                  return (
-                    <button
-                      key={preset.value}
-                      type="button"
-                      onClick={() => void commitAiDailyLimit(String(preset.value))}
-                      className="min-h-[38px] rounded-xl border text-[12px] font-medium font-mono whitespace-nowrap"
-                      style={{
-                        backgroundColor: active ? c.accentSoft : c.input,
-                        borderColor: active ? c.accent : c.border,
-                        color: active ? c.accent : c.secondary,
-                      }}
-                    >
-                      {preset.label}
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  min={0}
-                  max={10000}
-                  value={aiDailyLimitDraft}
-                  onChange={(e) => {
-                    setAiDailyLimitDraft(e.target.value);
-                    setAiDailyLimitDirty(true);
-                  }}
-                  onBlur={() => void commitAiDailyLimit()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') e.currentTarget.blur();
-                  }}
-                  placeholder="0..10000（0 表示不限）"
-                  className="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl border font-mono text-[13px] outline-none"
-                  style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
-                  aria-label="自定义每日调用上限"
-                />
-                <button
-                  type="button"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => void commitAiDailyLimit()}
-                  disabled={!aiDailyLimitDirty}
-                  className="min-h-[40px] px-3.5 rounded-xl text-[12.5px] font-semibold shrink-0 whitespace-nowrap disabled:opacity-45"
-                  style={{
-                    backgroundColor: aiDailyLimitDirty ? c.accent : c.input,
-                    color: aiDailyLimitDirty ? '#FFFFFF' : c.secondary,
-                  }}
-                >
-                  应用
-                </button>
-              </div>
-            </div>
-
-            <MobileRangeRow
-              label="单次上下文上限"
-              value={settings.aiMaxContextChars}
-              suffix=" 字"
-              min={4000}
-              max={24000}
-              step={1000}
-              accent={c.accent}
-              labelColor={c.secondary}
-              valueColor={c.text}
-              onChange={(v) => void updateSettings({ aiMaxContextChars: v }, { debounce: true })}
-            />
-          </div>
-
-          {/* d. Token 消耗仪表盘 */}
-          <div className="space-y-3 pt-2 border-t" style={{ borderColor: c.border }}>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[12.5px] font-semibold" style={{ color: c.text }}>
-                Token 消耗仪表盘
-              </span>
-              <button
-                type="button"
-                onClick={() => void handleRefreshAiUsage()}
-                disabled={refreshingUsage}
-                className="min-h-[32px] px-2 rounded-lg text-[11px] flex items-center gap-1 active:opacity-70"
-                style={{ color: c.muted }}
-                aria-label="刷新 Token 用量统计"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${refreshingUsage ? 'animate-spin' : ''}`} />
-                <span>刷新</span>
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <StatTile
-                label="今日调用"
-                value={`${todayCalls} 次`}
-                bg={c.input}
-                text={c.text}
-                muted={c.muted}
-              />
-              <StatTile
-                label="今日 Token"
-                value={formatTokenCount(todayTokens)}
-                bg={c.input}
-                text={c.accent}
-                muted={c.muted}
-              />
-              <StatTile
-                label="累计调用"
-                value={`${totalCalls} 次`}
-                bg={c.input}
-                text={c.text}
-                muted={c.muted}
-              />
-              <StatTile
-                label="累计 Token"
-                value={formatTokenCount(totalTokens)}
-                bg={c.input}
-                text={c.text}
-                muted={c.muted}
-              />
-            </div>
-
-            {!confirmClearCache ? (
-              <button
-                type="button"
-                onClick={() => setConfirmClearCache(true)}
-                className="w-full min-h-[42px] rounded-xl border text-[13px] font-medium flex items-center justify-center gap-1.5 active:opacity-80"
-                style={{
-                  backgroundColor: 'rgba(239, 68, 68, 0.08)',
-                  borderColor: 'rgba(239, 68, 68, 0.3)',
-                  color: '#EF4444',
-                }}
-              >
-                <Trash2 className="w-4 h-4" />
-                <span>清空全部 AI 缓存</span>
-              </button>
-            ) : (
-              <div
-                className="rounded-xl border p-2.5 space-y-2"
-                style={{
-                  backgroundColor: 'rgba(239, 68, 68, 0.08)',
-                  borderColor: 'rgba(239, 68, 68, 0.35)',
-                }}
-              >
-                <p className="text-[12px] text-center" style={{ color: c.text }}>
-                  确定清空全部书籍的 AI 记忆与对话缓存吗？
-                </p>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    disabled={clearingCache}
-                    onClick={() => setConfirmClearCache(false)}
-                    className="min-h-[38px] rounded-xl border text-[12.5px] font-medium"
-                    style={{ backgroundColor: c.card, borderColor: c.border, color: c.text }}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    disabled={clearingCache}
-                    onClick={() => void handleClearAllAiCache()}
-                    className="min-h-[38px] rounded-xl text-[12.5px] font-semibold text-white flex items-center justify-center gap-1 disabled:opacity-55"
-                    style={{ backgroundColor: '#EF4444' }}
-                  >
-                    {clearingCache && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    <span>确认清空</span>
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </section>
-
-        {/* Grouped Card 1: 阅读默认外观与翻页 */}
-        <section
-          className="rounded-2xl border p-4 space-y-4"
-          style={{ backgroundColor: c.card, borderColor: c.border }}
-        >
-          <div className="flex items-center gap-2">
-            <BookOpen className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
-            <h2 className="text-[15px] font-bold">阅读默认外观与翻页</h2>
-          </div>
-
-          {/* 6 Reading Theme Swatches */}
-          <div className="space-y-2">
-            <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
-              阅读主题背景
-            </span>
-            <div className="grid grid-cols-3 gap-2">
-              {MOBILE_READING_THEMES.map((theme) => {
-                const active = settings.mobileThemeId === theme.id;
-                return (
-                  <button
-                    key={theme.id}
-                    type="button"
-                    onClick={() => void updateSettings({ mobileThemeId: theme.id })}
-                    className="min-h-[48px] px-2 py-2 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition-all"
-                    style={{
-                      backgroundColor: theme.bg,
-                      borderColor: active ? c.accent : theme.border,
-                      boxShadow: active ? `0 0 0 1.5px ${c.accent}` : undefined,
-                    }}
-                  >
-                    <span
-                      className="text-[13px] font-semibold whitespace-nowrap"
-                      style={{ color: theme.text }}
-                    >
-                      {theme.shortName}
-                    </span>
-                    <span className="text-[10px] opacity-75" style={{ color: theme.secondary }}>
-                      {theme.isDark ? '夜间' : '日间'}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* 4 Page-turn Mode Pills */}
-          <div className="space-y-2">
-            <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
-              默认翻页方式
-            </span>
-            <div className="grid grid-cols-2 gap-2">
-              {PAGE_TURN_OPTIONS.map((opt) => {
-                const active = (settings.mobilePageTurnMode || 'slide') === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => void updateSettings({ mobilePageTurnMode: opt.id })}
-                    className="min-h-[40px] rounded-xl border text-[13px] font-medium transition-colors"
-                    style={{
-                      backgroundColor: active ? c.accentSoft : c.input,
-                      borderColor: active ? c.accent : c.border,
-                      color: active ? c.accent : c.secondary,
-                    }}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Typography Sliders */}
-          <div className="space-y-3.5 pt-1 border-t" style={{ borderColor: c.border }}>
-            <MobileRangeRow
-              label="正文字号"
-              value={settings.mobileFontSize}
-              suffix="px"
-              min={14}
-              max={30}
-              step={1}
-              accent={c.accent}
-              labelColor={c.secondary}
-              valueColor={c.text}
-              onChange={(v) => void updateSettings({ mobileFontSize: v }, { debounce: true })}
-            />
-
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[13px]" style={{ color: c.secondary }}>
-                  行高预设
-                </span>
-                <span
-                  className="text-[13px] font-mono font-semibold shrink-0 whitespace-nowrap"
-                  style={{ color: c.text }}
-                >
-                  {settings.mobileLineHeight.toFixed(2)}
-                </span>
-              </div>
-              <div className="grid grid-cols-3 gap-2">
-                {LINE_HEIGHT_PRESETS.map((preset) => {
-                  const active = Math.abs(settings.mobileLineHeight - preset.value) < 0.02;
-                  return (
-                    <button
-                      key={preset.value}
-                      type="button"
-                      onClick={() => void updateSettings({ mobileLineHeight: preset.value })}
-                      className="min-h-[40px] rounded-xl border text-[12px] font-medium whitespace-nowrap"
-                      style={{
-                        backgroundColor: active ? c.accentSoft : c.input,
-                        borderColor: active ? c.accent : c.border,
-                        color: active ? c.accent : c.secondary,
-                      }}
-                    >
-                      {preset.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <span className="text-[13px] block" style={{ color: c.secondary }}>
-                段首缩进
-              </span>
-              <div className="grid grid-cols-3 gap-2">
-                {(
-                  [
-                    { label: '不缩进', indent: false, skipFirst: false },
-                    { label: '全段空两格', indent: true, skipFirst: false },
-                    { label: '首段不空', indent: true, skipFirst: true },
-                  ] as const
-                ).map((opt) => {
-                  const active =
-                    settings.textIndent === opt.indent &&
-                    (opt.indent ? settings.mobileSkipFirstIndent === opt.skipFirst : true);
-                  return (
-                    <button
-                      key={opt.label}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() =>
-                        void updateSettings({
-                          textIndent: opt.indent,
-                          mobileSkipFirstIndent: opt.skipFirst,
-                        })
-                      }
-                      className="min-h-[40px] rounded-xl border text-[12px] font-medium whitespace-nowrap"
-                      style={{
-                        backgroundColor: active ? c.accentSoft : c.input,
-                        borderColor: active ? c.accent : c.border,
-                        color: active ? c.accent : c.secondary,
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <MobileRangeRow
-              label="段落间距"
-              value={settings.mobileParagraphGap}
-              suffix="px"
-              min={6}
-              max={26}
-              step={2}
-              accent={c.accent}
-              labelColor={c.secondary}
-              valueColor={c.text}
-              onChange={(v) => void updateSettings({ mobileParagraphGap: v }, { debounce: true })}
-            />
-
-            <MobileRangeRow
-              label="左右页边距"
-              value={settings.mobilePaddingX}
-              suffix="px"
-              min={12}
-              max={32}
-              step={2}
-              accent={c.accent}
-              labelColor={c.secondary}
-              valueColor={c.text}
-              onChange={(v) => void updateSettings({ mobilePaddingX: v }, { debounce: true })}
-            />
-          </div>
-
-          {/* Appearance Toggles */}
-          <div className="divide-y border-t" style={{ borderColor: c.border }}>
-            <MobileToggleRow
-              label="显示章节标题"
-              checked={settings.showChapterTitle}
-              isDark={isDark}
-              accent={c.accent}
-              borderColor={c.border}
-              textColor={c.text}
-              onChange={(v) => void updateSettings({ showChapterTitle: v })}
-            />
-            <MobileToggleRow
-              label="阅读时屏幕常亮"
-              checked={settings.mobileKeepScreenOn}
-              isDark={isDark}
-              accent={c.accent}
-              borderColor={c.border}
-              textColor={c.text}
-              onChange={(v) => void updateSettings({ mobileKeepScreenOn: v })}
-            />
-          </div>
-        </section>
-
-        {/* Grouped Card 2: 自动阅读策略 */}
-        <section
-          className="rounded-2xl border p-4 space-y-4"
-          style={{ backgroundColor: c.card, borderColor: c.border }}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <Timer className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
-              <h2 className="text-[15px] font-bold truncate">自动阅读策略</h2>
-            </div>
-          </div>
-
-          {/* Live Summary */}
-          <div
-            className="rounded-xl px-3 py-2.5 text-[12px] leading-relaxed"
-            style={{ backgroundColor: c.input, color: c.secondary }}
-          >
-            当前策略：<strong style={{ color: c.text }}>{describeAutoReadMode(settings)}</strong>
-          </div>
-
-          {/* Mode Cards */}
-          <div className="grid grid-cols-1 gap-2">
-            {AUTO_READ_MODES.map((m) => {
-              const active = autoPageMode === m.id;
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => void updateSettings({ autoPageMode: m.id })}
-                  className="min-h-[48px] px-3.5 py-2.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors"
-                  style={{
-                    backgroundColor: active ? c.accentSoft : c.input,
-                    borderColor: active ? c.accent : c.border,
-                  }}
-                >
-                  <div className="min-w-0">
-                    <div
-                      className="text-[14px] font-semibold"
-                      style={{ color: active ? c.accent : c.text }}
-                    >
-                      {m.title}
+                      <span className="text-[11px] font-mono" style={{ color: c.muted }}>
+                        {settings.aiDailyCallLimit === 0
+                          ? '不限次数'
+                          : `${settings.aiDailyCallLimit} 次/天`}
+                      </span>
                     </div>
-                    <div className="text-[11px] mt-0.5" style={{ color: c.muted }}>
-                      {m.desc}
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {AI_DAILY_LIMIT_PRESETS.map((preset) => {
+                        const active = settings.aiDailyCallLimit === preset.value;
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            onClick={() => void commitAiDailyLimit(String(preset.value))}
+                            className="min-h-[38px] rounded-xl border text-[12px] font-medium font-mono whitespace-nowrap"
+                            style={{
+                              backgroundColor: active ? c.accentSoft : c.input,
+                              borderColor: active ? c.accent : c.border,
+                              color: active ? c.accent : c.secondary,
+                            }}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        inputMode="numeric"
+                        min={0}
+                        max={10000}
+                        value={aiDailyLimitDraft}
+                        onChange={(e) => {
+                          setAiDailyLimitDraft(e.target.value);
+                          setAiDailyLimitDirty(true);
+                        }}
+                        onBlur={() => void commitAiDailyLimit()}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') e.currentTarget.blur();
+                        }}
+                        placeholder="0..10000（0 表示不限）"
+                        className="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl border font-mono text-[13px] outline-none"
+                        style={{ backgroundColor: c.input, borderColor: c.border, color: c.text }}
+                        aria-label="自定义每日调用上限"
+                      />
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.preventDefault()}
+                        onClick={() => void commitAiDailyLimit()}
+                        disabled={!aiDailyLimitDirty}
+                        className="min-h-[40px] px-3.5 rounded-xl text-[12.5px] font-semibold shrink-0 whitespace-nowrap disabled:opacity-45"
+                        style={{
+                          backgroundColor: aiDailyLimitDirty ? c.accent : c.input,
+                          color: aiDailyLimitDirty ? '#FFFFFF' : c.secondary,
+                        }}
+                      >
+                        应用
+                      </button>
                     </div>
                   </div>
-                  <span
-                    className="w-4 h-4 rounded-full border-2 shrink-0 flex items-center justify-center"
-                    style={{ borderColor: active ? c.accent : c.muted }}
-                  >
-                    {active && (
-                      <span
-                        className="w-2 h-2 rounded-full"
-                        style={{ backgroundColor: c.accent }}
-                      />
-                    )}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
 
-          {/* Mode-Specific Controls */}
-          <div className="space-y-3.5 pt-1 border-t" style={{ borderColor: c.border }}>
-            {autoPageMode === 'fixed' && (
-              <MobileRangeRow
-                label="固定翻页间隔"
-                value={settings.autoPageInterval}
-                suffix=" 秒/页"
-                min={0.5}
-                max={60}
-                step={0.5}
-                accent={c.accent}
-                labelColor={c.secondary}
-                valueColor={c.text}
-                onChange={(v) => void updateSettings({ autoPageInterval: v }, { debounce: true })}
-              />
+                  <div className="pt-2 border-t" style={{ borderColor: c.border }}>
+                    <MobileRangeRow
+                      label="单次上下文上限"
+                      value={settings.aiMaxContextChars}
+                      suffix=" 字"
+                      min={4000}
+                      max={24000}
+                      step={1000}
+                      accent={c.accent}
+                      labelColor={c.secondary}
+                      valueColor={c.text}
+                      onChange={(v) =>
+                        void updateSettings({ aiMaxContextChars: v }, { debounce: true })
+                      }
+                    />
+                  </div>
+                </section>
+
+                {/* Card 3: Token 消耗仪表盘与缓存 */}
+                <section
+                  className="rounded-2xl border p-4 space-y-3"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-[15px] font-bold">Token 消耗仪表盘</h3>
+                    <button
+                      type="button"
+                      onClick={() => void handleRefreshAiUsage()}
+                      disabled={refreshingUsage}
+                      className="min-h-[32px] px-2 rounded-lg text-[11px] flex items-center gap-1 active:opacity-70"
+                      style={{ color: c.muted }}
+                      aria-label="刷新 Token 用量统计"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${refreshingUsage ? 'animate-spin' : ''}`}
+                      />
+                      <span>刷新</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <StatTile
+                      label="今日调用"
+                      value={`${todayCalls} 次`}
+                      bg={c.input}
+                      text={c.text}
+                      muted={c.muted}
+                    />
+                    <StatTile
+                      label="今日 Token"
+                      value={formatTokenCount(todayTokens)}
+                      bg={c.input}
+                      text={c.accent}
+                      muted={c.muted}
+                    />
+                    <StatTile
+                      label="累计调用"
+                      value={`${totalCalls} 次`}
+                      bg={c.input}
+                      text={c.text}
+                      muted={c.muted}
+                    />
+                    <StatTile
+                      label="累计 Token"
+                      value={formatTokenCount(totalTokens)}
+                      bg={c.input}
+                      text={c.text}
+                      muted={c.muted}
+                    />
+                  </div>
+
+                  {!confirmClearCache ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearCache(true)}
+                      className="w-full min-h-[42px] rounded-xl border text-[13px] font-medium flex items-center justify-center gap-1.5 active:opacity-80"
+                      style={{
+                        backgroundColor: 'rgba(239, 68, 68, 0.08)',
+                        borderColor: 'rgba(239, 68, 68, 0.3)',
+                        color: '#EF4444',
+                      }}
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      <span>清空全部 AI 缓存</span>
+                    </button>
+                  ) : (
+                    <div
+                      className="rounded-xl border p-2.5 space-y-2"
+                      style={{
+                        backgroundColor: 'rgba(239, 68, 68, 0.08)',
+                        borderColor: 'rgba(239, 68, 68, 0.35)',
+                      }}
+                    >
+                      <p className="text-[12px] text-center" style={{ color: c.text }}>
+                        确定清空全部书籍的 AI 记忆与对话缓存吗？
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={clearingCache}
+                          onClick={() => setConfirmClearCache(false)}
+                          className="min-h-[38px] rounded-xl border text-[12.5px] font-medium"
+                          style={{ backgroundColor: c.card, borderColor: c.border, color: c.text }}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={clearingCache}
+                          onClick={() => void handleClearAllAiCache()}
+                          className="min-h-[38px] rounded-xl text-[12.5px] font-semibold text-white flex items-center justify-center gap-1 disabled:opacity-55"
+                          style={{ backgroundColor: '#EF4444' }}
+                        >
+                          {clearingCache && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          <span>确认清空</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </section>
+              </>
             )}
 
-            {autoPageMode === 'chars' && (
-              <div className="space-y-3">
-                <MobileRangeRow
-                  label="目标阅读速度"
-                  value={settings.autoPageCharsPerMin}
-                  suffix=" 字/分"
-                  min={100}
-                  max={1500}
-                  step={25}
-                  accent={c.accent}
-                  labelColor={c.secondary}
-                  valueColor={c.text}
-                  onChange={(v) =>
-                    void updateSettings({ autoPageCharsPerMin: v }, { debounce: true })
-                  }
-                />
-                <div className="grid grid-cols-4 gap-2">
-                  {CHAR_SPEED_PRESETS.map((preset) => {
-                    const active = settings.autoPageCharsPerMin === preset.val;
+            {/* ================= Sub-Page 2: 阅读外观与翻页 ================= */}
+            {activeSubPage === 'reading' && (
+              <>
+                <section
+                  className="rounded-2xl border p-4 space-y-4"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
+                >
+                  <div className="space-y-2">
+                    <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
+                      阅读主题背景
+                    </span>
+                    <div className="grid grid-cols-3 gap-2">
+                      {MOBILE_READING_THEMES.map((theme) => {
+                        const active = settings.mobileThemeId === theme.id;
+                        return (
+                          <button
+                            key={theme.id}
+                            type="button"
+                            onClick={() => void updateSettings({ mobileThemeId: theme.id })}
+                            className="min-h-[48px] px-2 py-2 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition-all"
+                            style={{
+                              backgroundColor: theme.bg,
+                              borderColor: active ? c.accent : theme.border,
+                              boxShadow: active ? `0 0 0 1.5px ${c.accent}` : undefined,
+                            }}
+                          >
+                            <span
+                              className="text-[13px] font-semibold whitespace-nowrap"
+                              style={{ color: theme.text }}
+                            >
+                              {theme.shortName}
+                            </span>
+                            <span
+                              className="text-[10px] opacity-75"
+                              style={{ color: theme.secondary }}
+                            >
+                              {theme.isDark ? '夜间' : '日间'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 pt-2 border-t" style={{ borderColor: c.border }}>
+                    <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
+                      默认翻页方式
+                    </span>
+                    <div className="grid grid-cols-2 gap-2">
+                      {PAGE_TURN_OPTIONS.map((opt) => {
+                        const active = (settings.mobilePageTurnMode || 'slide') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => void updateSettings({ mobilePageTurnMode: opt.id })}
+                            className="min-h-[40px] rounded-xl border text-[13px] font-medium transition-colors"
+                            style={{
+                              backgroundColor: active ? c.accentSoft : c.input,
+                              borderColor: active ? c.accent : c.border,
+                              color: active ? c.accent : c.secondary,
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </section>
+
+                <section
+                  className="rounded-2xl border p-4 space-y-3.5"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
+                >
+                  <MobileRangeRow
+                    label="正文字号"
+                    value={settings.mobileFontSize}
+                    suffix="px"
+                    min={14}
+                    max={30}
+                    step={1}
+                    accent={c.accent}
+                    labelColor={c.secondary}
+                    valueColor={c.text}
+                    onChange={(v) => void updateSettings({ mobileFontSize: v }, { debounce: true })}
+                  />
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[13px]" style={{ color: c.secondary }}>
+                        行高预设
+                      </span>
+                      <span
+                        className="text-[13px] font-mono font-semibold shrink-0 whitespace-nowrap"
+                        style={{ color: c.text }}
+                      >
+                        {settings.mobileLineHeight.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {LINE_HEIGHT_PRESETS.map((preset) => {
+                        const active = Math.abs(settings.mobileLineHeight - preset.value) < 0.02;
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            onClick={() => void updateSettings({ mobileLineHeight: preset.value })}
+                            className="min-h-[40px] rounded-xl border text-[12px] font-medium whitespace-nowrap"
+                            style={{
+                              backgroundColor: active ? c.accentSoft : c.input,
+                              borderColor: active ? c.accent : c.border,
+                              color: active ? c.accent : c.secondary,
+                            }}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <span className="text-[13px] block" style={{ color: c.secondary }}>
+                      段首缩进
+                    </span>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(
+                        [
+                          { label: '不缩进', indent: false, skipFirst: false },
+                          { label: '全段空两格', indent: true, skipFirst: false },
+                          { label: '首段不空', indent: true, skipFirst: true },
+                        ] as const
+                      ).map((opt) => {
+                        const active =
+                          settings.textIndent === opt.indent &&
+                          (opt.indent ? settings.mobileSkipFirstIndent === opt.skipFirst : true);
+                        return (
+                          <button
+                            key={opt.label}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() =>
+                              void updateSettings({
+                                textIndent: opt.indent,
+                                mobileSkipFirstIndent: opt.skipFirst,
+                              })
+                            }
+                            className="min-h-[40px] rounded-xl border text-[12px] font-medium whitespace-nowrap"
+                            style={{
+                              backgroundColor: active ? c.accentSoft : c.input,
+                              borderColor: active ? c.accent : c.border,
+                              color: active ? c.accent : c.secondary,
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <MobileRangeRow
+                    label="段落间距"
+                    value={settings.mobileParagraphGap}
+                    suffix="px"
+                    min={6}
+                    max={26}
+                    step={2}
+                    accent={c.accent}
+                    labelColor={c.secondary}
+                    valueColor={c.text}
+                    onChange={(v) =>
+                      void updateSettings({ mobileParagraphGap: v }, { debounce: true })
+                    }
+                  />
+
+                  <MobileRangeRow
+                    label="左右页边距"
+                    value={settings.mobilePaddingX}
+                    suffix="px"
+                    min={12}
+                    max={32}
+                    step={2}
+                    accent={c.accent}
+                    labelColor={c.secondary}
+                    valueColor={c.text}
+                    onChange={(v) => void updateSettings({ mobilePaddingX: v }, { debounce: true })}
+                  />
+
+                  <div className="divide-y border-t" style={{ borderColor: c.border }}>
+                    <MobileToggleRow
+                      label="显示章节标题"
+                      checked={settings.showChapterTitle}
+                      isDark={isDark}
+                      accent={c.accent}
+                      borderColor={c.border}
+                      textColor={c.text}
+                      onChange={(v) => void updateSettings({ showChapterTitle: v })}
+                    />
+                    <MobileToggleRow
+                      label="阅读时屏幕常亮"
+                      checked={settings.mobileKeepScreenOn}
+                      isDark={isDark}
+                      accent={c.accent}
+                      borderColor={c.border}
+                      textColor={c.text}
+                      onChange={(v) => void updateSettings({ mobileKeepScreenOn: v })}
+                    />
+                  </div>
+                </section>
+              </>
+            )}
+
+            {/* ================= Sub-Page 3: 自动阅读策略 ================= */}
+            {activeSubPage === 'autoread' && (
+              <section
+                className="rounded-2xl border p-4 space-y-4"
+                style={{ backgroundColor: c.card, borderColor: c.border }}
+              >
+                <div
+                  className="rounded-xl px-3 py-2.5 text-[12px] leading-relaxed"
+                  style={{ backgroundColor: c.input, color: c.secondary }}
+                >
+                  当前策略：<strong style={{ color: c.text }}>{describeAutoReadMode(settings)}</strong>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2">
+                  {AUTO_READ_MODES.map((m) => {
+                    const active = autoPageMode === m.id;
                     return (
                       <button
-                        key={preset.val}
+                        key={m.id}
                         type="button"
-                        onClick={() => void updateSettings({ autoPageCharsPerMin: preset.val })}
-                        className="min-h-[40px] rounded-xl border text-[12px] font-mono font-medium"
+                        onClick={() => void updateSettings({ autoPageMode: m.id })}
+                        className="min-h-[48px] px-3.5 py-2.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors"
                         style={{
                           backgroundColor: active ? c.accentSoft : c.input,
                           borderColor: active ? c.accent : c.border,
-                          color: active ? c.accent : c.secondary,
                         }}
                       >
-                        {preset.label}
+                        <div className="min-w-0">
+                          <div
+                            className="text-[14px] font-semibold"
+                            style={{ color: active ? c.accent : c.text }}
+                          >
+                            {m.title}
+                          </div>
+                          <div className="text-[11px] mt-0.5" style={{ color: c.muted }}>
+                            {m.desc}
+                          </div>
+                        </div>
+                        <span
+                          className="w-4 h-4 rounded-full border-2 shrink-0 flex items-center justify-center"
+                          style={{ borderColor: active ? c.accent : c.muted }}
+                        >
+                          {active && (
+                            <span
+                              className="w-2 h-2 rounded-full"
+                              style={{ backgroundColor: c.accent }}
+                            />
+                          )}
+                        </span>
                       </button>
                     );
                   })}
                 </div>
-              </div>
-            )}
 
-            {autoPageMode === 'lines' && (
-              <MobileRangeRow
-                label="每行停留时间"
-                value={Number(settings.autoPageSecPerLine.toFixed(1))}
-                suffix=" 秒/行"
-                min={0.3}
-                max={6}
-                step={0.1}
-                accent={c.accent}
-                labelColor={c.secondary}
-                valueColor={c.text}
-                onChange={(v) =>
-                  void updateSettings(
-                    { autoPageSecPerLine: Number(v.toFixed(1)) },
-                    { debounce: true },
-                  )
-                }
-              />
-            )}
+                <div className="space-y-3.5 pt-1 border-t" style={{ borderColor: c.border }}>
+                  {autoPageMode === 'fixed' && (
+                    <MobileRangeRow
+                      label="固定翻页间隔"
+                      value={settings.autoPageInterval}
+                      suffix=" 秒/页"
+                      min={0.5}
+                      max={60}
+                      step={0.5}
+                      accent={c.accent}
+                      labelColor={c.secondary}
+                      valueColor={c.text}
+                      onChange={(v) =>
+                        void updateSettings({ autoPageInterval: v }, { debounce: true })
+                      }
+                    />
+                  )}
 
-            {autoPageMode !== 'fixed' && (
-              <div className="space-y-3 pt-2 border-t" style={{ borderColor: c.border }}>
-                <MobileRangeRow
-                  label="每页额外停顿"
-                  value={settings.autoPageExtraPause}
-                  suffix=" 秒"
-                  min={0}
-                  max={10}
-                  step={0.5}
-                  accent={c.accent}
-                  labelColor={c.secondary}
-                  valueColor={c.text}
-                  onChange={(v) =>
-                    void updateSettings({ autoPageExtraPause: v }, { debounce: true })
-                  }
-                />
-                <MobileRangeRow
-                  label="单页最短停留（下限）"
-                  value={settings.autoPageMinInterval}
-                  suffix=" 秒"
-                  min={0.5}
-                  max={15}
-                  step={0.5}
-                  accent={c.accent}
-                  labelColor={c.secondary}
-                  valueColor={c.text}
-                  onChange={(v) =>
-                    void updateSettings(
-                      {
-                        autoPageMinInterval: v,
-                        ...(v > settings.autoPageMaxInterval ? { autoPageMaxInterval: v } : {}),
-                      },
-                      { debounce: true },
-                    )
-                  }
-                />
-                <MobileRangeRow
-                  label="单页最长停留（上限）"
-                  value={settings.autoPageMaxInterval}
-                  suffix=" 秒"
-                  min={5}
-                  max={120}
-                  step={1}
-                  accent={c.accent}
-                  labelColor={c.secondary}
-                  valueColor={c.text}
-                  onChange={(v) =>
-                    void updateSettings(
-                      {
-                        autoPageMaxInterval: v,
-                        ...(v < settings.autoPageMinInterval ? { autoPageMinInterval: v } : {}),
-                      },
-                      { debounce: true },
-                    )
-                  }
-                />
-              </div>
-            )}
-          </div>
-
-          <div className="border-t" style={{ borderColor: c.border }}>
-            <MobileToggleRow
-              label="自动阅读显示倒计时与统计"
-              checked={settings.autoPageShowCountdown}
-              isDark={isDark}
-              accent={c.accent}
-              borderColor={c.border}
-              textColor={c.text}
-              onChange={(v) => void updateSettings({ autoPageShowCountdown: v })}
-            />
-          </div>
-
-          {/* 3 Sample Duration Preview Cards */}
-          <div className="space-y-2">
-            <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
-              翻页时长估算预览
-            </span>
-            {autoPageMode === 'chars' ? (
-              <div className="grid grid-cols-3 gap-2">
-                {[80, 180, 350].map((chars) => {
-                  const sched = computeAutoPageSchedule(settings, {
-                    visibleChars: chars,
-                    visibleLines: 0,
-                  });
-                  return (
-                    <div
-                      key={chars}
-                      className="rounded-xl border p-2.5 text-center"
-                      style={{ backgroundColor: c.input, borderColor: c.border }}
-                    >
-                      <div className="text-[11px]" style={{ color: c.muted }}>
-                        {chars} 字
+                  {autoPageMode === 'chars' && (
+                    <div className="space-y-3">
+                      <MobileRangeRow
+                        label="目标阅读速度"
+                        value={settings.autoPageCharsPerMin}
+                        suffix=" 字/分"
+                        min={100}
+                        max={1500}
+                        step={25}
+                        accent={c.accent}
+                        labelColor={c.secondary}
+                        valueColor={c.text}
+                        onChange={(v) =>
+                          void updateSettings({ autoPageCharsPerMin: v }, { debounce: true })
+                        }
+                      />
+                      <div className="grid grid-cols-4 gap-2">
+                        {CHAR_SPEED_PRESETS.map((preset) => {
+                          const active = settings.autoPageCharsPerMin === preset.val;
+                          return (
+                            <button
+                              key={preset.val}
+                              type="button"
+                              onClick={() => void updateSettings({ autoPageCharsPerMin: preset.val })}
+                              className="min-h-[40px] rounded-xl border text-[12px] font-mono font-medium"
+                              style={{
+                                backgroundColor: active ? c.accentSoft : c.input,
+                                borderColor: active ? c.accent : c.border,
+                                color: active ? c.accent : c.secondary,
+                              }}
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
                       </div>
-                      <div
-                        className="text-[15px] font-mono font-bold mt-0.5"
-                        style={{ color: c.accent }}
-                      >
-                        {sched.intervalSec}s
-                      </div>
-                      {sched.clamped && (
-                        <div className="text-[10px] text-amber-500 mt-0.5">已截断</div>
-                      )}
                     </div>
-                  );
-                })}
-              </div>
-            ) : autoPageMode === 'lines' ? (
-              <div className="grid grid-cols-3 gap-2">
-                {[3, 8, 15].map((lines) => {
-                  const sched = computeAutoPageSchedule(settings, {
-                    visibleChars: 0,
-                    visibleLines: lines,
-                  });
-                  return (
-                    <div
-                      key={lines}
-                      className="rounded-xl border p-2.5 text-center"
-                      style={{ backgroundColor: c.input, borderColor: c.border }}
-                    >
-                      <div className="text-[11px]" style={{ color: c.muted }}>
-                        {lines} 行
-                      </div>
-                      <div
-                        className="text-[15px] font-mono font-bold mt-0.5"
-                        style={{ color: c.accent }}
-                      >
-                        {sched.intervalSec}s
-                      </div>
-                      {sched.clamped && (
-                        <div className="text-[10px] text-amber-500 mt-0.5">已截断</div>
-                      )}
+                  )}
+
+                  {autoPageMode === 'lines' && (
+                    <MobileRangeRow
+                      label="每行停留时间"
+                      value={Number(settings.autoPageSecPerLine.toFixed(1))}
+                      suffix=" 秒/行"
+                      min={0.3}
+                      max={6}
+                      step={0.1}
+                      accent={c.accent}
+                      labelColor={c.secondary}
+                      valueColor={c.text}
+                      onChange={(v) =>
+                        void updateSettings(
+                          { autoPageSecPerLine: Number(v.toFixed(1)) },
+                          { debounce: true },
+                        )
+                      }
+                    />
+                  )}
+
+                  {autoPageMode !== 'fixed' && (
+                    <div className="space-y-3 pt-2 border-t" style={{ borderColor: c.border }}>
+                      <MobileRangeRow
+                        label="每页额外停顿"
+                        value={settings.autoPageExtraPause}
+                        suffix=" 秒"
+                        min={0}
+                        max={10}
+                        step={0.5}
+                        accent={c.accent}
+                        labelColor={c.secondary}
+                        valueColor={c.text}
+                        onChange={(v) =>
+                          void updateSettings({ autoPageExtraPause: v }, { debounce: true })
+                        }
+                      />
+                      <MobileRangeRow
+                        label="单页最短停留（下限）"
+                        value={settings.autoPageMinInterval}
+                        suffix=" 秒"
+                        min={0.5}
+                        max={15}
+                        step={0.5}
+                        accent={c.accent}
+                        labelColor={c.secondary}
+                        valueColor={c.text}
+                        onChange={(v) =>
+                          void updateSettings(
+                            {
+                              autoPageMinInterval: v,
+                              ...(v > settings.autoPageMaxInterval ? { autoPageMaxInterval: v } : {}),
+                            },
+                            { debounce: true },
+                          )
+                        }
+                      />
+                      <MobileRangeRow
+                        label="单页最长停留（上限）"
+                        value={settings.autoPageMaxInterval}
+                        suffix=" 秒"
+                        min={5}
+                        max={120}
+                        step={1}
+                        accent={c.accent}
+                        labelColor={c.secondary}
+                        valueColor={c.text}
+                        onChange={(v) =>
+                          void updateSettings(
+                            {
+                              autoPageMaxInterval: v,
+                              ...(v < settings.autoPageMinInterval ? { autoPageMinInterval: v } : {}),
+                            },
+                            { debounce: true },
+                          )
+                        }
+                      />
                     </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div
-                className="rounded-xl border p-3 text-[12px] leading-relaxed"
-                style={{ backgroundColor: c.input, borderColor: c.border, color: c.secondary }}
-              >
-                当前每页固定停留{' '}
-                <strong className="font-mono" style={{ color: c.accent }}>
-                  {settings.autoPageInterval}s
-                </strong>
-                ；切换为「按字数智能」或「按行数计算」后，将根据当前屏内容自动调节停留时间。
-              </div>
+                  )}
+                </div>
+
+                <div className="border-t" style={{ borderColor: c.border }}>
+                  <MobileToggleRow
+                    label="自动阅读显示倒计时与统计"
+                    checked={settings.autoPageShowCountdown}
+                    isDark={isDark}
+                    accent={c.accent}
+                    borderColor={c.border}
+                    textColor={c.text}
+                    onChange={(v) => void updateSettings({ autoPageShowCountdown: v })}
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <span className="text-[12px] font-medium block" style={{ color: c.secondary }}>
+                    翻页时长估算预览
+                  </span>
+                  {autoPageMode === 'chars' ? (
+                    <div className="grid grid-cols-3 gap-2">
+                      {[80, 180, 350].map((chars) => {
+                        const sched = computeAutoPageSchedule(settings, {
+                          visibleChars: chars,
+                          visibleLines: 0,
+                        });
+                        return (
+                          <div
+                            key={chars}
+                            className="rounded-xl border p-2.5 text-center"
+                            style={{ backgroundColor: c.input, borderColor: c.border }}
+                          >
+                            <div className="text-[11px]" style={{ color: c.muted }}>
+                              {chars} 字
+                            </div>
+                            <div
+                              className="text-[15px] font-mono font-bold mt-0.5"
+                              style={{ color: c.accent }}
+                            >
+                              {sched.intervalSec}s
+                            </div>
+                            {sched.clamped && (
+                              <div className="text-[10px] text-amber-500 mt-0.5">已截断</div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : autoPageMode === 'lines' ? (
+                    <div className="grid grid-cols-3 gap-2">
+                      {[3, 8, 15].map((lines) => {
+                        const sched = computeAutoPageSchedule(settings, {
+                          visibleChars: 0,
+                          visibleLines: lines,
+                        });
+                        return (
+                          <div
+                            key={lines}
+                            className="rounded-xl border p-2.5 text-center"
+                            style={{ backgroundColor: c.input, borderColor: c.border }}
+                          >
+                            <div className="text-[11px]" style={{ color: c.muted }}>
+                              {lines} 行
+                            </div>
+                            <div
+                              className="text-[15px] font-mono font-bold mt-0.5"
+                              style={{ color: c.accent }}
+                            >
+                              {sched.intervalSec}s
+                            </div>
+                            {sched.clamped && (
+                              <div className="text-[10px] text-amber-500 mt-0.5">已截断</div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div
+                      className="rounded-xl border p-3 text-[12px] leading-relaxed"
+                      style={{ backgroundColor: c.input, borderColor: c.border, color: c.secondary }}
+                    >
+                      当前每页固定停留{' '}
+                      <strong className="font-mono" style={{ color: c.accent }}>
+                        {settings.autoPageInterval}s
+                      </strong>
+                      ；切换为「按字数智能」或「按行数计算」后，将根据当前屏内容自动调节停留时间。
+                    </div>
+                  )}
+                </div>
+              </section>
             )}
-          </div>
-        </section>
 
-        {/* Grouped Card 3: 正文去广告净化 */}
-        <section
-          className="rounded-2xl border p-4 space-y-3.5"
-          style={{ backgroundColor: c.card, borderColor: c.border }}
-        >
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <Filter className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
-              <h2 className="text-[15px] font-bold">正文去广告净化</h2>
-            </div>
-            <p className="text-[11px] leading-relaxed" style={{ color: c.muted }}>
-              规则变更仅对新抓取或刷新的在线章节，以及新导入的本地书籍生效。
-            </p>
-          </div>
-
-          <MobileToggleRow
-            label="启用内置广告与水印过滤"
-            checked={settings.enableBuiltinAdClean}
-            isDark={isDark}
-            accent={c.accent}
-            borderColor={c.border}
-            textColor={c.text}
-            onChange={(v) => void updateSettings({ enableBuiltinAdClean: v })}
-          />
-
-          {/* Add Custom Clean Rule Form */}
-          <div
-            className="rounded-xl border p-3 space-y-2.5"
-            style={{ backgroundColor: c.input, borderColor: c.border }}
-          >
-            <div className="text-[12px] font-semibold" style={{ color: c.secondary }}>
-              添加自定义净化规则
-            </div>
-            <input
-              value={newRuleName}
-              onChange={(e) => setNewRuleName(e.target.value)}
-              placeholder="规则名称（可选，如：去求票提示）"
-              className="w-full min-h-[40px] px-3 rounded-xl border text-[13px] outline-none"
-              style={{ backgroundColor: c.card, borderColor: c.border, color: c.text }}
-            />
-            <input
-              value={newRulePattern}
-              onChange={(e) => {
-                setNewRulePattern(e.target.value);
-                if (newRuleErr) setNewRuleErr(null);
-              }}
-              placeholder={newRuleRegex ? '输入正则表达式（不可匹配空串）' : '输入要屏蔽的文本关键字'}
-              className={`w-full min-h-[40px] px-3 rounded-xl border text-[13px] outline-none ${
-                newRuleRegex ? 'font-mono' : ''
-              }`}
-              style={{
-                backgroundColor: c.card,
-                borderColor: newRuleErr ? '#EF4444' : c.border,
-                color: c.text,
-              }}
-            />
-            {newRuleErr && <p className="text-[11px] text-red-500">{newRuleErr}</p>}
-
-            <div className="flex items-center justify-between gap-2 pt-0.5">
-              <label
-                className="min-h-[40px] flex items-center gap-2 text-[13px] cursor-pointer"
-                style={{ color: c.secondary }}
+            {/* ================= Sub-Page 4: 正文去广告净化 ================= */}
+            {activeSubPage === 'cleaner' && (
+              <section
+                className="rounded-2xl border p-4 space-y-3.5"
+                style={{ backgroundColor: c.card, borderColor: c.border }}
               >
-                <input
-                  type="checkbox"
-                  checked={newRuleRegex}
-                  onChange={(e) => {
-                    setNewRuleRegex(e.target.checked);
-                    if (newRuleErr) setNewRuleErr(null);
-                  }}
-                  className="w-4 h-4 rounded"
-                  style={{ accentColor: c.accent }}
+                <p className="text-[11.5px] leading-relaxed" style={{ color: c.muted }}>
+                  规则变更仅对新抓取或刷新的在线章节，以及新导入的本地书籍生效。
+                </p>
+
+                <MobileToggleRow
+                  label="启用内置广告与水印过滤"
+                  checked={settings.enableBuiltinAdClean}
+                  isDark={isDark}
+                  accent={c.accent}
+                  borderColor={c.border}
+                  textColor={c.text}
+                  onChange={(v) => void updateSettings({ enableBuiltinAdClean: v })}
                 />
-                <span>使用正则</span>
-              </label>
 
-              <button
-                type="button"
-                onClick={() => void handleAddCleanRule()}
-                className="min-h-[40px] px-4 rounded-xl text-[13px] font-semibold flex items-center gap-1 shrink-0"
-                style={{ backgroundColor: c.accent, color: '#FFFFFF' }}
-              >
-                <Plus className="w-4 h-4" />
-                <span>添加规则</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Existing Rule List */}
-          <div className="space-y-2">
-            {settings.customCleanRules.length === 0 ? (
-              <p className="text-[12px] text-center py-2" style={{ color: c.muted }}>
-                暂无自定义净化规则
-              </p>
-            ) : (
-              settings.customCleanRules.map((rule) => (
                 <div
-                  key={rule.id}
-                  className="rounded-xl border px-3 py-2 flex items-center gap-2"
+                  className="rounded-xl border p-3 space-y-2.5"
                   style={{ backgroundColor: c.input, borderColor: c.border }}
+                >
+                  <div className="text-[12px] font-semibold" style={{ color: c.secondary }}>
+                    添加自定义净化规则
+                  </div>
+                  <input
+                    value={newRuleName}
+                    onChange={(e) => setNewRuleName(e.target.value)}
+                    placeholder="规则名称（可选，如：去求票提示）"
+                    className="w-full min-h-[40px] px-3 rounded-xl border text-[13px] outline-none"
+                    style={{ backgroundColor: c.card, borderColor: c.border, color: c.text }}
+                  />
+                  <input
+                    value={newRulePattern}
+                    onChange={(e) => {
+                      setNewRulePattern(e.target.value);
+                      if (newRuleErr) setNewRuleErr(null);
+                    }}
+                    placeholder={
+                      newRuleRegex ? '输入正则表达式（不可匹配空串）' : '输入要屏蔽的文本关键字'
+                    }
+                    className={`w-full min-h-[40px] px-3 rounded-xl border text-[13px] outline-none ${
+                      newRuleRegex ? 'font-mono' : ''
+                    }`}
+                    style={{
+                      backgroundColor: c.card,
+                      borderColor: newRuleErr ? '#EF4444' : c.border,
+                      color: c.text,
+                    }}
+                  />
+                  {newRuleErr && <p className="text-[11px] text-red-500">{newRuleErr}</p>}
+
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <label
+                      className="min-h-[40px] flex items-center gap-2 text-[13px] cursor-pointer"
+                      style={{ color: c.secondary }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={newRuleRegex}
+                        onChange={(e) => {
+                          setNewRuleRegex(e.target.checked);
+                          if (newRuleErr) setNewRuleErr(null);
+                        }}
+                        className="w-4 h-4 rounded"
+                        style={{ accentColor: c.accent }}
+                      />
+                      <span>使用正则</span>
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleAddCleanRule()}
+                      className="min-h-[40px] px-4 rounded-xl text-[13px] font-semibold flex items-center gap-1 shrink-0"
+                      style={{ backgroundColor: c.accent, color: '#FFFFFF' }}
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>添加规则</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  {settings.customCleanRules.length === 0 ? (
+                    <p className="text-[12px] text-center py-2" style={{ color: c.muted }}>
+                      暂无自定义净化规则
+                    </p>
+                  ) : (
+                    settings.customCleanRules.map((rule) => (
+                      <div
+                        key={rule.id}
+                        className="rounded-xl border px-3 py-2 flex items-center gap-2"
+                        style={{ backgroundColor: c.input, borderColor: c.border }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleCleanRule(rule.id)}
+                          className="flex-1 min-w-0 text-left py-1"
+                          style={{ opacity: rule.enabled ? 1 : 0.55 }}
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-[13px] font-medium truncate">{rule.name}</span>
+                            {rule.isRegex && (
+                              <span
+                                className="text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0"
+                                style={{ backgroundColor: c.accentSoft, color: c.accent }}
+                              >
+                                REGEX
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className="text-[11px] font-mono truncate mt-0.5"
+                            style={{ color: c.muted }}
+                          >
+                            {rule.pattern}
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteCleanRule(rule.id)}
+                          className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 text-red-500 active:opacity-70"
+                          aria-label={`删除规则 ${rule.name}`}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+            )}
+
+            {/* ================= Sub-Page 5: 网络、分章正则与导出 ================= */}
+            {activeSubPage === 'advanced' && (
+              <>
+                <section
+                  className="rounded-2xl border p-4 space-y-4"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
+                >
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="mobile-proxy-input"
+                      className="text-[12px] font-medium block"
+                      style={{ color: c.secondary }}
+                    >
+                      HTTP / SOCKS5 代理地址
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="mobile-proxy-input"
+                        value={proxyDraft}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setProxyDraft(val);
+                          setProxyDirty(val.trim() !== settings.proxyUrl);
+                          if (proxyErr) setProxyErr(null);
+                        }}
+                        onBlur={() => void commitProxyUrl()}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') e.currentTarget.blur();
+                        }}
+                        placeholder="留空直连，如 http://127.0.0.1:7890"
+                        className="flex-1 min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[13px] outline-none"
+                        style={{
+                          backgroundColor: c.input,
+                          borderColor: proxyErr ? '#EF4444' : c.border,
+                          color: c.text,
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.preventDefault()}
+                        onClick={() => void commitProxyUrl()}
+                        disabled={!proxyDirty}
+                        className="min-h-[42px] px-3.5 rounded-xl text-[13px] font-semibold shrink-0 whitespace-nowrap disabled:opacity-45"
+                        style={{
+                          backgroundColor: proxyDirty ? c.accent : c.input,
+                          color: proxyDirty ? '#FFFFFF' : c.secondary,
+                        }}
+                      >
+                        保存
+                      </button>
+                    </div>
+                    {proxyErr ? (
+                      <span className="block text-[11px] text-red-500">{proxyErr}</span>
+                    ) : (
+                      <span className="block text-[11px]" style={{ color: c.muted }}>
+                        支持 http / https / socks4 / socks5 / socks5h，可点击保存或失焦保存
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5 pt-2 border-t" style={{ borderColor: c.border }}>
+                    <label
+                      htmlFor="mobile-chapter-regex-input"
+                      className="text-[12px] font-medium block"
+                      style={{ color: c.secondary }}
+                    >
+                      本地 TXT 自定义分章正则
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="mobile-chapter-regex-input"
+                        value={chapterRegexDraft}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setChapterRegexDraft(val);
+                          setChapterRegexDirty(val.trim() !== settings.chapterRegex);
+                          if (chapterRegexErr) setChapterRegexErr(null);
+                        }}
+                        onBlur={() => void commitChapterRegex()}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') e.currentTarget.blur();
+                        }}
+                        placeholder="留空使用默认识别规则"
+                        className="flex-1 min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[13px] outline-none"
+                        style={{
+                          backgroundColor: c.input,
+                          borderColor: chapterRegexErr ? '#EF4444' : c.border,
+                          color: c.text,
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.preventDefault()}
+                        onClick={() => void commitChapterRegex()}
+                        disabled={!chapterRegexDirty}
+                        className="min-h-[42px] px-3.5 rounded-xl text-[13px] font-semibold shrink-0 whitespace-nowrap disabled:opacity-45"
+                        style={{
+                          backgroundColor: chapterRegexDirty ? c.accent : c.input,
+                          color: chapterRegexDirty ? '#FFFFFF' : c.secondary,
+                        }}
+                      >
+                        保存
+                      </button>
+                    </div>
+                    {chapterRegexErr ? (
+                      <span className="block text-[11px] text-red-500">{chapterRegexErr}</span>
+                    ) : (
+                      <span className="block text-[11px]" style={{ color: c.muted }}>
+                        导入本地 TXT 时生效，支持 (?i) 等标志，可点击保存或失焦保存
+                      </span>
+                    )}
+                  </div>
+                </section>
+
+                <section
+                  className="rounded-2xl border p-4 space-y-2.5"
+                  style={{ backgroundColor: c.card, borderColor: c.border }}
                 >
                   <button
                     type="button"
-                    onClick={() => void handleToggleCleanRule(rule.id)}
-                    className="flex-1 min-w-0 text-left py-1"
-                    style={{ opacity: rule.enabled ? 1 : 0.55 }}
+                    onClick={() => void exportActiveBook()}
+                    disabled={!activeBook || exportingBook}
+                    className="w-full min-h-[44px] rounded-xl text-[14px] font-semibold flex items-center justify-center gap-2 disabled:opacity-45"
+                    style={{ backgroundColor: c.accent, color: '#FFFFFF' }}
                   >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="text-[13px] font-medium truncate">{rule.name}</span>
-                      {rule.isRegex && (
-                        <span
-                          className="text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0"
-                          style={{ backgroundColor: c.accentSoft, color: c.accent }}
-                        >
-                          REGEX
-                        </span>
-                      )}
-                    </div>
-                    <div
-                      className="text-[11px] font-mono truncate mt-0.5"
-                      style={{ color: c.muted }}
-                    >
-                      {rule.pattern}
-                    </div>
+                    {exportingBook ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Download className="w-4 h-4" />
+                    )}
+                    <span>{exportingBook ? '正在导出…' : '导出当前书籍 TXT'}</span>
                   </button>
+                  <p className="text-[11px] text-center truncate" style={{ color: c.muted }}>
+                    {activeBook ? `当前书籍：《${activeBook.title}》` : '请先在书架打开一本书籍'}
+                  </p>
+                </section>
 
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteCleanRule(rule.id)}
-                    className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 text-red-500 active:opacity-70"
-                    aria-label={`删除规则 ${rule.name}`}
+                {dataDir && (
+                  <section
+                    className="rounded-2xl border p-3.5 text-[11px] font-mono break-all"
+                    style={{ backgroundColor: c.card, borderColor: c.border, color: c.muted }}
                   >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              ))
+                    数据目录：{dataDir}
+                  </section>
+                )}
+              </>
             )}
           </div>
-        </section>
-
-        {/* Grouped Card 4: 网络与高级设置 */}
-        <section
-          className="rounded-2xl border p-4 space-y-4"
-          style={{ backgroundColor: c.card, borderColor: c.border }}
-        >
-          <div className="flex items-center gap-2">
-            <Shield className="w-4 h-4 shrink-0" style={{ color: c.accent }} />
-            <h2 className="text-[15px] font-bold">网络与高级设置</h2>
-          </div>
-
-          <div className="space-y-1.5">
-            <label
-              htmlFor="mobile-proxy-input"
-              className="text-[12px] font-medium block"
-              style={{ color: c.secondary }}
-            >
-              HTTP / SOCKS5 代理地址
-            </label>
-            <div className="flex items-center gap-2">
-              <input
-                id="mobile-proxy-input"
-                value={proxyDraft}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setProxyDraft(val);
-                  setProxyDirty(val.trim() !== settings.proxyUrl);
-                  if (proxyErr) setProxyErr(null);
-                }}
-                onBlur={() => void commitProxyUrl()}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.currentTarget.blur();
-                  }
-                }}
-                placeholder="留空直连，如 http://127.0.0.1:7890"
-                className="flex-1 min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[13px] outline-none"
-                style={{
-                  backgroundColor: c.input,
-                  borderColor: proxyErr ? '#EF4444' : c.border,
-                  color: c.text,
-                }}
-              />
-              <button
-                type="button"
-                onPointerDown={(e) => e.preventDefault()}
-                onClick={() => void commitProxyUrl()}
-                disabled={!proxyDirty}
-                className="min-h-[42px] px-3.5 rounded-xl text-[13px] font-semibold shrink-0 whitespace-nowrap disabled:opacity-45"
-                style={{
-                  backgroundColor: proxyDirty ? c.accent : c.input,
-                  color: proxyDirty ? '#FFFFFF' : c.secondary,
-                }}
-              >
-                保存
-              </button>
-            </div>
-            {proxyErr ? (
-              <span className="block text-[11px] text-red-500">{proxyErr}</span>
-            ) : (
-              <span className="block text-[11px]" style={{ color: c.muted }}>
-                支持 http / https / socks4 / socks5 / socks5h，可点击保存或失焦保存
-              </span>
-            )}
-          </div>
-
-          <div className="space-y-1.5">
-            <label
-              htmlFor="mobile-chapter-regex-input"
-              className="text-[12px] font-medium block"
-              style={{ color: c.secondary }}
-            >
-              本地 TXT 自定义分章正则
-            </label>
-            <div className="flex items-center gap-2">
-              <input
-                id="mobile-chapter-regex-input"
-                value={chapterRegexDraft}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setChapterRegexDraft(val);
-                  setChapterRegexDirty(val.trim() !== settings.chapterRegex);
-                  if (chapterRegexErr) setChapterRegexErr(null);
-                }}
-                onBlur={() => void commitChapterRegex()}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.currentTarget.blur();
-                  }
-                }}
-                placeholder="留空使用默认识别规则"
-                className="flex-1 min-w-0 min-h-[42px] px-3 rounded-xl border font-mono text-[13px] outline-none"
-                style={{
-                  backgroundColor: c.input,
-                  borderColor: chapterRegexErr ? '#EF4444' : c.border,
-                  color: c.text,
-                }}
-              />
-              <button
-                type="button"
-                onPointerDown={(e) => e.preventDefault()}
-                onClick={() => void commitChapterRegex()}
-                disabled={!chapterRegexDirty}
-                className="min-h-[42px] px-3.5 rounded-xl text-[13px] font-semibold shrink-0 whitespace-nowrap disabled:opacity-45"
-                style={{
-                  backgroundColor: chapterRegexDirty ? c.accent : c.input,
-                  color: chapterRegexDirty ? '#FFFFFF' : c.secondary,
-                }}
-              >
-                保存
-              </button>
-            </div>
-            {chapterRegexErr ? (
-              <span className="block text-[11px] text-red-500">{chapterRegexErr}</span>
-            ) : (
-              <span className="block text-[11px]" style={{ color: c.muted }}>
-                导入本地 TXT 时生效，支持 (?i) 等标志，可点击保存或失焦保存
-              </span>
-            )}
-          </div>
-
-          <div className="pt-2 border-t space-y-2" style={{ borderColor: c.border }}>
-            <button
-              type="button"
-              onClick={() => void exportActiveBook()}
-              disabled={!activeBook || exportingBook}
-              className="w-full min-h-[44px] rounded-xl text-[14px] font-semibold flex items-center justify-center gap-2 disabled:opacity-45"
-              style={{ backgroundColor: c.accent, color: '#FFFFFF' }}
-            >
-              {exportingBook ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Download className="w-4 h-4" />
-              )}
-              <span>{exportingBook ? '正在导出…' : '导出当前书籍 TXT'}</span>
-            </button>
-            <p className="text-[11px] text-center truncate" style={{ color: c.muted }}>
-              {activeBook ? `当前书籍：《${activeBook.title}》` : '请先在书架打开一本书籍'}
-            </p>
-          </div>
-        </section>
-      </div>
+        </div>
+      )}
     </div>
   );
 };
+
+interface ProfileNavRowProps {
+  icon: React.ReactNode;
+  iconBg: string;
+  iconColor: string;
+  title: string;
+  subtitle: string;
+  badgeText?: string;
+  badgeTone?: 'ok' | 'muted';
+  borderColor: string;
+  textColor: string;
+  mutedColor: string;
+  inputBg: string;
+  onClick: () => void;
+}
+
+const ProfileNavRow: React.FC<ProfileNavRowProps> = ({
+  icon,
+  iconBg,
+  iconColor,
+  title,
+  subtitle,
+  badgeText,
+  badgeTone = 'muted',
+  borderColor,
+  textColor,
+  mutedColor,
+  inputBg,
+  onClick,
+}) => (
+  <button
+    type="button"
+    onClick={onClick}
+    className="w-full min-h-[60px] px-3.5 py-2.5 flex items-center gap-3 text-left border-b last:border-b-0 transition-opacity active:opacity-70"
+    style={{ borderColor }}
+  >
+    <span
+      className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+      style={{ backgroundColor: iconBg, color: iconColor }}
+    >
+      {icon}
+    </span>
+    <div className="flex-1 min-w-0">
+      <div className="text-[14.5px] font-semibold leading-snug truncate" style={{ color: textColor }}>
+        {title}
+      </div>
+      <div className="text-[11.5px] mt-0.5 truncate" style={{ color: mutedColor }}>
+        {subtitle}
+      </div>
+    </div>
+    {badgeText && (
+      <span
+        className="text-[10.5px] font-medium px-2 py-0.5 rounded-full shrink-0 whitespace-nowrap"
+        style={{
+          backgroundColor: badgeTone === 'ok' ? 'rgba(16, 185, 129, 0.14)' : inputBg,
+          color: badgeTone === 'ok' ? '#10B981' : mutedColor,
+        }}
+      >
+        {badgeText}
+      </span>
+    )}
+    <ChevronRight className="w-4 h-4 shrink-0 opacity-60" style={{ color: mutedColor }} />
+  </button>
+);
 
 interface StatTileProps {
   label: string;
