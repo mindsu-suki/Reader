@@ -3,10 +3,13 @@ import {
   Filter,
   Keyboard,
   Palette,
+  Pause,
+  Play,
   Plus,
   RotateCcw,
   Settings,
   Shield,
+  Timer,
   Trash2,
   Type,
   X,
@@ -14,7 +17,8 @@ import {
 import { api, DEFAULT_SETTINGS } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { IDE_BLEND_PRESETS, hexToRgba, normalizeHexColor } from '../../themes/ideThemes';
-import { AppSettings, CleanRule, PrefixStyle } from '../../types/reader';
+import { AppSettings, AutoPageMode, CleanRule, PrefixStyle } from '../../types/reader';
+import { computeAutoPageSchedule, describeAutoReadMode } from '../../utils/autoRead';
 import {
   eventToHotkeyString,
   formatHotkeyLabel,
@@ -155,13 +159,15 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
     activeModal,
     settings,
     dataDir,
+    autoScroll,
     setActiveModal,
     updateSettings,
     applyPreset,
+    toggleAutoScroll,
     notify,
   } = useReaderStore();
 
-  const [tab, setTab] = useState<'blend' | 'font' | 'hotkeys' | 'cleaner' | 'window'>('blend');
+  const [tab, setTab] = useState<'blend' | 'font' | 'autoread' | 'hotkeys' | 'cleaner' | 'window'>('blend');
   const [newRuleName, setNewRuleName] = useState('');
   const [newRulePattern, setNewRulePattern] = useState('');
   const [newRuleRegex, setNewRuleRegex] = useState(false);
@@ -298,7 +304,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
       className={
         embedded
           ? 'w-full h-full flex flex-col overflow-hidden text-xs'
-          : 'w-full max-w-2xl h-[88vh] max-h-[560px] flex flex-col rounded-lg border shadow-2xl overflow-hidden text-xs'
+          : 'w-full max-w-2xl h-full sm:h-[88vh] sm:max-h-[560px] flex flex-col sm:rounded-lg border shadow-2xl overflow-hidden text-xs'
       }
       style={{
         backgroundColor: 'var(--bg-elevated)',
@@ -324,23 +330,24 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
         </div>
       )}
 
-      <div className="flex-1 flex overflow-hidden">
-        {/* Left nav */}
+      <div className="flex-1 flex flex-col sm:flex-row overflow-hidden">
+        {/* Nav (horizontal scroll strip on mobile, left sidebar on desktop) */}
         <div
-          className="w-36 shrink-0 border-r p-2 space-y-1"
+          className="w-full sm:w-36 shrink-0 border-b sm:border-b-0 sm:border-r p-1.5 sm:p-2 flex sm:flex-col gap-1 overflow-x-auto sm:overflow-x-visible"
           style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-sidebar)' }}
         >
           {[
-            { id: 'blend' as const, label: 'IDE 融入预设', icon: <Palette className="w-3.5 h-3.5" /> },
-            { id: 'font' as const, label: '字体与排版', icon: <Type className="w-3.5 h-3.5" /> },
-            { id: 'hotkeys' as const, label: '快捷键设置', icon: <Keyboard className="w-3.5 h-3.5" /> },
-            { id: 'cleaner' as const, label: '去广告净化', icon: <Filter className="w-3.5 h-3.5" /> },
-            { id: 'window' as const, label: '窗口与网络', icon: <Shield className="w-3.5 h-3.5" /> },
+            { id: 'blend' as const, label: 'IDE 融入预设', icon: <Palette className="w-3.5 h-3.5 shrink-0" /> },
+            { id: 'font' as const, label: '字体与排版', icon: <Type className="w-3.5 h-3.5 shrink-0" /> },
+            { id: 'autoread' as const, label: '自动阅读', icon: <Timer className="w-3.5 h-3.5 shrink-0" /> },
+            { id: 'hotkeys' as const, label: '快捷键设置', icon: <Keyboard className="w-3.5 h-3.5 shrink-0" /> },
+            { id: 'cleaner' as const, label: '去广告净化', icon: <Filter className="w-3.5 h-3.5 shrink-0" /> },
+            { id: 'window' as const, label: '窗口与网络', icon: <Shield className="w-3.5 h-3.5 shrink-0" /> },
           ].map((item) => (
             <button
               key={item.id}
               onClick={() => setTab(item.id)}
-              className="w-full px-2.5 py-2 rounded text-left flex items-center gap-2 hover:bg-[var(--bg-hover)]"
+              className="shrink-0 sm:w-full px-2.5 py-2 rounded text-left flex items-center gap-2 whitespace-nowrap hover:bg-[var(--bg-hover)]"
               style={{
                 backgroundColor: tab === item.id ? 'var(--accent-soft)' : undefined,
                 color: tab === item.id ? 'var(--fg-primary)' : 'var(--fg-secondary)',
@@ -380,7 +387,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
               {/* 10 Exact IDE Presets */}
               <div className="space-y-2">
                 <div className="font-semibold">一键对齐目标 IDE（同时同步背景色、字色、字体与字号）</div>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {IDE_BLEND_PRESETS.map((p) => {
                     const active = p.id === settings.themeId;
                     return (
@@ -426,7 +433,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
               {/* Fine-grained color & dual opacity tuning */}
               <div className="space-y-3 pt-2 border-t" style={{ borderColor: 'var(--border)' }}>
                 <div className="font-semibold">精细色值 & 独立透明度微调（严丝合缝无色差）</div>
-                <div className="grid grid-cols-3 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <ColorField
                     label="背景颜色"
                     value={settings.bgColor}
@@ -611,6 +618,289 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                   checked={settings.showProgressHint}
                   onChange={(v) => void updateSettings({ showProgressHint: v })}
                 />
+              </div>
+            </div>
+          )}
+
+          {tab === 'autoread' && (
+            <div className="space-y-4">
+              {/* Status & Quick Toggle */}
+              <div
+                className="p-3 rounded border flex flex-wrap items-center justify-between gap-2"
+                style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-editor)' }}
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <span>自动阅读状态</span>
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                      style={{
+                        backgroundColor: autoScroll ? 'var(--accent-soft)' : 'rgba(128,128,128,0.18)',
+                        color: autoScroll ? 'var(--accent)' : 'var(--fg-secondary)',
+                      }}
+                    >
+                      {autoScroll ? '运行中' : '已暂停'}
+                    </span>
+                  </div>
+                  <div className="text-[11px]" style={{ color: 'var(--fg-muted)' }}>
+                    当前策略：{describeAutoReadMode(settings)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={toggleAutoScroll}
+                  className="px-3 py-1.5 rounded font-medium flex items-center gap-1.5 shrink-0"
+                  style={{
+                    backgroundColor: autoScroll ? 'var(--bg-input)' : 'var(--accent)',
+                    color: autoScroll ? 'var(--fg-primary)' : '#fff',
+                    border: autoScroll ? '1px solid var(--border-strong)' : 'none',
+                  }}
+                >
+                  {autoScroll ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                  <span>{autoScroll ? '暂停自动阅读' : '立即开启'}</span>
+                </button>
+              </div>
+
+              {/* Mode Selector */}
+              <div className="space-y-2">
+                <div className="font-semibold">翻页时机逻辑</div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {(
+                    [
+                      {
+                        id: 'fixed' as AutoPageMode,
+                        title: '固定时间',
+                        desc: '每页严格按固定秒数翻页',
+                      },
+                      {
+                        id: 'chars' as AutoPageMode,
+                        title: '按字数智能',
+                        desc: '统计当前页可见有效字数，按阅读速度自动计算',
+                      },
+                      {
+                        id: 'lines' as AutoPageMode,
+                        title: '按行数计算',
+                        desc: '统计当前页完整显示行数，按秒/行自动计算',
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const active = (settings.autoPageMode || 'fixed') === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => void updateSettings({ autoPageMode: item.id })}
+                        className="p-2.5 rounded border text-left transition-colors hover:bg-[var(--bg-hover)]"
+                        style={{
+                          borderColor: active ? 'var(--accent)' : 'var(--border)',
+                          backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-editor)',
+                        }}
+                      >
+                        <div className="font-semibold text-[12px]">{item.title}</div>
+                        <div className="text-[10px] mt-1 leading-snug" style={{ color: 'var(--fg-muted)' }}>
+                          {item.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Mode-specific sliders */}
+              <div
+                className="p-3 rounded border space-y-3"
+                style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-editor)' }}
+              >
+                {(settings.autoPageMode || 'fixed') === 'fixed' && (
+                  <RangeRow
+                    label="固定翻页间隔"
+                    value={settings.autoPageInterval}
+                    suffix=" 秒/页"
+                    min={0.5}
+                    max={60}
+                    step={0.5}
+                    onChange={(v) => void updateSettings({ autoPageInterval: v })}
+                  />
+                )}
+
+                {settings.autoPageMode === 'chars' && (
+                  <div className="space-y-3">
+                    <RangeRow
+                      label="目标阅读速度（可见有效字数，自动排除空白与注释前缀）"
+                      value={settings.autoPageCharsPerMin}
+                      suffix=" 字/分钟"
+                      min={100}
+                      max={1500}
+                      step={25}
+                      onChange={(v) => void updateSettings({ autoPageCharsPerMin: v })}
+                    />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] mr-1" style={{ color: 'var(--fg-muted)' }}>
+                        快捷语速：
+                      </span>
+                      {[
+                        { label: '慢读 300', val: 300 },
+                        { label: '适中 450', val: 450 },
+                        { label: '快速 650', val: 650 },
+                        { label: '速览 900', val: 900 },
+                      ].map((preset) => (
+                        <button
+                          key={preset.val}
+                          type="button"
+                          onClick={() => void updateSettings({ autoPageCharsPerMin: preset.val })}
+                          className="px-2 py-1 rounded border text-[11px] hover:bg-[var(--bg-hover)]"
+                          style={{
+                            borderColor:
+                              settings.autoPageCharsPerMin === preset.val
+                                ? 'var(--accent)'
+                                : 'var(--border-strong)',
+                            color:
+                              settings.autoPageCharsPerMin === preset.val
+                                ? 'var(--accent)'
+                                : 'var(--fg-secondary)',
+                          }}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {settings.autoPageMode === 'lines' && (
+                  <RangeRow
+                    label="每行停留时间（仅统计当前视口完整显示的行）"
+                    value={settings.autoPageSecPerLine}
+                    suffix=" 秒/行"
+                    min={0.3}
+                    max={6}
+                    step={0.1}
+                    onChange={(v) => void updateSettings({ autoPageSecPerLine: Number(v.toFixed(1)) })}
+                  />
+                )}
+
+                {settings.autoPageMode !== 'fixed' && (
+                  <div className="space-y-3 pt-2 border-t" style={{ borderColor: 'var(--border)' }}>
+                    <RangeRow
+                      label="每页额外停顿（留给眼神换行过渡）"
+                      value={settings.autoPageExtraPause}
+                      suffix=" 秒"
+                      min={0}
+                      max={10}
+                      step={0.5}
+                      onChange={(v) => void updateSettings({ autoPageExtraPause: v })}
+                    />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <RangeRow
+                        label="单页最短停留（下限）"
+                        value={settings.autoPageMinInterval}
+                        suffix=" 秒"
+                        min={0.5}
+                        max={15}
+                        step={0.5}
+                        onChange={(v) =>
+                          void updateSettings({
+                            autoPageMinInterval: v,
+                            ...(v > settings.autoPageMaxInterval
+                              ? { autoPageMaxInterval: v }
+                              : {}),
+                          })
+                        }
+                      />
+                      <RangeRow
+                        label="单页最长停留（上限）"
+                        value={settings.autoPageMaxInterval}
+                        suffix=" 秒"
+                        min={5}
+                        max={120}
+                        step={1}
+                        onChange={(v) =>
+                          void updateSettings({
+                            autoPageMaxInterval: v,
+                            ...(v < settings.autoPageMinInterval
+                              ? { autoPageMinInterval: v }
+                              : {}),
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <ToggleRow
+                label="自动阅读时在左下角显示倒计时与本页字数 / 行数"
+                checked={settings.autoPageShowCountdown}
+                onChange={(v) => void updateSettings({ autoPageShowCountdown: v })}
+              />
+
+              {/* Live Formula Preview */}
+              <div
+                className="p-3 rounded border space-y-2"
+                style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-editor)' }}
+              >
+                <div className="font-semibold">实时翻页时长估算预览</div>
+                {settings.autoPageMode === 'chars' ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {[80, 180, 350].map((chars) => {
+                      const sched = computeAutoPageSchedule(settings, {
+                        visibleChars: chars,
+                        visibleLines: 0,
+                      });
+                      return (
+                        <div
+                          key={chars}
+                          className="p-2 rounded border text-center"
+                          style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-input)' }}
+                        >
+                          <div className="text-[11px]" style={{ color: 'var(--fg-muted)' }}>
+                            当前页 {chars} 字
+                          </div>
+                          <div className="font-mono font-semibold text-sm mt-0.5" style={{ color: 'var(--accent)' }}>
+                            {sched.intervalSec}s
+                          </div>
+                          {sched.clamped && (
+                            <div className="text-[10px] text-amber-400">已按上下限截断</div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : settings.autoPageMode === 'lines' ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {[3, 8, 15].map((lines) => {
+                      const sched = computeAutoPageSchedule(settings, {
+                        visibleChars: 0,
+                        visibleLines: lines,
+                      });
+                      return (
+                        <div
+                          key={lines}
+                          className="p-2 rounded border text-center"
+                          style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-input)' }}
+                        >
+                          <div className="text-[11px]" style={{ color: 'var(--fg-muted)' }}>
+                            当前页 {lines} 行
+                          </div>
+                          <div className="font-mono font-semibold text-sm mt-0.5" style={{ color: 'var(--accent)' }}>
+                            {sched.intervalSec}s
+                          </div>
+                          {sched.clamped && (
+                            <div className="text-[10px] text-amber-400">已按上下限截断</div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="text-[11px] leading-relaxed" style={{ color: 'var(--fg-secondary)' }}>
+                    当前为固定时间模式：每页固定停留{' '}
+                    <strong className="font-mono" style={{ color: 'var(--accent)' }}>
+                      {settings.autoPageInterval}s
+                    </strong>
+                    。若改为「按字数智能」，系统会在每次翻页和窗口缩放后实时统计当前页可见字符数（不含空白和代码注释前缀），并自动计算更符合阅读节奏的停留时长。
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -845,15 +1135,26 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                 />
               </div>
 
-              <RangeRow
-                label="自动翻页间隔（按 Space 启停，每隔 N 秒自动翻一页）"
-                value={settings.autoPageInterval}
-                suffix=" 秒/页"
-                min={1}
-                max={30}
-                step={0.5}
-                onChange={(v) => void updateSettings({ autoPageInterval: v })}
-              />
+              <div
+                className="px-3 py-2.5 rounded border flex items-center justify-between gap-2"
+                style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-editor)' }}
+              >
+                <div className="space-y-0.5">
+                  <div className="font-medium">
+                    自动阅读策略：{describeAutoReadMode(settings)}
+                  </div>
+                  <div className="text-[11px]" style={{ color: 'var(--fg-muted)' }}>
+                    支持固定时间、按本页字数估算、按本页行数估算与倒计时提示
+                  </div>
+                </div>
+                <button
+                  onClick={() => setTab('autoread')}
+                  className="px-2.5 py-1 rounded border shrink-0 hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: 'var(--border-strong)', color: 'var(--accent)' }}
+                >
+                  配置自动阅读
+                </button>
+              </div>
 
               <label className="block space-y-1">
                 <span className="font-medium">HTTP / SOCKS5 代理地址（可选，失焦或按回车保存）</span>
@@ -918,7 +1219,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-3"
+      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-0 sm:p-3"
       onClick={() => setActiveModal(null)}
     >
       {body}
@@ -1148,9 +1449,9 @@ const RangeRow: React.FC<{
   onChange: (v: number) => void;
 }> = ({ label, value, suffix = '', min, max, step, onChange }) => (
   <label className="block space-y-1">
-    <div className="flex items-center justify-between">
-      <span>{label}</span>
-      <span className="font-mono" style={{ color: 'var(--accent)' }}>
+    <div className="flex items-start justify-between gap-2">
+      <span className="min-w-0 leading-snug">{label}</span>
+      <span className="font-mono shrink-0 whitespace-nowrap" style={{ color: 'var(--accent)' }}>
         {value}
         {suffix}
       </span>

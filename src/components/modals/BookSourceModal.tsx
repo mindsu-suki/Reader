@@ -347,7 +347,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
       className={
         embedded
           ? 'w-full h-full flex flex-col overflow-hidden text-xs'
-          : 'w-full max-w-5xl h-[84vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden text-xs'
+          : 'w-full max-w-5xl h-full sm:h-[84vh] flex flex-col sm:rounded-lg border shadow-2xl overflow-hidden text-xs'
       }
       style={{
         backgroundColor: 'var(--bg-elevated)',
@@ -357,18 +357,18 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
     >
       {/* Header toolbar */}
       <div
-        className="px-4 py-2.5 border-b flex items-center justify-between gap-2 shrink-0"
+        className="px-3 sm:px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
         style={{ borderColor: 'var(--border)' }}
       >
-        <div className="flex items-center gap-2">
-          <Database className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-          <span className="font-semibold text-sm">书源管理 & 规则调试器</span>
+        <div className="flex items-center gap-2 min-w-0">
+          <Database className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
+          <span className="font-semibold text-sm truncate">书源管理 & 规则调试器</span>
           <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--fg-muted)' }}>
             兼容 CSS 与原版 bs.json XPath
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             onClick={() => void handleHealthCheck()}
             disabled={checkingHealth}
@@ -459,10 +459,10 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
       )}
 
       {/* Main Split Layout */}
-      <div className="flex-1 flex overflow-hidden">
-        {/* Left Source List */}
+      <div className="flex-1 flex flex-col sm:flex-row overflow-hidden">
+        {/* Source List (top strip on mobile, left sidebar on desktop) */}
         <div
-          className="w-64 shrink-0 border-r flex flex-col overflow-hidden"
+          className="w-full sm:w-64 max-h-44 sm:max-h-none shrink-0 border-b sm:border-b-0 sm:border-r flex flex-col overflow-hidden"
           style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-sidebar)' }}
         >
           <div className="p-2 border-b flex items-center gap-1.5" style={{ borderColor: 'var(--border)' }}>
@@ -573,7 +573,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
               </div>
 
               {/* Basic fields */}
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <Field
                   label="书源名称"
                   value={draft.name}
@@ -627,7 +627,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                   </label>
                 </div>
                 {draft.searchMethod === 'POST' && (
-                  <div className="col-span-2">
+                  <div className="sm:col-span-2">
                     <Field
                       label="POST 表单参数（用 %s 占位关键字）"
                       value={draft.searchParams}
@@ -647,7 +647,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                   提取规则（支持 CSS 选择器如 <code className="font-mono">.list a::attr(href)</code> 或 XPath 如{' '}
                   <code className="font-mono">//div[@id=&apos;content&apos;]</code>）
                 </div>
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <Field
                     label="搜索结果 · 书名规则"
                     value={draft.bookNameRule}
@@ -708,7 +708,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                   <FlaskConical className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
                   <span>在线规则实时调试</span>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap sm:flex-nowrap gap-2">
                   <select
                     value={testMode}
                     onChange={(e) => setTestMode(e.target.value as 'toc' | 'content')}
@@ -777,7 +777,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-0 sm:p-4"
       onClick={() => setActiveModal(null)}
     >
       {body}

@@ -107,7 +107,7 @@ export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false
       className={
         embedded
           ? 'w-full h-full flex flex-col overflow-hidden text-xs'
-          : 'w-full max-w-xl max-h-[80vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden text-xs'
+          : 'w-full max-w-xl h-full sm:h-auto sm:max-h-[80vh] flex flex-col sm:rounded-lg border shadow-2xl overflow-hidden text-xs'
       }
       style={{
         backgroundColor: 'var(--bg-elevated)',
@@ -134,7 +134,7 @@ export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false
       )}
 
       <div className="p-4 flex-1 overflow-y-auto space-y-3">
-        <form onSubmit={(e) => void handleFetch(e)} className="flex gap-2">
+        <form onSubmit={(e) => void handleFetch(e)} className="flex flex-col sm:flex-row gap-2">
           <input
             disabled={loading}
             value={serverUrl}
@@ -208,7 +208,7 @@ export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-0 sm:p-4"
       onClick={() => setActiveModal(null)}
     >
       {body}

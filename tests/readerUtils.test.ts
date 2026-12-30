@@ -16,12 +16,14 @@ import {
 import { DEFAULT_SETTINGS } from '../src/services/api';
 import {
   computeScrollTopForLine,
+  countEffectiveChars,
   resolveBottomClipInset,
   resolvePageDown,
   resolvePageUp,
   resolveSnapToLineTop,
   VisualLine,
 } from '../src/utils/linePagination';
+import { computeAutoPageSchedule, describeAutoReadMode } from '../src/utils/autoRead';
 
 describe('hotkeys utility', () => {
   test('matches single-key W/S/F11 with strict modifier check and Chinese IME resilience', () => {
@@ -366,5 +368,87 @@ describe('linePagination utility', () => {
     });
     expect(snapped).toBeGreaterThanOrEqual(lines[1].bottom);
     expect(snapped).toBeLessThanOrEqual(lines[2].top);
+  });
+
+  test('countEffectiveChars strips comment prefix and whitespace', () => {
+    expect(countEffectiveChars('// 你好 世界 \n\t！', '// ')).toBe(5);
+    expect(countEffectiveChars('* hello  world', '* ')).toBe(10);
+    expect(countEffectiveChars('# 章节一', '# ')).toBe(3);
+    expect(countEffectiveChars('   \n\t  ')).toBe(0);
+    expect(countEffectiveChars('正文内容', '// ')).toBe(4);
+  });
+});
+
+describe('autoRead utility', () => {
+  test('fixed mode uses autoPageInterval directly with safe bounds', () => {
+    const sched = computeAutoPageSchedule(
+      { ...DEFAULT_SETTINGS, autoPageMode: 'fixed', autoPageInterval: 5.5 },
+      { visibleChars: 200, visibleLines: 10 },
+    );
+    expect(sched.mode).toBe('fixed');
+    expect(sched.intervalSec).toBe(5.5);
+    expect(sched.intervalMs).toBe(5500);
+    expect(sched.clamped).toBe(false);
+    expect(describeAutoReadMode({ ...DEFAULT_SETTINGS, autoPageMode: 'fixed', autoPageInterval: 5.5 })).toContain('5.5');
+  });
+
+  test('chars mode calculates reading duration with extraPause and clamps to min/max', () => {
+    const base = {
+      ...DEFAULT_SETTINGS,
+      autoPageMode: 'chars' as const,
+      autoPageCharsPerMin: 600, // 10 chars/sec
+      autoPageExtraPause: 1.0,
+      autoPageMinInterval: 2.0,
+      autoPageMaxInterval: 20.0,
+    };
+    const normal = computeAutoPageSchedule(base, { visibleChars: 100, visibleLines: 5 });
+    expect(normal.intervalSec).toBe(11);
+    expect(normal.intervalMs).toBe(11000);
+    expect(normal.clamped).toBe(false);
+
+    const tooShort = computeAutoPageSchedule(base, { visibleChars: 5, visibleLines: 1 });
+    expect(tooShort.intervalSec).toBe(2);
+    expect(tooShort.clamped).toBe(true);
+
+    const tooLong = computeAutoPageSchedule(base, { visibleChars: 1000, visibleLines: 30 });
+    expect(tooLong.intervalSec).toBe(20);
+    expect(tooLong.clamped).toBe(true);
+
+    const emptyPage = computeAutoPageSchedule(base, { visibleChars: 0, visibleLines: 0 });
+    expect(emptyPage.intervalSec).toBe(2);
+    expect(emptyPage.summary).toContain('空白页');
+  });
+
+  test('lines mode calculates duration from fully visible lines and guards NaN / inverted bounds', () => {
+    const sched = computeAutoPageSchedule(
+      {
+        ...DEFAULT_SETTINGS,
+        autoPageMode: 'lines',
+        autoPageSecPerLine: 1.5,
+        autoPageExtraPause: 0.5,
+        autoPageMinInterval: 10,
+        autoPageMaxInterval: 4, // inverted; safeMax clamps up to safeMin
+      },
+      { visibleChars: 0, visibleLines: 4 },
+    );
+    expect(sched.intervalSec).toBe(10);
+    expect(sched.clamped).toBe(true);
+
+    const nanGuard = computeAutoPageSchedule(
+      {
+        autoPageMode: 'chars',
+        autoPageInterval: Number.NaN,
+        autoPageCharsPerMin: Number.NaN,
+        autoPageSecPerLine: Number.NaN,
+        autoPageMinInterval: Number.NaN,
+        autoPageMaxInterval: Number.POSITIVE_INFINITY,
+        autoPageExtraPause: Number.NaN,
+      },
+      { visibleChars: 450, visibleLines: 10 },
+    );
+    // defaults: 450 cpm -> 60s + 0.5s extraPause, clamped to default max 45s
+    expect(nanGuard.intervalSec).toBe(45);
+    expect(Number.isFinite(nanGuard.intervalMs)).toBe(true);
+    expect(describeAutoReadMode({ ...DEFAULT_SETTINGS, autoPageMode: 'lines', autoPageSecPerLine: 1.2 })).toContain('按行数');
   });
 });

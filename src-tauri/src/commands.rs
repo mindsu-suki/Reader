@@ -1,11 +1,18 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(desktop)]
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(desktop)]
+use std::sync::atomic::Ordering;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+#[cfg(desktop)]
 use tauri::menu::MenuItem;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+#[cfg(desktop)]
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, State, WebviewWindow};
+#[cfg(desktop)]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::sync::Semaphore;
 
@@ -28,10 +35,11 @@ use crate::models::{
 };
 use crate::storage::{
     demo_chapter_content, demo_chapters_meta, pick_disguise_filename, stable_id, validate_book_id,
-    write_text_atomic, Storage,
+    write_bytes_atomic, write_text_atomic, Storage,
 };
 
 const MAX_HEALTH_CONCURRENCY: usize = 8;
+const MAX_IMPORT_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -53,6 +61,7 @@ fn normalize_local_path_key(path: &str) -> String {
     }
 }
 
+#[cfg(desktop)]
 fn format_tray_toggle_label(boss_hotkey: &str) -> String {
     if boss_hotkey.trim().is_empty() {
         "显示 / 隐藏悬浮窗".to_string()
@@ -67,6 +76,7 @@ pub struct AppState {
     pub books: Arc<Mutex<Vec<BookMeta>>>,
     pub sources: Mutex<Vec<BookSource>>,
     pub boss_shortcut_paused: AtomicBool,
+    #[cfg(desktop)]
     pub tray_toggle_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub pending_panel_tab: Mutex<Option<String>>,
     pub legado_sync_seq: Arc<Mutex<HashMap<String, u64>>>,
@@ -84,6 +94,7 @@ impl AppState {
             books: Arc::new(Mutex::new(books)),
             sources: Mutex::new(sources),
             boss_shortcut_paused: AtomicBool::new(false),
+            #[cfg(desktop)]
             tray_toggle_item: Mutex::new(None),
             pending_panel_tab: Mutex::new(None),
             legado_sync_seq: Arc::new(Mutex::new(HashMap::new())),
@@ -91,6 +102,7 @@ impl AppState {
     }
 }
 
+#[cfg(desktop)]
 pub fn resume_boss_shortcut_if_paused(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     if state.boss_shortcut_paused.swap(false, Ordering::SeqCst) {
@@ -103,6 +115,12 @@ pub fn resume_boss_shortcut_if_paused(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(desktop))]
+pub fn resume_boss_shortcut_if_paused(_app: &AppHandle) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(desktop)]
 pub fn toggle_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(true);
@@ -122,6 +140,10 @@ pub fn toggle_main_window(app: &AppHandle) {
     }
 }
 
+#[cfg(not(desktop))]
+pub fn toggle_main_window(_app: &AppHandle) {}
+
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn open_panel_window(
     app: AppHandle,
@@ -156,6 +178,17 @@ pub async fn open_panel_window(
         .initialization_script(init_js)
         .build()
         .map_err(|e| format!("打开独立管理窗口失败: {e}"))?;
+    Ok(())
+}
+
+#[cfg(not(desktop))]
+#[tauri::command]
+pub async fn open_panel_window(
+    _app: AppHandle,
+    state: State<'_, AppState>,
+    tab: String,
+) -> Result<(), String> {
+    *lock_unpoisoned(&state.pending_panel_tab) = Some(tab);
     Ok(())
 }
 
@@ -211,6 +244,7 @@ pub fn normalize_global_shortcut(raw: &str) -> String {
         .join("+")
 }
 
+#[cfg(desktop)]
 pub fn register_boss_shortcut(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     let normalized = normalize_global_shortcut(hotkey);
     if !normalized.is_empty() {
@@ -232,6 +266,12 @@ pub fn register_boss_shortcut(app: &AppHandle, hotkey: &str) -> Result<(), Strin
     .map_err(|e| format!("注册全局老板键 ({hotkey}) 失败: {e}"))
 }
 
+#[cfg(not(desktop))]
+pub fn register_boss_shortcut(_app: &AppHandle, _hotkey: &str) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(desktop)]
 #[tauri::command]
 pub fn set_boss_shortcut_paused(
     app: AppHandle,
@@ -245,6 +285,16 @@ pub fn set_boss_shortcut_paused(
     } else {
         resume_boss_shortcut_if_paused(&app)
     }
+}
+
+#[cfg(not(desktop))]
+#[tauri::command]
+pub fn set_boss_shortcut_paused(
+    _app: AppHandle,
+    _state: State<'_, AppState>,
+    _paused: bool,
+) -> Result<(), String> {
+    Ok(())
 }
 
 #[tauri::command]
@@ -267,20 +317,24 @@ pub fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<(), String> {
-    let old_hotkey = lock_unpoisoned(&state.settings).boss_hotkey.clone();
-    let new_hotkey = settings.boss_hotkey.clone();
-    let hotkey_changed = old_hotkey != new_hotkey;
-
-    if hotkey_changed {
-        state.boss_shortcut_paused.store(false, Ordering::SeqCst);
-        if let Err(err) = register_boss_shortcut(&app, &new_hotkey) {
-            let _ = register_boss_shortcut(&app, &old_hotkey);
-            return Err(err);
+    #[cfg(desktop)]
+    let (old_hotkey, new_hotkey, hotkey_changed) = {
+        let old = lock_unpoisoned(&state.settings).boss_hotkey.clone();
+        let new = settings.boss_hotkey.clone();
+        let changed = old != new;
+        if changed {
+            state.boss_shortcut_paused.store(false, Ordering::SeqCst);
+            if let Err(err) = register_boss_shortcut(&app, &new) {
+                let _ = register_boss_shortcut(&app, &old);
+                return Err(err);
+            }
         }
-    }
+        (old, new, changed)
+    };
 
     // Persist to disk BEFORE committing in-memory state
     if let Err(err) = state.storage.save_settings(&settings) {
+        #[cfg(desktop)]
         if hotkey_changed {
             let _ = register_boss_shortcut(&app, &old_hotkey);
         }
@@ -289,19 +343,25 @@ pub fn save_settings(
 
     *lock_unpoisoned(&state.settings) = settings.clone();
 
-    if hotkey_changed {
-        if let Some(item) = lock_unpoisoned(&state.tray_toggle_item).as_ref() {
-            let _ = item.set_text(format_tray_toggle_label(&new_hotkey));
+    #[cfg(desktop)]
+    {
+        if hotkey_changed {
+            if let Some(item) = lock_unpoisoned(&state.tray_toggle_item).as_ref() {
+                let _ = item.set_text(format_tray_toggle_label(&new_hotkey));
+            }
         }
-    }
 
-    // Emit only to the OTHER window to prevent stale echoes overwriting rapid local adjustments
-    let target = if window.label() == "main" {
-        "panel"
-    } else {
-        "main"
-    };
-    let _ = app.emit_to(target, "sync:settings", &settings);
+        // Emit only to the OTHER window to prevent stale echoes overwriting rapid local adjustments
+        let target = if window.label() == "main" {
+            "panel"
+        } else {
+            "main"
+        };
+        let _ = app.emit_to(target, "sync:settings", &settings);
+    }
+    #[cfg(not(desktop))]
+    let _ = (&app, &window);
+
     Ok(())
 }
 
@@ -310,10 +370,50 @@ pub fn toggle_window_visibility(app: AppHandle) {
     toggle_main_window(&app);
 }
 
-#[tauri::command]
-pub fn import_local_book(
-    app: AppHandle,
-    state: State<'_, AppState>,
+fn sanitize_import_filename(raw: &str) -> Result<(String, String), String> {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .trim();
+    if base.is_empty() {
+        return Err("文件名不能为空".to_string());
+    }
+    let Some((raw_stem, raw_ext)) = base.rsplit_once('.') else {
+        return Err("文件缺少扩展名（仅支持 .txt / .epub）".to_string());
+    };
+    let ext = raw_ext.trim().to_ascii_lowercase();
+    if ext != "txt" && ext != "epub" {
+        return Err(format!("暂不支持的文件格式: .{ext}（支持 .txt / .epub）"));
+    }
+    let cleaned_stem: String = raw_stem
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if c.is_alphanumeric()
+                || matches!(c, ' ' | '-' | '_' | '.' | '(' | ')' | '（' | '）')
+            {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned_stem.trim_matches(|c: char| c == ' ' || c == '.');
+    let mut safe_stem: String = if trimmed.is_empty() {
+        "imported_book".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    };
+    if safe_stem.is_empty() {
+        safe_stem = "imported_book".to_string();
+    }
+    Ok((safe_stem, ext))
+}
+
+fn import_local_book_impl(
+    app: &AppHandle,
+    state: &AppState,
     path: String,
 ) -> Result<BookMeta, String> {
     let pb = PathBuf::from(&path);
@@ -394,6 +494,35 @@ pub fn import_local_book(
     state.storage.save_books(&books)?;
     let _ = app.emit("sync:books", books.clone());
     Ok(book_meta)
+}
+
+#[tauri::command]
+pub fn import_local_book(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<BookMeta, String> {
+    import_local_book_impl(&app, &state, path)
+}
+
+#[tauri::command]
+pub fn import_local_book_bytes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<BookMeta, String> {
+    if bytes.is_empty() {
+        return Err("文件内容为空".to_string());
+    }
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err("文件超过 64 MB 大小上限".to_string());
+    }
+    let (safe_stem, ext) = sanitize_import_filename(&filename)?;
+    let target_path = state.storage.imports_dir().join(format!("{safe_stem}.{ext}"));
+    write_bytes_atomic(&target_path, &bytes)
+        .map_err(|e| format!("保存导入文件失败: {e}"))?;
+    import_local_book_impl(&app, &state, target_path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -812,6 +941,7 @@ pub async fn update_book_progress(
         (resolved_ch, sync)
     };
 
+    #[cfg(desktop)]
     let _ = app.emit_to(
         "panel",
         "sync:progress",
@@ -821,6 +951,8 @@ pub async fn update_book_progress(
             "scrollRatio": clamped,
         }),
     );
+    #[cfg(not(desktop))]
+    let _ = &app;
 
     if let Some((srv_opt, name, author)) = legado_sync_info {
         let settings = lock_unpoisoned(&state.settings).clone();
@@ -1206,12 +1338,17 @@ pub async fn legado_add_book(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(desktop)]
     use std::str::FromStr;
+    #[cfg(desktop)]
     use tauri_plugin_global_shortcut::Shortcut;
 
-    use super::{normalize_global_shortcut, sanitize_scroll_ratio};
+    #[cfg(desktop)]
+    use super::normalize_global_shortcut;
+    use super::{sanitize_import_filename, sanitize_scroll_ratio};
     use crate::models::AppSettings;
 
+    #[cfg(desktop)]
     #[test]
     fn normalize_global_shortcut_parses_in_tauri_plugin() {
         let cases = [
@@ -1245,6 +1382,27 @@ mod tests {
         assert_eq!(parsed.auto_scroll_hotkey, "Space");
         assert_eq!(parsed.toggle_top_hotkey, "Ctrl+T");
         assert!((parsed.auto_page_interval - 4.0).abs() < f32::EPSILON);
+        assert_eq!(parsed.auto_page_mode, "fixed");
+        assert_eq!(parsed.auto_page_chars_per_min, 450);
+        assert!((parsed.auto_page_sec_per_line - 1.2).abs() < f32::EPSILON);
+        assert!((parsed.auto_page_min_interval - 1.5).abs() < f32::EPSILON);
+        assert!((parsed.auto_page_max_interval - 45.0).abs() < f32::EPSILON);
+        assert!((parsed.auto_page_extra_pause - 0.5).abs() < f32::EPSILON);
+        assert!(parsed.auto_page_show_countdown);
+    }
+
+    #[test]
+    fn sanitize_import_filename_strips_traversal_and_checks_ext() {
+        assert_eq!(
+            sanitize_import_filename("../../凡人修仙传.txt").unwrap(),
+            ("凡人修仙传".to_string(), "txt".to_string())
+        );
+        assert_eq!(
+            sanitize_import_filename("C:\\tmp\\book:1?.EPUB").unwrap(),
+            ("book_1_".to_string(), "epub".to_string())
+        );
+        assert!(sanitize_import_filename("evil.exe").is_err());
+        assert!(sanitize_import_filename("noext").is_err());
     }
 
     #[test]

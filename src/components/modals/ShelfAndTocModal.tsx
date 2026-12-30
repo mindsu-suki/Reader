@@ -13,7 +13,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api } from '../../services/api';
+import { api, isMobileRuntime } from '../../services/api';
 import { isPanelWindow, useReaderStore } from '../../store/useReaderStore';
 import { TextSearchHit } from '../../types/reader';
 
@@ -41,6 +41,7 @@ export const ShelfAndTocModal: React.FC<Props> = ({
     loadChapter,
     refreshChapters,
     importLocalFile,
+    importLocalBrowserFile,
     deleteBook,
     exportActiveBook,
     deleteBookmark,
@@ -56,6 +57,8 @@ export const ShelfAndTocModal: React.FC<Props> = ({
 
   const searchSeqRef = useRef(0);
   const activeChapterRef = useRef<HTMLButtonElement | null>(null);
+  const mobileFileRef = useRef<HTMLInputElement | null>(null);
+  const isMobile = isMobileRuntime();
   const currentTab = embedded ? embeddedTab : activeModal;
   const isVisible =
     currentTab === 'shelf' || currentTab === 'toc' || currentTab === 'search';
@@ -148,7 +151,7 @@ export const ShelfAndTocModal: React.FC<Props> = ({
       className={
         embedded
           ? 'w-full h-full flex flex-col overflow-hidden text-xs'
-          : 'w-full max-w-xl h-[86vh] max-h-[540px] flex flex-col rounded-lg border shadow-2xl overflow-hidden text-xs'
+          : 'w-full max-w-xl h-full sm:h-[86vh] sm:max-h-[540px] flex flex-col sm:rounded-lg border shadow-2xl overflow-hidden text-xs'
       }
       style={{
         backgroundColor: 'var(--bg-elevated)',
@@ -203,13 +206,35 @@ export const ShelfAndTocModal: React.FC<Props> = ({
               <span>笔趣阁搜书 / URL 直连</span>
             </button>
             <button
-              onClick={() => void importLocalFile()}
+              onClick={() => {
+                if (isMobile) {
+                  mobileFileRef.current?.click();
+                } else {
+                  void importLocalFile();
+                }
+              }}
               className="px-3 py-1.5 rounded border hover:bg-[var(--bg-hover)] flex items-center gap-1.5"
               style={{ borderColor: 'var(--border-strong)' }}
             >
               <FolderOpen className="w-3.5 h-3.5" />
               <span>导入本地 TXT / EPUB</span>
             </button>
+            {isMobile && (
+              <input
+                ref={mobileFileRef}
+                type="file"
+                accept=".txt,.epub"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = '';
+                  if (f) {
+                    void importLocalBrowserFile(f);
+                    closeIfModal();
+                  }
+                }}
+              />
+            )}
             <button
               onClick={() => void exportActiveBook()}
               disabled={!activeBook || exportingBook}
@@ -480,7 +505,7 @@ export const ShelfAndTocModal: React.FC<Props> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-3"
+      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-0 sm:p-3"
       onClick={() => setActiveModal(null)}
     >
       {content}

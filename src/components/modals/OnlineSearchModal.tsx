@@ -139,7 +139,7 @@ export const OnlineSearchModal: React.FC<{ embedded?: boolean }> = ({ embedded =
       className={
         embedded
           ? 'w-full h-full flex flex-col overflow-hidden'
-          : 'w-full max-w-2xl max-h-[82vh] flex flex-col rounded-lg border shadow-2xl overflow-hidden'
+          : 'w-full max-w-2xl h-full sm:h-auto sm:max-h-[82vh] flex flex-col sm:rounded-lg border shadow-2xl overflow-hidden'
       }
       style={{
         backgroundColor: 'var(--bg-elevated)',
@@ -167,7 +167,7 @@ export const OnlineSearchModal: React.FC<{ embedded?: boolean }> = ({ embedded =
 
       {/* Mode Tabs */}
       <div
-        className="px-4 pt-2 flex items-center gap-2 border-b text-xs"
+        className="px-3 sm:px-4 pt-2 flex flex-wrap items-center gap-1.5 sm:gap-2 border-b text-xs"
         style={{ borderColor: 'var(--border)' }}
       >
         <button
@@ -205,11 +205,11 @@ export const OnlineSearchModal: React.FC<{ embedded?: boolean }> = ({ embedded =
       <div className="p-4 flex-1 overflow-y-auto space-y-3 text-xs">
         {tab === 'search' ? (
           <>
-            <form onSubmit={(e) => void handleSearch(e)} className="flex gap-2">
+            <form onSubmit={(e) => void handleSearch(e)} className="flex flex-col sm:flex-row gap-2">
               <select
                 value={selectedSourceId}
                 onChange={(e) => setSelectedSourceId(e.target.value)}
-                className="px-2.5 py-2 rounded border outline-none max-w-[165px]"
+                className="px-2.5 py-2 rounded border outline-none sm:max-w-[165px]"
                 style={{
                   backgroundColor: 'var(--bg-input)',
                   borderColor: 'var(--border-strong)',
@@ -332,7 +332,7 @@ export const OnlineSearchModal: React.FC<{ embedded?: boolean }> = ({ embedded =
               主题无广告展示。
             </div>
 
-            <div className="flex gap-2">
+            <div className="flex flex-col sm:flex-row gap-2">
               <div className="relative flex-1 min-w-0">
                 <Link2 className="w-3.5 h-3.5 absolute left-3 top-2.5 opacity-60" />
                 <input
@@ -382,7 +382,7 @@ export const OnlineSearchModal: React.FC<{ embedded?: boolean }> = ({ embedded =
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-0 sm:p-4"
       onClick={() => setActiveModal(null)}
     >
       {body}

@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Loader2, RefreshCw } from 'lucide-react';
-import { api } from '../../services/api';
+import { api, isMobileRuntime } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
+import { computeAutoPageSchedule } from '../../utils/autoRead';
 import {
   computeContainerBottomClip,
   computeContainerPageDown,
   computeContainerPageUp,
   computeContainerSnapToLine,
+  measureVisiblePageMetrics,
 } from '../../utils/linePagination';
 
 export type PageTurnStatus = 'scrolled' | 'loading' | 'error' | 'at-end' | 'at-start' | 'noop';
@@ -34,7 +36,8 @@ const WHEEL_ACCUM_IDLE_RESET_MS = 180;
 export const FloatingReader: React.FC<{
   onOpenContextMenu: (pos: { x: number; y: number }) => void;
   actionsRef?: React.MutableRefObject<FloatingReaderHandle | null>;
-}> = ({ onOpenContextMenu, actionsRef }) => {
+  onToggleMobileHud?: () => void;
+}> = ({ onOpenContextMenu, actionsRef, onToggleMobileHud }) => {
   const {
     settings,
     books,
@@ -79,8 +82,27 @@ export const FloatingReader: React.FC<{
   const pendingPageAfterLoadRef = useRef<'up' | 'down' | null>(null);
   const clipRafRef = useRef<number>(0);
   const pageDownRef = useRef<(fromAuto?: boolean) => PageTurnStatus>(() => 'noop');
+  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const touchHandledRef = useRef<boolean>(false);
+  const autoResizeTimerRef = useRef<number | null>(null);
   const [bottomClip, setBottomClip] = useState<number>(0);
   const [autoPageResetNonce, setAutoPageResetNonce] = useState<number>(0);
+  const [layoutNonce, setLayoutNonce] = useState<number>(0);
+  const [autoCountdownSec, setAutoCountdownSec] = useState<number | null>(null);
+  const [autoPageSummary, setAutoPageSummary] = useState<string>('');
+  const [docHidden, setDocHidden] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? document.hidden : false,
+  );
+  const isMobile = isMobileRuntime();
+
+  const prefix =
+    settings.prefixStyle === 'slash'
+      ? '// '
+      : settings.prefixStyle === 'star'
+        ? '* '
+        : settings.prefixStyle === 'hash'
+          ? '# '
+          : '';
 
   const activeBook = books.find((b) => b.id === activeBookId) ?? null;
 
@@ -420,6 +442,11 @@ export const FloatingReader: React.FC<{
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(() => {
         scheduleBottomClipUpdate();
+        if (autoResizeTimerRef.current !== null) window.clearTimeout(autoResizeTimerRef.current);
+        autoResizeTimerRef.current = window.setTimeout(() => {
+          autoResizeTimerRef.current = null;
+          setLayoutNonce((n) => n + 1);
+        }, 120);
       });
       ro.observe(el);
     }
@@ -432,6 +459,10 @@ export const FloatingReader: React.FC<{
     void fonts?.ready.then(onFonts);
     return () => {
       alive = false;
+      if (autoResizeTimerRef.current !== null) {
+        window.clearTimeout(autoResizeTimerRef.current);
+        autoResizeTimerRef.current = null;
+      }
       ro?.disconnect();
       fonts?.removeEventListener('loadingdone', onFonts);
     };
@@ -456,23 +487,139 @@ export const FloatingReader: React.FC<{
     loadNextInStream,
   ]);
 
-  // Timed line-exact auto page-turn (pauses when hidden or modal is open; stops on end or error)
+  // Track page visibility so dynamic auto-read pauses cleanly when app/window is hidden
   useEffect(() => {
-    if (!autoScroll) return;
-    const intervalMs = Math.max(500, Math.round((settings.autoPageInterval || 4) * 1000));
-    const timer = window.setInterval(() => {
-      if (document.hidden || useReaderStore.getState().activeModal) return;
-      const status = pageDownRef.current(true);
-      if (status === 'at-end') {
-        setAutoScroll(false);
-        notify('已读至最后一页，自动翻页已停止', 'info');
-      } else if (status === 'error') {
-        setAutoScroll(false);
-        notify('下一章加载失败，自动翻页已暂停', 'error');
+    const onVis = () => setDocHidden(document.hidden);
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+
+  // Dynamic line-exact auto page-turn (fixed / by visible chars / by visible lines)
+  // Uses recursive setTimeout + 250ms countdown ticker so every page measures freshly.
+  useEffect(() => {
+    if (!autoScroll) {
+      setAutoCountdownSec(null);
+      setAutoPageSummary('');
+      return;
+    }
+    if (docHidden || activeModal !== null) {
+      return;
+    }
+
+    let cancelled = false;
+    let turnTimer: number | null = null;
+    let rafId = 0;
+    let deadline = 0;
+
+    const clearTurn = () => {
+      if (turnTimer !== null) {
+        window.clearTimeout(turnTimer);
+        turnTimer = null;
       }
-    }, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [autoScroll, activeModal, settings.autoPageInterval, autoPageResetNonce, setAutoScroll, notify]);
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      clearTurn();
+      const el = scrollRef.current;
+      const metrics =
+        el && loadedChapters.length > 0
+          ? measureVisiblePageMetrics(el, lineBoxHeight, prefix)
+          : { visibleChars: 0, visibleLines: 0 };
+      const sched = computeAutoPageSchedule(settings, metrics);
+      const pillMeta =
+        sched.mode === 'chars'
+          ? sched.visibleChars > 0
+            ? `${sched.visibleChars} 字`
+            : '空白页'
+          : sched.mode === 'lines'
+            ? sched.visibleLines > 0
+              ? `${sched.visibleLines} 行`
+              : '空白页'
+            : '固定';
+      setAutoPageSummary(`${pillMeta} · 共 ${Number(sched.intervalSec.toFixed(1))}s`);
+      setAutoCountdownSec(sched.intervalSec);
+      deadline = performance.now() + sched.intervalMs;
+
+      turnTimer = window.setTimeout(() => {
+        if (cancelled || document.hidden || useReaderStore.getState().activeModal !== null) return;
+        const status = pageDownRef.current(true);
+        if (status === 'at-end') {
+          setAutoScroll(false);
+          notify('已读至最后一页，自动阅读已停止', 'info');
+          return;
+        }
+        if (status === 'error') {
+          setAutoScroll(false);
+          notify('下一章加载失败，自动阅读已暂停', 'error');
+          return;
+        }
+        if (status === 'loading') {
+          // Soft retry while next chapter streams in
+          deadline = performance.now() + 700;
+          setAutoCountdownSec(0.7);
+          turnTimer = window.setTimeout(() => {
+            if (!cancelled) scheduleNext();
+          }, 700);
+          return;
+        }
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          if (!cancelled) scheduleNext();
+        });
+      }, sched.intervalMs);
+    };
+
+    rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      scheduleNext();
+    });
+
+    const ticker = window.setInterval(() => {
+      if (cancelled || deadline <= 0) return;
+      const rem = Math.max(0, (deadline - performance.now()) / 1000);
+      setAutoCountdownSec(Number(rem.toFixed(1)));
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      clearTurn();
+      window.clearInterval(ticker);
+    };
+  }, [
+    autoScroll,
+    docHidden,
+    activeModal,
+    loadedChapters.length,
+    lineBoxHeight,
+    prefix,
+    jumpNonce,
+    autoPageResetNonce,
+    layoutNonce,
+    settings.autoPageMode,
+    settings.autoPageInterval,
+    settings.autoPageCharsPerMin,
+    settings.autoPageSecPerLine,
+    settings.autoPageMinInterval,
+    settings.autoPageMaxInterval,
+    settings.autoPageExtraPause,
+    settings.fontSize,
+    settings.lineHeight,
+    settings.letterSpacing,
+    settings.paragraphGap,
+    settings.paddingX,
+    settings.paddingY,
+    settings.fontFamily,
+    settings.prefixStyle,
+    settings.showChapterTitle,
+    settings.textIndent,
+    setAutoScroll,
+    notify,
+  ]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -515,6 +662,7 @@ export const FloatingReader: React.FC<{
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
+    if (isMobile) return;
     const origin = dragOriginRef.current;
     if (!origin) return;
     if ((e.buttons & 1) !== 1 || (e.buttons & 2) !== 0) {
@@ -536,6 +684,7 @@ export const FloatingReader: React.FC<{
   };
 
   const handleMouseLeave = (e: React.MouseEvent) => {
+    if (isMobile) return;
     if (dragOriginRef.current && (e.buttons & 1) === 1 && (e.buttons & 2) === 0) {
       dragOriginRef.current = null;
       didDragRef.current = true;
@@ -543,7 +692,58 @@ export const FloatingReader: React.FC<{
     }
   };
 
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (!isMobile || e.touches.length !== 1) {
+      touchStartRef.current = null;
+      return;
+    }
+    if ((e.target as HTMLElement).closest('button, a, input')) {
+      touchStartRef.current = null;
+      return;
+    }
+    const t = e.touches[0];
+    touchStartRef.current = { x: t.clientX, y: t.clientY, time: performance.now() };
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    if (!isMobile) return;
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    if (!start || e.changedTouches.length !== 1) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - start.x;
+    const dy = t.clientY - start.y;
+    const elapsed = performance.now() - start.time;
+
+    if (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+      touchHandledRef.current = true;
+      if (dx < 0) {
+        pageDown();
+      } else {
+        pageUp();
+      }
+      return;
+    }
+
+    if (Math.abs(dx) < 12 && Math.abs(dy) < 12 && elapsed < 350 && scrollRef.current) {
+      touchHandledRef.current = true;
+      const rect = scrollRef.current.getBoundingClientRect();
+      const relX = (t.clientX - rect.left) / rect.width;
+      if (relX < 0.3) {
+        pageUp();
+      } else if (relX > 0.7) {
+        pageDown();
+      } else {
+        onToggleMobileHud?.();
+      }
+    }
+  };
+
   const handleClick = (e: React.MouseEvent) => {
+    if (touchHandledRef.current) {
+      touchHandledRef.current = false;
+      return;
+    }
     if (didDragRef.current) {
       didDragRef.current = false;
       return;
@@ -570,15 +770,6 @@ export const FloatingReader: React.FC<{
     onOpenContextMenu({ x: e.clientX, y: e.clientY });
   };
 
-  const prefix =
-    settings.prefixStyle === 'slash'
-      ? '// '
-      : settings.prefixStyle === 'star'
-        ? '* '
-        : settings.prefixStyle === 'hash'
-          ? '# '
-          : '';
-
   return (
     <div
       ref={wrapperRef}
@@ -586,6 +777,8 @@ export const FloatingReader: React.FC<{
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
       onMouseLeave={handleMouseLeave}
+      onTouchStart={handleTouchStart}
+      onTouchEnd={handleTouchEnd}
       onClick={handleClick}
       onContextMenu={handleContextMenu}
       onDragStart={(e) => e.preventDefault()}
@@ -681,7 +874,7 @@ export const FloatingReader: React.FC<{
                       marginBottom: `${Math.max(6, settings.paragraphGap)}px`,
                     }}
                   >
-                    {prefix}
+                    {prefix && <span data-line-prefix="true">{prefix}</span>}
                     {ch.title}
                   </div>
                 )}
@@ -696,7 +889,11 @@ export const FloatingReader: React.FC<{
                       textIndent: settings.textIndent && !prefix ? '2em' : undefined,
                     }}
                   >
-                    {prefix && <span className="opacity-70 select-none">{prefix}</span>}
+                    {prefix && (
+                      <span data-line-prefix="true" className="opacity-70 select-none">
+                        {prefix}
+                      </span>
+                    )}
                     {para}
                   </p>
                 ))}
@@ -748,6 +945,21 @@ export const FloatingReader: React.FC<{
           </div>
         )}
       </main>
+
+      {autoScroll && settings.autoPageShowCountdown && autoCountdownSec !== null && (
+        <div
+          className="absolute bottom-1 left-2 text-[10px] font-mono px-1.5 py-0.5 rounded border pointer-events-none select-none opacity-75"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border)',
+            color: 'var(--canvas-title)',
+          }}
+        >
+          {docHidden || activeModal !== null
+            ? '自动已暂停'
+            : `${autoCountdownSec.toFixed(1)}s${autoPageSummary ? ` · ${autoPageSummary}` : ''}`}
+        </div>
+      )}
 
       {settings.showProgressHint && activeBook && chapters.length > 0 && (
         <div

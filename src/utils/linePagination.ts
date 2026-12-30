@@ -575,3 +575,172 @@ export function computeContainerSnapToLine(
     startsAtDocBeginning,
   });
 }
+
+/**
+ * Pure helper: count effective readable characters in text, stripping optional comment prefix and whitespace.
+ */
+export function countEffectiveChars(text: string, prefix?: string): number {
+  let body = text;
+  if (prefix && body.startsWith(prefix)) {
+    body = body.slice(prefix.length);
+  }
+  return body.replace(/\s+/g, '').length;
+}
+
+/**
+ * Measure exact visible character count & fully visible line count inside the current viewport.
+ * Excludes partially clipped lines and comment prefix spans (`data-line-prefix="true"`).
+ */
+export function measureVisiblePageMetrics(
+  container: HTMLElement,
+  lineBoxHeight: number,
+  prefix?: string,
+): { visibleChars: number; visibleLines: number } {
+  const blocks = container.querySelectorAll<HTMLElement>('[data-line-block="true"]');
+  const total = blocks.length;
+  const clientHeight = container.clientHeight;
+  if (total === 0 || clientHeight <= 0) {
+    return { visibleChars: 0, visibleLines: 0 };
+  }
+
+  const scrollTop = container.scrollTop;
+  const viewTop = container.getBoundingClientRect().top + container.clientTop;
+  const visMin = scrollTop - TOP_TOLERANCE;
+  const visMax = scrollTop + clientHeight - BOTTOM_INSET;
+
+  // Binary search for the first block whose bottom >= scrollTop
+  const getBlockBounds = (idx: number) => {
+    const r = blocks[idx].getBoundingClientRect();
+    return {
+      top: r.top - viewTop + scrollTop,
+      bottom: r.bottom - viewTop + scrollTop,
+    };
+  };
+
+  let lo = 0;
+  let hi = total - 1;
+  let firstIdx = total;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (getBlockBounds(mid).bottom >= scrollTop - lineBoxHeight) {
+      firstIdx = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  if (firstIdx >= total) {
+    return { visibleChars: 0, visibleLines: 0 };
+  }
+
+  let visibleLines = 0;
+  let visibleChars = 0;
+  const range = document.createRange();
+
+  const charCenterY = (node: Text, index: number): number => {
+    range.setStart(node, index);
+    range.setEnd(node, index + 1);
+    const rect = range.getBoundingClientRect();
+    return (rect.top + rect.bottom) / 2 - viewTop + scrollTop;
+  };
+
+  for (let i = firstIdx; i < total; i++) {
+    const block = blocks[i];
+    const bounds = getBlockBounds(i);
+    if (bounds.top > scrollTop + clientHeight + lineBoxHeight) {
+      break;
+    }
+
+    const blockLines = measureBlockLines(block, viewTop, scrollTop);
+    const fullLines = blockLines.filter((l) => l.top >= visMin && l.bottom <= visMax);
+    if (fullLines.length === 0) {
+      continue;
+    }
+
+    visibleLines += fullLines.length;
+    const bandTop = fullLines[0].top - TOP_TOLERANCE;
+    const bandBottom = fullLines[fullLines.length - 1].bottom + TOP_TOLERANCE;
+
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    let firstTextSeen = false;
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+      const parentEl = node.parentElement;
+      if (parentEl?.closest('[data-line-prefix="true"]')) {
+        continue;
+      }
+      const textNode = node as Text;
+      const raw = textNode.nodeValue ?? '';
+      if (!raw) continue;
+
+      let startOffset = 0;
+      if (!firstTextSeen) {
+        firstTextSeen = true;
+        if (prefix && raw.startsWith(prefix)) {
+          startOffset = prefix.length;
+        }
+      }
+      if (startOffset >= raw.length) continue;
+
+      const sliceText = raw.slice(startOffset);
+      if (!sliceText.trim()) continue;
+
+      range.setStart(textNode, startOffset);
+      range.setEnd(textNode, raw.length);
+      const rects = range.getClientRects();
+      if (rects.length === 0) continue;
+
+      let allInside = true;
+      let anyInside = false;
+      for (let rIdx = 0; rIdx < rects.length; rIdx++) {
+        const r = rects[rIdx];
+        if (r.width <= 0.5 || r.height <= 0.5) continue;
+        const rTop = r.top - viewTop + scrollTop;
+        const rBot = r.bottom - viewTop + scrollTop;
+        if (rTop >= bandTop && rBot <= bandBottom) {
+          anyInside = true;
+        } else {
+          allInside = false;
+        }
+      }
+
+      if (!anyInside) continue;
+      if (allInside) {
+        visibleChars += countEffectiveChars(sliceText);
+        continue;
+      }
+
+      // Binary search start index whose char center Y >= bandTop
+      let sLo = startOffset;
+      let sHi = raw.length;
+      while (sLo < sHi) {
+        const mid = (sLo + sHi) >> 1;
+        if (charCenterY(textNode, mid) < bandTop) {
+          sLo = mid + 1;
+        } else {
+          sHi = mid;
+        }
+      }
+
+      // Binary search end index (exclusive) whose char center Y > bandBottom
+      let eLo = sLo;
+      let eHi = raw.length;
+      while (eLo < eHi) {
+        const mid = (eLo + eHi) >> 1;
+        if (charCenterY(textNode, mid) <= bandBottom) {
+          eLo = mid + 1;
+        } else {
+          eHi = mid;
+        }
+      }
+
+      if (eLo > sLo) {
+        visibleChars += countEffectiveChars(raw.slice(sLo, eLo));
+      }
+    }
+  }
+
+  range.detach?.();
+  return { visibleChars, visibleLines };
+}

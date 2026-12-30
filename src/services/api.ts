@@ -30,6 +30,11 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
+export function isMobileRuntime(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
   themeId: 'idea-new-dark',
   bgColor: '#1E1F22',
@@ -64,6 +69,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
   toggleTopHotkey: 'Ctrl+T',
   autoScrollSpeed: 32,
   autoPageInterval: 4.0,
+  autoPageMode: 'fixed',
+  autoPageCharsPerMin: 450,
+  autoPageSecPerLine: 1.2,
+  autoPageMinInterval: 1.5,
+  autoPageMaxInterval: 45.0,
+  autoPageExtraPause: 0.5,
+  autoPageShowCountdown: true,
   enableBuiltinAdClean: true,
   customCleanRules: [],
   chapterRegex: '',
@@ -230,6 +242,13 @@ export const api = {
       throw new Error('浏览器预览模式不支持导入本地文件，请在桌面端使用。');
     }
     return invoke<BookMeta>('import_local_book', { path });
+  },
+
+  async importLocalBookBytes(filename: string, bytes: number[]): Promise<BookMeta> {
+    if (!isTauriRuntime()) {
+      throw new Error('浏览器预览模式不支持导入本地文件，请在客户端使用。');
+    }
+    return invoke<BookMeta>('import_local_book_bytes', { filename, bytes });
   },
 
   async addOnlineBook(payload: {

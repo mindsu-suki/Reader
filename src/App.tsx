@@ -1,5 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import {
+  BookOpen,
+  ChevronLeft,
+  ChevronRight,
+  Database,
+  FolderOpen,
+  Globe,
+  List,
+  Menu,
+  Pause,
+  Play,
+  Settings,
+} from 'lucide-react';
 import { ContextMenu } from './components/floating/ContextMenu';
 import { FloatingReader, FloatingReaderHandle } from './components/floating/FloatingReader';
 import { HoverToolbar } from './components/floating/HoverToolbar';
@@ -9,7 +22,7 @@ import { LegadoModal } from './components/modals/LegadoModal';
 import { OnlineSearchModal } from './components/modals/OnlineSearchModal';
 import { SettingsModal } from './components/modals/SettingsModal';
 import { ShelfAndTocModal } from './components/modals/ShelfAndTocModal';
-import { api, isTauriRuntime } from './services/api';
+import { api, isMobileRuntime, isTauriRuntime } from './services/api';
 import { useReaderStore } from './store/useReaderStore';
 import { AppSettings, BookMeta, BookSource } from './types/reader';
 import { matchesHotkey } from './utils/hotkeys';
@@ -17,12 +30,18 @@ import { matchesHotkey } from './utils/hotkeys';
 export const App: React.FC = () => {
   const {
     settings,
+    books,
+    activeBookId,
+    chapters,
+    activeChapterIndex,
     activeModal,
+    autoScroll,
     toast,
     init,
     setActiveModal,
     updateSettings,
     importLocalFile,
+    importLocalBrowserFile,
     loadChapter,
     refreshChapters,
     createBookmark,
@@ -31,7 +50,11 @@ export const App: React.FC = () => {
 
   const [ctxPos, setCtxPos] = useState<{ x: number; y: number } | null>(null);
   const [toolbarVisible, setToolbarVisible] = useState(false);
+  const [mobileHudVisible, setMobileHudVisible] = useState(false);
   const readerActionsRef = useRef<FloatingReaderHandle | null>(null);
+  const mobileFileInputRef = useRef<HTMLInputElement | null>(null);
+  const isMobile = isMobileRuntime();
+  const activeBook = books.find((b) => b.id === activeBookId) ?? null;
 
   useEffect(() => {
     void init();
@@ -271,6 +294,7 @@ export const App: React.FC = () => {
   ]);
 
   const handleMouseLeave = (e: React.MouseEvent) => {
+    if (isMobile) return;
     if ((e.buttons & 3) !== 0) return;
     if (settings.hideOnMouseLeave && !activeModal && !ctxPos) {
       useReaderStore.getState().flushPendingProgress();
@@ -286,21 +310,185 @@ export const App: React.FC = () => {
       style={{
         border: settings.showBorder ? '1px solid var(--border-strong)' : 'none',
         boxSizing: 'border-box',
+        backgroundColor: isMobile && settings.bgOpacity < 0.1 ? settings.bgColor : undefined,
       }}
     >
-      <ResizeHandles />
-      {toolbarVisible && !activeModal && (
+      {!isMobile && <ResizeHandles />}
+      {!isMobile && toolbarVisible && !activeModal && (
         <HoverToolbar onHideToolbar={() => setToolbarVisible(false)} />
       )}
+
+      {isMobile && (
+        <input
+          ref={mobileFileInputRef}
+          type="file"
+          accept=".txt,.epub"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (file) {
+              setMobileHudVisible(false);
+              void importLocalBrowserFile(file);
+            }
+          }}
+        />
+      )}
+
+      {isMobile && !mobileHudVisible && !activeModal && (
+        <button
+          type="button"
+          onClick={() => setMobileHudVisible(true)}
+          className="fixed top-2 right-2 z-30 p-2 rounded-full border shadow-md opacity-55 active:opacity-100"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--fg-primary)',
+          }}
+          title="显示阅读菜单"
+        >
+          <Menu className="w-4 h-4" />
+        </button>
+      )}
+
       <div className="flex-1 min-h-0 relative overflow-hidden">
-        <FloatingReader onOpenContextMenu={setCtxPos} actionsRef={readerActionsRef} />
+        <FloatingReader
+          onOpenContextMenu={setCtxPos}
+          actionsRef={readerActionsRef}
+          onToggleMobileHud={() => setMobileHudVisible((v) => !v)}
+        />
       </div>
-      <ContextMenu
-        pos={ctxPos}
-        toolbarVisible={toolbarVisible}
-        onToggleToolbar={() => setToolbarVisible((v) => !v)}
-        onClose={() => setCtxPos(null)}
-      />
+
+      {isMobile && mobileHudVisible && !activeModal && (
+        <>
+          <div
+            className="fixed top-0 inset-x-0 z-40 px-3 py-2 border-b shadow-lg flex items-center justify-between gap-2 text-xs"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--fg-primary)',
+            }}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="font-medium truncate">{activeBook?.title ?? 'Reader'}</div>
+              <div className="text-[10px]" style={{ color: 'var(--fg-muted)' }}>
+                {chapters.length > 0
+                  ? `第 ${activeChapterIndex + 1} / ${chapters.length} 章`
+                  : '轻点屏幕中央隐藏菜单'}
+              </div>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileHudVisible(false);
+                  setActiveModal('shelf');
+                }}
+                className="p-2 rounded hover:bg-[var(--bg-hover)]"
+                title="书架"
+              >
+                <BookOpen className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileHudVisible(false);
+                  setActiveModal('sources');
+                }}
+                className="p-2 rounded hover:bg-[var(--bg-hover)]"
+                title="书源"
+              >
+                <Database className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileHudVisible(false);
+                  setActiveModal('settings');
+                }}
+                className="p-2 rounded hover:bg-[var(--bg-hover)]"
+                title="设置"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div
+            className="fixed bottom-0 inset-x-0 z-40 px-2 py-2 border-t shadow-lg grid grid-cols-6 gap-1 text-[10px]"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--fg-primary)',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => void loadChapter(activeChapterIndex - 1)}
+              className="py-1.5 rounded flex flex-col items-center gap-0.5 hover:bg-[var(--bg-hover)]"
+            >
+              <ChevronLeft className="w-4 h-4" />
+              <span>上一章</span>
+            </button>
+            <button
+              type="button"
+              onClick={toggleAutoScroll}
+              className="py-1.5 rounded flex flex-col items-center gap-0.5 hover:bg-[var(--bg-hover)]"
+              style={{ color: autoScroll ? 'var(--accent)' : undefined }}
+            >
+              {autoScroll ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+              <span>{autoScroll ? '暂停' : '自动'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileHudVisible(false);
+                setActiveModal('toc');
+              }}
+              className="py-1.5 rounded flex flex-col items-center gap-0.5 hover:bg-[var(--bg-hover)]"
+            >
+              <List className="w-4 h-4" />
+              <span>目录</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileHudVisible(false);
+                setActiveModal('online');
+              }}
+              className="py-1.5 rounded flex flex-col items-center gap-0.5 hover:bg-[var(--bg-hover)]"
+            >
+              <Globe className="w-4 h-4" />
+              <span>搜书</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => mobileFileInputRef.current?.click()}
+              className="py-1.5 rounded flex flex-col items-center gap-0.5 hover:bg-[var(--bg-hover)]"
+            >
+              <FolderOpen className="w-4 h-4" />
+              <span>导入</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadChapter(activeChapterIndex + 1)}
+              className="py-1.5 rounded flex flex-col items-center gap-0.5 hover:bg-[var(--bg-hover)]"
+            >
+              <ChevronRight className="w-4 h-4" />
+              <span>下一章</span>
+            </button>
+          </div>
+        </>
+      )}
+
+      {!isMobile && (
+        <ContextMenu
+          pos={ctxPos}
+          toolbarVisible={toolbarVisible}
+          onToggleToolbar={() => setToolbarVisible((v) => !v)}
+          onClose={() => setCtxPos(null)}
+        />
+      )}
 
       {/* On-demand modals (zero footprint during normal reading) */}
       <ShelfAndTocModal />
@@ -311,7 +499,9 @@ export const App: React.FC = () => {
 
       {toast && (
         <div
-          className="fixed bottom-2 right-2 z-50 px-2.5 py-1 rounded border shadow-lg text-[11px] max-w-xs pointer-events-none"
+          className={`fixed right-2 z-50 px-2.5 py-1 rounded border shadow-lg text-[11px] max-w-xs pointer-events-none ${
+            isMobile && mobileHudVisible ? 'bottom-16' : 'bottom-2'
+          }`}
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor:

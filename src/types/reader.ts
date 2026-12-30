@@ -2,6 +2,8 @@ export type BookKind = 'demo' | 'txt' | 'epub' | 'online' | 'smarturl' | 'legado
 
 export type PrefixStyle = 'none' | 'slash' | 'star' | 'hash';
 
+export type AutoPageMode = 'fixed' | 'chars' | 'lines';
+
 export interface Bookmark {
   id: string;
   chapterIndex: number;
@@ -157,6 +159,13 @@ export interface AppSettings {
   toggleTopHotkey: string;
   autoScrollSpeed: number;
   autoPageInterval: number;
+  autoPageMode: AutoPageMode;
+  autoPageCharsPerMin: number;
+  autoPageSecPerLine: number;
+  autoPageMinInterval: number;
+  autoPageMaxInterval: number;
+  autoPageExtraPause: number;
+  autoPageShowCountdown: boolean;
   enableBuiltinAdClean: boolean;
   customCleanRules: CleanRule[];
   chapterRegex: string;

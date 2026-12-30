@@ -1,7 +1,8 @@
 import { create } from 'zustand';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { api, DEFAULT_SETTINGS, isTauriRuntime } from '../services/api';
+import { api, DEFAULT_SETTINGS, isMobileRuntime, isTauriRuntime } from '../services/api';
 import { applyBlendTheme, getPresetById } from '../themes/ideThemes';
+import { describeAutoReadMode } from '../utils/autoRead';
 import { formatHotkeyLabel } from '../utils/hotkeys';
 import {
   AppSettings,
@@ -113,6 +114,7 @@ interface ReaderStore {
 
   importLocalFile: () => Promise<void>;
   importLocalPath: (path: string) => Promise<void>;
+  importLocalBrowserFile: (file: File) => Promise<void>;
   addOnlineBookToShelf: (payload: {
     sourceId: string;
     title: string;
@@ -363,7 +365,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   setActiveModal(modal) {
-    if (modal && isTauriRuntime() && !isPanelWindow()) {
+    if (modal && isTauriRuntime() && !isPanelWindow() && !isMobileRuntime()) {
       void api.openPanelWindow(modal);
       return;
     }
@@ -380,10 +382,12 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     const next = !get().autoScroll;
     set({ autoScroll: next });
     const s = get().settings;
-    const interval = Number((s.autoPageInterval || 4).toFixed(1));
+    const modeDesc = describeAutoReadMode(s);
     const key = formatHotkeyLabel(s.autoScrollHotkey);
     get().notify(
-      next ? `自动翻页已开启（每 ${interval} 秒/页，按 ${key} 暂停）` : '自动翻页已暂停',
+      next
+        ? `自动阅读已开启（${modeDesc}${isMobileRuntime() ? '' : `，按 ${key} 暂停`}）`
+        : '自动阅读已暂停',
       'info',
     );
   },
@@ -721,6 +725,31 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     try {
       get().notify('正在解析本地电子书...', 'info');
       const book = await api.importLocalBook(path);
+      await get().upsertBookFromExternal(book);
+      get().notify(`已导入《${book.title}》（${book.totalChapters} 章）`, 'success');
+    } catch (err) {
+      get().notify(`导入失败: ${String(err)}`, 'error');
+    }
+  },
+
+  async importLocalBrowserFile(file) {
+    if (!isTauriRuntime()) {
+      get().notify('浏览器预览模式不支持导入本地文件，请在客户端使用。', 'info');
+      return;
+    }
+    const maxBytes = 64 * 1024 * 1024;
+    if (file.size <= 0) {
+      get().notify('所选文件为空', 'error');
+      return;
+    }
+    if (file.size > maxBytes) {
+      get().notify('文件超过 64 MB 大小上限', 'error');
+      return;
+    }
+    try {
+      get().notify(`正在导入《${file.name}》...`, 'info');
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const book = await api.importLocalBookBytes(file.name, Array.from(buf));
       await get().upsertBookFromExternal(book);
       get().notify(`已导入《${book.title}》（${book.totalChapters} 章）`, 'success');
     } catch (err) {

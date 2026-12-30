@@ -6,17 +6,24 @@ pub mod legado;
 pub mod models;
 pub mod storage;
 
+#[cfg(desktop)]
 use std::path::PathBuf;
 
+#[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem};
+#[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager};
+#[cfg(desktop)]
+use tauri::Emitter;
+use tauri::Manager;
 
+#[cfg(desktop)]
 use crate::commands::{
     lock_unpoisoned, register_boss_shortcut, resume_boss_shortcut_if_paused, toggle_main_window,
-    AppState,
 };
+use crate::commands::AppState;
 
+#[cfg(desktop)]
 fn fallback_app_data_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("LOCALAPPDATA"))
@@ -25,93 +32,107 @@ fn fallback_app_data_dir() -> Option<PathBuf> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Initialize & register AppState BEFORE tauri::Builder creates any pre-configured WebView windows,
-    // eliminating the Windows WebView2 startup race ("state not managed for field `state` on command `bootstrap_app`").
-    let initial_state = AppState::init(fallback_app_data_dir());
+    let mut builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
 
-    tauri::Builder::default()
-        .manage(initial_state)
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .setup(|app| {
-            let state = app.state::<AppState>();
-            let (boss_hotkey, always_on_top, skip_taskbar) = {
-                let s = lock_unpoisoned(&state.settings);
-                (s.boss_hotkey.clone(), s.always_on_top, s.skip_taskbar)
-            };
+    #[cfg(desktop)]
+    {
+        // Initialize & register AppState BEFORE tauri::Builder creates any pre-configured WebView windows,
+        // eliminating the Windows WebView2 startup race ("state not managed for field `state` on command `bootstrap_app`").
+        let initial_state = AppState::init(fallback_app_data_dir());
+        builder = builder
+            .manage(initial_state)
+            .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+            .setup(|app| {
+                let state = app.state::<AppState>();
+                let (boss_hotkey, always_on_top, skip_taskbar) = {
+                    let s = lock_unpoisoned(&state.settings);
+                    (s.boss_hotkey.clone(), s.always_on_top, s.skip_taskbar)
+                };
 
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.set_always_on_top(always_on_top);
-                let _ = win.set_skip_taskbar(skip_taskbar);
-            }
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.set_always_on_top(always_on_top);
+                    let _ = win.set_skip_taskbar(skip_taskbar);
+                }
 
-            // Register global boss key (default Alt+H)
-            let _ = register_boss_shortcut(app.handle(), &boss_hotkey);
+                // Register global boss key (default Alt+H)
+                let _ = register_boss_shortcut(app.handle(), &boss_hotkey);
 
-            // Build discreet system tray menu
-            let toggle_label = if boss_hotkey.trim().is_empty() {
-                "显示 / 隐藏悬浮窗".to_string()
-            } else {
-                format!("显示 / 隐藏悬浮窗 ({})", boss_hotkey.trim())
-            };
-            let show_item = MenuItem::with_id(app, "toggle", toggle_label, true, None::<&str>)?;
-            *lock_unpoisoned(&state.tray_toggle_item) = Some(show_item.clone());
-            let center_item = MenuItem::with_id(app, "center", "重置窗口居中并恢复不透明", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "退出 Reader", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &center_item, &quit_item])?;
+                // Build discreet system tray menu
+                let toggle_label = if boss_hotkey.trim().is_empty() {
+                    "显示 / 隐藏悬浮窗".to_string()
+                } else {
+                    format!("显示 / 隐藏悬浮窗 ({})", boss_hotkey.trim())
+                };
+                let show_item = MenuItem::with_id(app, "toggle", toggle_label, true, None::<&str>)?;
+                *lock_unpoisoned(&state.tray_toggle_item) = Some(show_item.clone());
+                let center_item = MenuItem::with_id(app, "center", "重置窗口居中并恢复不透明", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "quit", "退出 Reader", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_item, &center_item, &quit_item])?;
 
-            let mut tray_builder = TrayIconBuilder::new()
-                .menu(&menu)
-                .tooltip("Reader")
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "toggle" => toggle_main_window(app),
-                    "center" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.center();
-                            let _ = win.set_focus();
+                let mut tray_builder = TrayIconBuilder::new()
+                    .menu(&menu)
+                    .tooltip("Reader")
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "toggle" => toggle_main_window(app),
+                        "center" => {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.center();
+                                let _ = win.set_focus();
+                            }
+                            let _ = app.emit("reader:reset-opacity", ());
                         }
-                        let _ = app.emit("reader:reset-opacity", ());
-                    }
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        toggle_main_window(tray.app_handle());
-                    }
-                });
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            toggle_main_window(tray.app_handle());
+                        }
+                    });
 
-            if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
-            }
-            let _ = tray_builder.build(app);
+                if let Some(icon) = app.default_window_icon() {
+                    tray_builder = tray_builder.icon(icon.clone());
+                }
+                let _ = tray_builder.build(app);
 
+                Ok(())
+            })
+            .on_window_event(|window, event| match window.label() {
+                "panel" => {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        // Hide instead of destroying so reopening is instant and never deadlocks WebView2
+                        api.prevent_close();
+                        let app_handle = window.app_handle();
+                        let _ = resume_boss_shortcut_if_paused(app_handle);
+                        let _ = window.hide();
+                    }
+                }
+                "main" => {
+                    if let tauri::WindowEvent::CloseRequested { .. } = event {
+                        window.app_handle().exit(0);
+                    }
+                }
+                _ => {}
+            });
+    }
+
+    #[cfg(not(desktop))]
+    {
+        builder = builder.setup(|app| {
+            let app_data_dir = app.path().app_data_dir().ok();
+            app.manage(AppState::init(app_data_dir));
             Ok(())
-        })
-        .on_window_event(|window, event| match window.label() {
-            "panel" => {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    // Hide instead of destroying so reopening is instant and never deadlocks WebView2
-                    api.prevent_close();
-                    let app_handle = window.app_handle();
-                    let _ = resume_boss_shortcut_if_paused(app_handle);
-                    let _ = window.hide();
-                }
-            }
-            "main" => {
-                if let tauri::WindowEvent::CloseRequested { .. } = event {
-                    window.app_handle().exit(0);
-                }
-            }
-            _ => {}
-        })
+        });
+    }
+
+    builder
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap_app,
             commands::save_settings,
@@ -121,6 +142,7 @@ pub fn run() {
             commands::consume_pending_panel_tab,
             commands::navigate_main_window,
             commands::import_local_book,
+            commands::import_local_book_bytes,
             commands::add_online_book,
             commands::add_smart_url_book,
             commands::get_book_chapters,

@@ -125,20 +125,26 @@ pub struct Storage {
 
 impl Storage {
     pub fn new(app_data_dir: Option<PathBuf>) -> Self {
-        // Prefer portable directory next to executable if writable, else AppData
-        let portable = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("reader_data")));
+        #[cfg(desktop)]
+        let root = {
+            // Prefer portable directory next to executable if writable, else AppData
+            let portable = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("reader_data")));
 
-        let root = if let Some(dir) = portable {
-            if Self::is_writable_dir(&dir) {
-                dir
+            if let Some(dir) = portable {
+                if Self::is_writable_dir(&dir) {
+                    dir
+                } else {
+                    app_data_dir.unwrap_or_else(|| PathBuf::from("./reader_data"))
+                }
             } else {
                 app_data_dir.unwrap_or_else(|| PathBuf::from("./reader_data"))
             }
-        } else {
-            app_data_dir.unwrap_or_else(|| PathBuf::from("./reader_data"))
         };
+
+        #[cfg(not(desktop))]
+        let root = app_data_dir.unwrap_or_else(|| PathBuf::from("./reader_data"));
 
         let _ = fs::create_dir_all(root.join("cache"));
         Self {
@@ -147,6 +153,7 @@ impl Storage {
         }
     }
 
+    #[cfg(desktop)]
     fn is_writable_dir(dir: &Path) -> bool {
         if fs::create_dir_all(dir).is_err() {
             return false;
@@ -158,6 +165,12 @@ impl Storage {
         } else {
             false
         }
+    }
+
+    pub fn imports_dir(&self) -> PathBuf {
+        let dir = self.root.join("imports");
+        let _ = fs::create_dir_all(&dir);
+        dir
     }
 
     pub fn data_dir_string(&self) -> String {
