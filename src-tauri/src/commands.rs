@@ -56,6 +56,7 @@ pub fn toggle_main_window(app: &AppHandle) {
         let visible = win.is_visible().unwrap_or(true);
         let minimized = win.is_minimized().unwrap_or(false);
         if visible && !minimized {
+            let _ = app.emit_to("main", "reader:hidden", ());
             let _ = win.hide();
             if let Some(panel) = app.get_webview_window("panel") {
                 let _ = panel.hide();
@@ -1047,5 +1048,6 @@ mod tests {
         assert_eq!(parsed.next_chapter_hotkey, "ArrowRight");
         assert_eq!(parsed.auto_scroll_hotkey, "Space");
         assert_eq!(parsed.toggle_top_hotkey, "Ctrl+T");
+        assert!((parsed.auto_page_interval - 4.0).abs() < f32::EPSILON);
     }
 }

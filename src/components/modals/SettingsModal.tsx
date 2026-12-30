@@ -91,8 +91,8 @@ const LOCAL_HOTKEYS: HotkeyMeta[] = [
   },
   {
     field: 'autoScrollHotkey',
-    label: '开始 / 暂停自动滚屏',
-    desc: '跨章节平滑连续自动滚屏',
+    label: '开始 / 暂停自动翻页',
+    desc: '按设定时间间隔定时按行精准翻页（支持自动跨章衔接）',
     defaultVal: DEFAULT_SETTINGS.autoScrollHotkey,
   },
   {
@@ -722,13 +722,13 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
               </div>
 
               <RangeRow
-                label="自动滚屏速度"
-                value={settings.autoScrollSpeed}
-                suffix="px/s"
-                min={10}
-                max={140}
-                step={4}
-                onChange={(v) => void updateSettings({ autoScrollSpeed: v })}
+                label="自动翻页间隔（按 Space 启停，每隔 N 秒自动翻一页）"
+                value={settings.autoPageInterval}
+                suffix=" 秒/页"
+                min={1}
+                max={30}
+                step={0.5}
+                onChange={(v) => void updateSettings({ autoPageInterval: v })}
               />
 
               <label className="block space-y-1">

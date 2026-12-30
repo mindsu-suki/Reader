@@ -498,3 +498,58 @@ export function computeContainerBottomClip(
   );
   return resolveBottomClipInset(lines, scrollTop, clientHeight);
 }
+
+/**
+ * Pure helper: snap an arbitrary restored `scrollTop` (e.g. from saved `scrollRatio`) to the nearest
+ * clean visual line top so the top line is never sliced in half after reopening or jumping to a bookmark.
+ */
+export function resolveSnapToLineTop(params: {
+  lines: VisualLine[];
+  scrollTop: number;
+  clientHeight: number;
+  maxScroll: number;
+  lineBoxHeight: number;
+  startsAtDocBeginning: boolean;
+}): number {
+  const { lines, scrollTop, clientHeight, maxScroll, lineBoxHeight, startsAtDocBeginning } = params;
+  if (lines.length === 0 || scrollTop <= 1) return 0;
+
+  const idx = lines.findIndex((l) => l.bottom > scrollTop + 1);
+  if (idx === -1) return Math.min(maxScroll, scrollTop);
+
+  // If the line is already cleanly inside viewport from the top, keep it aligned neatly
+  const snapped = computeScrollTopForLine(
+    lines,
+    idx,
+    lineBoxHeight,
+    clientHeight,
+    startsAtDocBeginning && idx === 0,
+  );
+  return Math.min(maxScroll, Math.max(0, snapped));
+}
+
+/**
+ * DOM entry point: snap restored scroll position to a clean whole-line boundary.
+ */
+export function computeContainerSnapToLine(
+  container: HTMLElement,
+  lineBoxHeight: number,
+): number {
+  const scrollTop = container.scrollTop;
+  const clientHeight = container.clientHeight;
+  const maxScroll = Math.max(0, container.scrollHeight - clientHeight);
+  if (scrollTop <= 1) return 0;
+  const { lines, startsAtDocBeginning } = collectLinesInRange(
+    container,
+    Math.max(0, scrollTop - lineBoxHeight * 3),
+    scrollTop + clientHeight + lineBoxHeight * 2,
+  );
+  return resolveSnapToLineTop({
+    lines,
+    scrollTop,
+    clientHeight,
+    maxScroll,
+    lineBoxHeight,
+    startsAtDocBeginning,
+  });
+}

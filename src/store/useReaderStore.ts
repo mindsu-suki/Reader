@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { api, DEFAULT_SETTINGS, isTauriRuntime } from '../services/api';
 import { applyBlendTheme, getPresetById } from '../themes/ideThemes';
+import { formatHotkeyLabel } from '../utils/hotkeys';
 import {
   AppSettings,
   BookMeta,
@@ -87,6 +88,7 @@ interface ReaderStore {
   syncExternalProgress: (bookId: string, chapterIndex: number, scrollRatio: number) => void;
 
   setActiveModal: (modal: ModalKind) => void;
+  setAutoScroll: (val: boolean) => void;
   toggleAutoScroll: () => void;
 
   openBook: (bookId: string, chapterIndex?: number, scrollRatio?: number) => Promise<void>;
@@ -156,35 +158,43 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   async init(loadContent = true) {
-    try {
-      const boot = await api.bootstrap();
-      const merged: AppSettings = { ...DEFAULT_SETTINGS, ...boot.settings };
-      applyBlendTheme(merged);
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const boot = await api.bootstrap();
+        const merged: AppSettings = { ...DEFAULT_SETTINGS, ...boot.settings };
+        applyBlendTheme(merged);
 
-      const firstBook =
-        boot.books.find((b) => b.id === merged.activeBookId) ?? boot.books[0] ?? null;
+        const firstBook =
+          boot.books.find((b) => b.id === merged.activeBookId) ?? boot.books[0] ?? null;
 
-      set({
-        initialized: true,
-        dataDir: boot.dataDir,
-        settings: { ...merged, activeBookId: firstBook?.id ?? null },
-        books: boot.books,
-        sources: boot.sources,
-        activeBookId: firstBook?.id ?? null,
-        activeChapterIndex: firstBook?.currentChapter ?? 0,
-      });
+        set({
+          initialized: true,
+          dataDir: boot.dataDir,
+          settings: { ...merged, activeBookId: firstBook?.id ?? null },
+          books: boot.books,
+          sources: boot.sources,
+          activeBookId: firstBook?.id ?? null,
+          activeChapterIndex: firstBook?.currentChapter ?? 0,
+        });
 
-      if (firstBook) {
-        if (loadContent) {
-          await get().openBook(firstBook.id, firstBook.currentChapter, firstBook.scrollRatio);
-        } else {
-          await get().loadBookChaptersOnly(firstBook.id);
+        if (firstBook) {
+          if (loadContent) {
+            await get().openBook(firstBook.id, firstBook.currentChapter, firstBook.scrollRatio);
+          } else {
+            await get().loadBookChaptersOnly(firstBook.id);
+          }
+        }
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
         }
       }
-    } catch (err) {
-      get().notify(`初始化失败: ${String(err)}`, 'error');
-      set({ initialized: true });
     }
+    get().notify(`初始化失败: ${String(lastErr)}`, 'error');
+    set({ initialized: true });
   },
 
   syncExternalSettings(incoming) {
@@ -271,10 +281,22 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     set({ activeModal: modal });
   },
 
+  setAutoScroll(val) {
+    if (get().autoScroll !== val) {
+      set({ autoScroll: val });
+    }
+  },
+
   toggleAutoScroll() {
     const next = !get().autoScroll;
     set({ autoScroll: next });
-    get().notify(next ? '自动滚屏已开启（空格暂停）' : '自动滚屏已暂停', 'info');
+    const s = get().settings;
+    const interval = Number((s.autoPageInterval || 4).toFixed(1));
+    const key = formatHotkeyLabel(s.autoScrollHotkey);
+    get().notify(
+      next ? `自动翻页已开启（每 ${interval} 秒/页，按 ${key} 暂停）` : '自动翻页已暂停',
+      'info',
+    );
   },
 
   async loadBookChaptersOnly(bookId) {

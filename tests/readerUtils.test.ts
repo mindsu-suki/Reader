@@ -11,6 +11,7 @@ import {
   resolveBottomClipInset,
   resolvePageDown,
   resolvePageUp,
+  resolveSnapToLineTop,
   VisualLine,
 } from '../src/utils/linePagination';
 
@@ -266,5 +267,19 @@ describe('linePagination utility', () => {
     ];
     const s = computeScrollTopForLine(tight, 1, 17, 50, false);
     expect(s).toBeLessThanOrEqual(tight[1].top);
+  });
+
+  test('resolveSnapToLineTop snaps mid-line restored scroll position cleanly onto line top', () => {
+    // Mid-line scrollTop = 62 slices line 2 (55..72) in half; snap must align cleanly to line 2 top!
+    const snapped = resolveSnapToLineTop({
+      lines,
+      scrollTop: 62,
+      clientHeight: 64,
+      maxScroll,
+      lineBoxHeight: lineBoxH,
+      startsAtDocBeginning: true,
+    });
+    expect(snapped).toBeGreaterThanOrEqual(lines[1].bottom);
+    expect(snapped).toBeLessThanOrEqual(lines[2].top);
   });
 });

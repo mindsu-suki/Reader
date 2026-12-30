@@ -46,6 +46,10 @@ export const App: React.FC = () => {
       void useReaderStore.getState().updateSettings({ bgOpacity: 1.0, textOpacity: 0.95 });
     }).then((fn) => unsubs.push(fn));
 
+    void listen('reader:hidden', () => {
+      useReaderStore.getState().setAutoScroll(false);
+    }).then((fn) => unsubs.push(fn));
+
     void listen<{ paths?: string[] }>('tauri://drag-drop', (event) => {
       const first = event.payload?.paths?.[0];
       if (first) {
@@ -109,6 +113,7 @@ export const App: React.FC = () => {
           setActiveModal(null);
           return;
         }
+        useReaderStore.getState().setAutoScroll(false);
         void api.windowHide();
         return;
       }
@@ -163,14 +168,14 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Hardware PageUp / PageDown fallback also uses line-exact pagination
+      // Hardware PageUp / PageDown / ArrowUp / ArrowDown also use pure line-exact pagination
       if (!state.activeModal && !ctxPos && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
-        if (e.key === 'PageUp') {
+        if (e.key === 'PageUp' || e.key === 'ArrowUp') {
           e.preventDefault();
           readerActionsRef.current?.pageUp();
           return;
         }
-        if (e.key === 'PageDown') {
+        if (e.key === 'PageDown' || e.key === 'ArrowDown') {
           e.preventDefault();
           readerActionsRef.current?.pageDown();
           return;
@@ -242,6 +247,7 @@ export const App: React.FC = () => {
   const handleMouseLeave = (e: React.MouseEvent) => {
     if ((e.buttons & 1) !== 0) return;
     if (settings.hideOnMouseLeave && !activeModal && !ctxPos) {
+      useReaderStore.getState().setAutoScroll(false);
       void api.windowHide();
     }
   };

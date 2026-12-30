@@ -153,6 +153,7 @@ export interface AppSettings {
   autoScrollHotkey: string;
   toggleTopHotkey: string;
   autoScrollSpeed: number;
+  autoPageInterval: number;
   enableBuiltinAdClean: boolean;
   customCleanRules: CleanRule[];
   chapterRegex: string;

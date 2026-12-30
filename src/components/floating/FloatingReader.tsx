@@ -6,11 +6,14 @@ import {
   computeContainerBottomClip,
   computeContainerPageDown,
   computeContainerPageUp,
+  computeContainerSnapToLine,
 } from '../../utils/linePagination';
 
+export type PageTurnStatus = 'scrolled' | 'loading' | 'at-end' | 'at-start' | 'noop';
+
 export interface FloatingReaderHandle {
-  pageDown: () => void;
-  pageUp: () => void;
+  pageDown: (fromAuto?: boolean) => PageTurnStatus;
+  pageUp: () => PageTurnStatus;
 }
 
 const DRAG_THRESHOLD_PX = 3;
@@ -21,11 +24,10 @@ const WHEEL_TRACKPAD_COOLDOWN_MS = 160;
 const WHEEL_ACCUM_IDLE_RESET_MS = 180;
 
 /**
- * Pure, distraction-free floating text canvas.
- * - Line-exact pagination (`pageUp` / `pageDown`): used by keyboard hotkeys (W/S, PageUp/PageDown),
- *   mouse wheel scrolling, and optional left/right click-to-page. Always lands cleanly on the line
- *   immediately after the last fully visible line.
- * - Clean bottom-line clipping: hides partially sliced bottom lines in short windows.
+ * Pure, distraction-free paginated floating text canvas (100% direct line-exact page-turning, zero pixel scrollbar).
+ * - All navigation (mouse wheel, W/S, ArrowUp/ArrowDown, PageUp/PageDown, click-to-page, and Space auto-paging)
+ *   uses exact DOM line measurement so every page starts on the line immediately after the previous page's last full line.
+ * - Clean bottom-line clipping always hides partially sliced bottom lines in short windows.
  * - Non-selectable text + direct drag-to-move anywhere inside the reading area.
  * - Seamless cross-chapter streaming in both directions.
  */
@@ -48,6 +50,8 @@ export const FloatingReader: React.FC<{
     chapterError,
     streamNextError,
     autoScroll,
+    setAutoScroll,
+    notify,
     loadChapter,
     loadNextInStream,
     loadPrevInStream,
@@ -57,6 +61,7 @@ export const FloatingReader: React.FC<{
     setActiveModal,
   } = useReaderStore();
 
+  const wrapperRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const buttonsHeld = useRef<number>(0);
   const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
@@ -67,7 +72,9 @@ export const FloatingReader: React.FC<{
   const prependAnchorRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
   const pendingPageAfterLoadRef = useRef<'up' | 'down' | null>(null);
   const clipRafRef = useRef<number>(0);
+  const pageDownRef = useRef<(fromAuto?: boolean) => PageTurnStatus>(() => 'noop');
   const [bottomClip, setBottomClip] = useState<number>(0);
+  const [autoPageResetNonce, setAutoPageResetNonce] = useState<number>(0);
 
   const activeBook = books.find((b) => b.id === activeBookId) ?? null;
 
@@ -79,13 +86,13 @@ export const FloatingReader: React.FC<{
 
   const updateBottomClipNow = useCallback(() => {
     const el = scrollRef.current;
-    if (!el || autoScroll || loadedChapters.length === 0) {
+    if (!el || loadedChapters.length === 0) {
       setBottomClip((prev) => (prev === 0 ? prev : 0));
       return;
     }
     const nextClip = computeContainerBottomClip(el, lineBoxHeight);
     setBottomClip((prev) => (prev === nextClip ? prev : nextClip));
-  }, [autoScroll, loadedChapters.length, lineBoxHeight]);
+  }, [loadedChapters.length, lineBoxHeight]);
 
   const scheduleBottomClipUpdate = useCallback(() => {
     if (clipRafRef.current) cancelAnimationFrame(clipRafRef.current);
@@ -101,6 +108,37 @@ export const FloatingReader: React.FC<{
     };
   }, []);
 
+  const syncVisibleProgress = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || loadedChapters.length === 0) return;
+
+    const sections = el.querySelectorAll<HTMLElement>('section[data-chapter-index]');
+    let visibleSec: HTMLElement | null = null;
+    const probeY = el.scrollTop + Math.max(24, settings.paddingY + settings.fontSize);
+
+    for (let i = 0; i < sections.length; i++) {
+      const sec = sections[i];
+      if (sec.offsetTop <= probeY) {
+        visibleSec = sec;
+      } else {
+        break;
+      }
+    }
+    if (!visibleSec && sections.length > 0) {
+      visibleSec = sections[0];
+    }
+
+    if (visibleSec) {
+      const chIdx = Number(visibleSec.dataset.chapterIndex);
+      if (!Number.isNaN(chIdx)) {
+        const secHeight = Math.max(1, visibleSec.offsetHeight);
+        const offsetInSec = Math.max(0, el.scrollTop - visibleSec.offsetTop);
+        const ratio = Math.max(0, Math.min(1, offsetInSec / secHeight));
+        reportVisibleProgress(chIdx, ratio);
+      }
+    }
+  }, [loadedChapters.length, settings.paddingY, settings.fontSize, reportVisibleProgress]);
+
   const triggerLoadPrev = useCallback(() => {
     const el = scrollRef.current;
     if (!el || loadingPrev || loadingChapter || !hasMorePrev) return;
@@ -111,58 +149,87 @@ export const FloatingReader: React.FC<{
     void loadPrevInStream();
   }, [loadingPrev, loadingChapter, hasMorePrev, loadPrevInStream]);
 
-  const pageDown = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el || loadedChapters.length === 0) return;
+  const pageDown = useCallback(
+    (fromAuto = false): PageTurnStatus => {
+      const el = scrollRef.current;
+      if (!el || loadedChapters.length === 0) return 'noop';
 
-    const result = computeContainerPageDown(el, lineBoxHeight, hasMoreNext);
-    if (result.kind === 'scroll' && result.scrollTop !== undefined) {
-      el.scrollTop = result.scrollTop;
-      updateBottomClipNow();
-      // Eagerly prefetch next chapter if getting close to bottom
-      const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (remaining < 420 && hasMoreNext && !loadingNext && !streamNextError) {
-        void loadNextInStream();
+      if (!fromAuto && autoScroll) {
+        setAutoPageResetNonce((n) => n + 1);
       }
-    } else if (result.kind === 'need-next-chapter') {
-      if (!loadingNext && !streamNextError) {
-        pendingPageAfterLoadRef.current = 'down';
-        void loadNextInStream();
+
+      const result = computeContainerPageDown(el, lineBoxHeight, hasMoreNext);
+      if (result.kind === 'scroll' && result.scrollTop !== undefined) {
+        el.scrollTop = result.scrollTop;
+        updateBottomClipNow();
+        syncVisibleProgress();
+        // Eagerly prefetch next chapter when approaching bottom
+        const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (remaining < 420 && hasMoreNext && !loadingNext && !streamNextError) {
+          void loadNextInStream();
+        }
+        return 'scrolled';
       }
+      if (result.kind === 'need-next-chapter') {
+        if (!loadingNext && !streamNextError) {
+          pendingPageAfterLoadRef.current = 'down';
+          void loadNextInStream();
+        }
+        return 'loading';
+      }
+      return hasMoreNext ? 'loading' : 'at-end';
+    },
+    [
+      loadedChapters.length,
+      autoScroll,
+      lineBoxHeight,
+      hasMoreNext,
+      loadingNext,
+      streamNextError,
+      loadNextInStream,
+      updateBottomClipNow,
+      syncVisibleProgress,
+    ],
+  );
+
+  const pageUp = useCallback((): PageTurnStatus => {
+    const el = scrollRef.current;
+    if (!el || loadedChapters.length === 0) return 'noop';
+
+    if (autoScroll) {
+      setAutoPageResetNonce((n) => n + 1);
     }
-  }, [
-    loadedChapters.length,
-    lineBoxHeight,
-    hasMoreNext,
-    loadingNext,
-    streamNextError,
-    loadNextInStream,
-    updateBottomClipNow,
-  ]);
-
-  const pageUp = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el || loadedChapters.length === 0) return;
 
     const result = computeContainerPageUp(el, lineBoxHeight, hasMorePrev);
     if (result.kind === 'scroll' && result.scrollTop !== undefined) {
       el.scrollTop = result.scrollTop;
       updateBottomClipNow();
-    } else if (result.kind === 'need-prev-chapter') {
+      syncVisibleProgress();
+      return 'scrolled';
+    }
+    if (result.kind === 'need-prev-chapter') {
       if (!loadingPrev && !loadingChapter && hasMorePrev) {
         pendingPageAfterLoadRef.current = 'up';
         triggerLoadPrev();
       }
+      return 'loading';
     }
+    return 'at-start';
   }, [
     loadedChapters.length,
+    autoScroll,
     lineBoxHeight,
     hasMorePrev,
     loadingPrev,
     loadingChapter,
     triggerLoadPrev,
     updateBottomClipNow,
+    syncVisibleProgress,
   ]);
+
+  useEffect(() => {
+    pageDownRef.current = pageDown;
+  }, [pageDown]);
 
   useEffect(() => {
     if (!actionsRef) return;
@@ -172,11 +239,11 @@ export const FloatingReader: React.FC<{
     };
   }, [actionsRef, pageDown, pageUp]);
 
-  // Non-passive native wheel listener: converts mouse wheel / touchpad scroll into line-exact page turns
+  // Non-passive native wheel listener on the full reader area: every wheel notch turns 1 exact page
   // (Ctrl+Wheel / Alt+Wheel are left for App.tsx opacity controls).
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
+    const target = wrapperRef.current;
+    if (!target) return;
 
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.altKey || e.metaKey) return;
@@ -224,8 +291,8 @@ export const FloatingReader: React.FC<{
       }
     };
 
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
+    target.addEventListener('wheel', onWheel, { passive: false });
+    return () => target.removeEventListener('wheel', onWheel);
   }, [pageDown, pageUp]);
 
   // Clear pending drag state on global mouseup / window blur
@@ -241,14 +308,18 @@ export const FloatingReader: React.FC<{
     };
   }, []);
 
-  // Apply scroll position when user explicitly opens a book or jumps to a chapter
+  // Apply scroll position when user opens a book or jumps to a chapter, snapping cleanly to a whole line
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el || loadedChapters.length === 0) return;
     pendingPageAfterLoadRef.current = null;
     if (pendingScrollRatio !== null) {
       const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-      el.scrollTop = Math.round(maxScroll * pendingScrollRatio);
+      const rawTop = Math.round(maxScroll * pendingScrollRatio);
+      el.scrollTop = rawTop;
+      if (rawTop > 1) {
+        el.scrollTop = computeContainerSnapToLine(el, lineBoxHeight);
+      }
       clearPendingScrollRatio();
     } else {
       el.scrollTop = 0;
@@ -277,7 +348,7 @@ export const FloatingReader: React.FC<{
     }
     if (pendingPageAfterLoadRef.current === 'down' && !loadingNext) {
       pendingPageAfterLoadRef.current = null;
-      pageDown();
+      pageDown(true);
       return;
     }
     updateBottomClipNow();
@@ -306,7 +377,6 @@ export const FloatingReader: React.FC<{
     settings.prefixStyle,
     settings.showChapterTitle,
     settings.textIndent,
-    autoScroll,
     loadedChapters.length,
     scheduleBottomClipUpdate,
   ]);
@@ -340,72 +410,45 @@ export const FloatingReader: React.FC<{
     loadNextInStream,
   ]);
 
-  // Continuous smooth auto-scroll across chapters without stopping
+  // Timed line-exact auto page-turn (replaces broken subpixel continuous scroll; zero half-sliced lines!)
   useEffect(() => {
     if (!autoScroll) return;
-    setBottomClip(0);
-    let raf = 0;
-    let prev = performance.now();
-    const tick = (now: number) => {
-      const dt = (now - prev) / 1000;
-      prev = now;
-      const el = scrollRef.current;
-      if (el) {
-        el.scrollTop += Math.max(8, settings.autoScrollSpeed) * dt;
+    const intervalMs = Math.max(500, Math.round((settings.autoPageInterval || 4) * 1000));
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      const status = pageDownRef.current(true);
+      if (status === 'at-end') {
+        setAutoScroll(false);
+        notify('已读至最后一页，自动翻页已停止', 'info');
       }
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [autoScroll, settings.autoScrollSpeed]);
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [autoScroll, settings.autoPageInterval, autoPageResetNonce, setAutoScroll, notify]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el || loadedChapters.length === 0) return;
 
-    if (!autoScroll) {
-      scheduleBottomClipUpdate();
-    }
+    scheduleBottomClipUpdate();
 
-    // 1. Trigger seamless next-chapter append well before reaching bottom
     const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (remaining < 420 && hasMoreNext && !loadingNext && !streamNextError) {
       void loadNextInStream();
     }
-
-    // 2. Detect which chapter section currently owns the top reading line
-    const sections = el.querySelectorAll<HTMLElement>('section[data-chapter-index]');
-    let visibleSec: HTMLElement | null = null;
-    const probeY = el.scrollTop + Math.max(24, settings.paddingY + settings.fontSize);
-
-    for (let i = 0; i < sections.length; i++) {
-      const sec = sections[i];
-      if (sec.offsetTop <= probeY) {
-        visibleSec = sec;
-      } else {
-        break;
-      }
-    }
-    if (!visibleSec && sections.length > 0) {
-      visibleSec = sections[0];
-    }
-
-    if (visibleSec) {
-      const chIdx = Number(visibleSec.dataset.chapterIndex);
-      if (!Number.isNaN(chIdx)) {
-        const secHeight = Math.max(1, visibleSec.offsetHeight);
-        const offsetInSec = Math.max(0, el.scrollTop - visibleSec.offsetTop);
-        const ratio = Math.max(0, Math.min(1, offsetInSec / secHeight));
-        reportVisibleProgress(chIdx, ratio);
-      }
-    }
+    syncVisibleProgress();
   };
 
   const handleMouseDown = (e: React.MouseEvent) => {
     buttonsHeld.current = e.buttons;
+    // Block Chromium's middle-click pixel autoscroll circle
+    if (e.button === 1) {
+      e.preventDefault();
+      return;
+    }
     if (settings.enableMouseLrHide && (e.buttons & 3) === 3) {
       dragOriginRef.current = null;
       e.preventDefault();
+      setAutoScroll(false);
       void api.windowHide();
       return;
     }
@@ -414,15 +457,6 @@ export const FloatingReader: React.FC<{
       if ((e.target as HTMLElement).closest('button, a, input')) {
         dragOriginRef.current = null;
         return;
-      }
-      // Keep the right-edge scrollbar interactive if hovered and grabbed
-      const el = scrollRef.current;
-      if (el) {
-        const rect = el.getBoundingClientRect();
-        if (el.offsetWidth > el.clientWidth && e.clientX >= rect.left + el.clientWidth) {
-          dragOriginRef.current = null;
-          return;
-        }
       }
       didDragRef.current = false;
       dragOriginRef.current = { x: e.clientX, y: e.clientY };
@@ -494,6 +528,7 @@ export const FloatingReader: React.FC<{
 
   return (
     <div
+      ref={wrapperRef}
       className="w-full h-full relative overflow-hidden select-none"
       style={{ backgroundColor: 'var(--canvas-bg)', userSelect: 'none' }}
     >
@@ -507,7 +542,7 @@ export const FloatingReader: React.FC<{
         onClick={handleClick}
         onContextMenu={handleContextMenu}
         onDragStart={(e) => e.preventDefault()}
-        className="w-full h-full overflow-y-auto stealth-scroll select-none relative cursor-default"
+        className="w-full h-full overflow-y-hidden overflow-x-hidden select-none relative cursor-default"
         style={{
           backgroundColor: 'transparent',
           color: 'var(--canvas-text)',
@@ -549,7 +584,7 @@ export const FloatingReader: React.FC<{
           >
             <div>右键此处打开本地 TXT/EPUB 或搜索笔趣阁小说</div>
             <div className="text-[0.88em] opacity-75">
-              拖动窗口内文字即可移动位置 · 滚轮 / W / S 按行翻页 · F11 常驻菜单栏
+              拖动窗口内文字即可移动位置 · 滚轮 / W / S 按行翻页 · Space 自动翻页 · F11 菜单栏
             </div>
           </div>
         ) : chapterError && loadedChapters.length === 0 && !loadingChapter ? (

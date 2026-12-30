@@ -6,6 +6,7 @@ pub mod legado;
 pub mod models;
 pub mod storage;
 
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use tauri::menu::{Menu, MenuItem};
@@ -14,20 +15,28 @@ use tauri::{Emitter, Manager};
 
 use crate::commands::{register_boss_shortcut, toggle_main_window, AppState};
 
+fn fallback_app_data_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(|base| PathBuf::from(base).join("com.reader.floating"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Initialize & register AppState BEFORE tauri::Builder creates any pre-configured WebView windows,
+    // eliminating the Windows WebView2 startup race ("state not managed for field `state` on command `bootstrap_app`").
+    let initial_state = AppState::init(fallback_app_data_dir());
+
     tauri::Builder::default()
+        .manage(initial_state)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
-            let app_data_dir = app.path().app_data_dir().ok();
-            let state = AppState::init(app_data_dir);
+            let state = app.state::<AppState>();
             let (boss_hotkey, always_on_top, skip_taskbar) = {
                 let s = state.settings.lock().unwrap();
                 (s.boss_hotkey.clone(), s.always_on_top, s.skip_taskbar)
             };
-
-            app.manage(state);
 
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_always_on_top(always_on_top);

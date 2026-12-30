@@ -226,7 +226,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         />
         <MenuItem
           icon={<Play className="w-3.5 h-3.5" />}
-          label={autoScroll ? '暂停自动滚屏' : '开启自动滚屏'}
+          label={autoScroll ? '暂停自动翻页' : '开启自动翻页'}
           shortcut={formatHotkeyLabel(settings.autoScrollHotkey)}
           onClick={() => run(toggleAutoScroll)}
         />
