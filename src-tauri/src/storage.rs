@@ -657,6 +657,61 @@ impl Storage {
         Ok(Some((mem, result)))
     }
 
+    pub fn book_knowledge_path(&self, book_id: &str) -> Result<PathBuf, String> {
+        validate_book_id(book_id)?;
+        Ok(self.book_ai_dir(book_id)?.join("knowledge_v2.json"))
+    }
+
+    pub fn read_json_file<T: serde::de::DeserializeOwned + Default>(&self, path: &Path) -> T {
+        match fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str::<T>(&raw).unwrap_or_else(|_| {
+                backup_corrupt_file(path);
+                T::default()
+            }),
+            Err(_) => T::default(),
+        }
+    }
+
+    pub fn write_json_atomic_public<T: serde::Serialize>(
+        &self,
+        path: &Path,
+        value: &T,
+    ) -> Result<(), String> {
+        self.write_json_atomic(path, value)
+    }
+
+    pub fn update_book_json_if<T, F, M, R>(
+        &self,
+        book_id: &str,
+        relative_name: &str,
+        default_value: T,
+        allow: F,
+        mutate: M,
+    ) -> Result<Option<(T, R)>, String>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + Clone,
+        F: FnOnce() -> bool,
+        M: FnOnce(&mut T) -> Result<R, String>,
+    {
+        if relative_name.contains('/') || relative_name.contains('\\') || relative_name.contains("..") {
+            return Err("非法的知识库文件名".to_string());
+        }
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !allow() {
+            return Ok(None);
+        }
+        let dir = self.book_ai_dir(book_id)?;
+        fs::create_dir_all(&dir).map_err(|e| format!("创建 AI 目录失败: {e}"))?;
+        let path = dir.join(relative_name);
+        let mut current: T = match fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or(default_value),
+            Err(_) => default_value,
+        };
+        let result = mutate(&mut current)?;
+        Self::write_json_atomic_unlocked(&path, &current, true)?;
+        Ok(Some((current, result)))
+    }
+
     pub fn clear_book_ai_memory(&self, book_id: &str) -> Result<(), String> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let dir = self.book_ai_dir(book_id)?;

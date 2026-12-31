@@ -44,6 +44,20 @@ import {
   SourceHealthResult,
   TextSearchHit,
 } from '../types/reader';
+import type {
+  CharacterListResponse,
+  CharacterDetailResponse,
+  EventListResponse,
+  RelationshipGraphResponse,
+  UpdateCharacterRequest,
+  MemoryChangeListResponse,
+  AiAskRequest,
+  AiRecapResult,
+  RebuildEstimate,
+  RebuildStatus,
+  KnowledgeBase,
+  StoryEvent,
+} from '../types/reader';
 import { sanitizeAppSettings } from '../utils/settingsSanitize';
 
 export function isTauriRuntime(): boolean {
@@ -1291,6 +1305,192 @@ export const api = {
     return invoke<AiTextResult>('ai_recap_recent', { bookId, currentChapter, count });
   },
 
+  async aiRecapRecentDetailed(
+    bookId: string,
+    currentChapter: number,
+    count: number,
+  ): Promise<AiRecapResult> {
+    if (!isTauriRuntime()) {
+      const legacy = await this.aiRecapRecent(bookId, currentChapter, count);
+      const cap = Math.max(0, Math.floor(currentChapter));
+      const start = Math.max(0, cap - Math.max(1, count) + 1);
+      const coveredChapters = Array.from({ length: cap - start + 1 }, (_, i) => start + i);
+      return {
+        content: legacy.content,
+        fromCache: legacy.fromCache,
+        usage: legacy.usage,
+        coveredChapters,
+        requestedCount: count,
+        fromFullText: false,
+        missingChapters: [],
+        recapCount: coveredChapters.length,
+      };
+    }
+    return invoke<AiRecapResult>('ai_recap_recent_v2', { bookId, currentChapter, count });
+  },
+
+  async aiAskBookV2(req: AiAskRequest): Promise<AiAskResponse> {
+    if (!isTauriRuntime()) {
+      return this.aiAskBook(req.bookId, req.currentChapter, req.question, req.history, req.streamId ?? undefined);
+    }
+    return invoke<AiAskResponse>('ai_ask_book_v2', { req });
+  },
+
+  async aiCancelDeepAgent(runId: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>('ai_cancel_deep_agent', { runId });
+  },
+
+  async aiListCharacters(args: {
+    bookId: string;
+    currentChapter: number;
+    filter?: string | null;
+    query?: string | null;
+    sortBy?: string | null;
+  }): Promise<CharacterListResponse> {
+    if (!isTauriRuntime()) {
+      return previewListCharacters(args.bookId, args.currentChapter, args.filter, args.query);
+    }
+    return invoke<CharacterListResponse>('ai_list_characters', {
+      bookId: args.bookId,
+      currentChapter: args.currentChapter,
+      filter: args.filter ?? null,
+      query: args.query ?? null,
+      sortBy: args.sortBy ?? null,
+    });
+  },
+
+  async aiGetCharacterDetail(
+    bookId: string,
+    characterId: string,
+    currentChapter: number,
+  ): Promise<CharacterDetailResponse> {
+    if (!isTauriRuntime()) {
+      return previewCharacterDetail(bookId, characterId, currentChapter);
+    }
+    return invoke<CharacterDetailResponse>('ai_get_character_detail', { bookId, characterId, currentChapter });
+  },
+
+  async aiUpdateCharacter(req: UpdateCharacterRequest): Promise<CharacterDetailResponse> {
+    if (!isTauriRuntime()) {
+      return previewUpdateCharacter(req);
+    }
+    return invoke<CharacterDetailResponse>('ai_update_character', { req });
+  },
+
+  async aiMergeCharacters(
+    bookId: string,
+    sourceCharacterId: string,
+    targetCharacterId: string,
+  ): Promise<CharacterDetailResponse> {
+    if (!isTauriRuntime()) {
+      return previewCharacterDetail(bookId, targetCharacterId, 0);
+    }
+    return invoke<CharacterDetailResponse>('ai_merge_characters', {
+      req: { bookId, sourceCharacterId, targetCharacterId },
+    });
+  },
+
+  async aiListEvents(args: {
+    bookId: string;
+    currentChapter: number;
+    characterId?: string | null;
+    query?: string | null;
+  }): Promise<EventListResponse> {
+    if (!isTauriRuntime()) {
+      const kb = readPreviewKnowledge(args.bookId, args.currentChapter);
+      const events = kb.events.filter((e) =>
+        (!args.characterId || e.participants.some((p) => p.characterId === args.characterId)) &&
+        (!args.query || e.title.includes(args.query!) || e.summary.includes(args.query!)),
+      );
+      return { events, total: events.length, chaptersCovered: [...new Set(events.map((e) => e.lastChapter))] };
+    }
+    return invoke<EventListResponse>('ai_list_events', {
+      bookId: args.bookId,
+      currentChapter: args.currentChapter,
+      characterId: args.characterId ?? null,
+      query: args.query ?? null,
+    });
+  },
+
+  async aiGetRelationshipGraph(args: {
+    bookId: string;
+    currentChapter: number;
+    centerCharacterId?: string | null;
+    depth?: number | null;
+    includeArchived?: boolean | null;
+  }): Promise<RelationshipGraphResponse> {
+    if (!isTauriRuntime()) {
+      return previewRelationshipGraph(args.bookId, args.currentChapter, args.centerCharacterId ?? null);
+    }
+    return invoke<RelationshipGraphResponse>('ai_get_relationship_graph', {
+      bookId: args.bookId,
+      currentChapter: args.currentChapter,
+      centerCharacterId: args.centerCharacterId ?? null,
+      depth: args.depth ?? 1,
+      includeArchived: args.includeArchived ?? false,
+    });
+  },
+
+  async aiGetMemoryChanges(bookId: string, currentChapter: number): Promise<MemoryChangeListResponse> {
+    if (!isTauriRuntime()) return { changes: [], conflicts: [] };
+    return invoke<MemoryChangeListResponse>('ai_get_memory_changes', { bookId, currentChapter });
+  },
+
+  async aiRevertMemoryChange(bookId: string, changeId: string): Promise<boolean> {
+    if (!isTauriRuntime()) return true;
+    return invoke<boolean>('ai_revert_memory_change', { bookId, changeId });
+  },
+
+  async aiResolveMemoryConflict(bookId: string, conflictId: string, accept: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) return true;
+    return invoke<boolean>('ai_resolve_memory_conflict', { bookId, conflictId, accept });
+  },
+
+  async aiGetKnowledgeOverview(bookId: string, currentChapter: number): Promise<KnowledgeBase> {
+    if (!isTauriRuntime()) return readPreviewKnowledge(bookId, currentChapter);
+    return invoke<KnowledgeBase>('ai_get_knowledge_overview', { bookId, currentChapter });
+  },
+
+  async aiEstimateRebuild(bookId: string, currentChapter: number): Promise<RebuildEstimate> {
+    if (!isTauriRuntime()) {
+      const targetCount = Math.max(1, Math.floor(currentChapter) + 1);
+      return {
+        bookId,
+        currentChapter,
+        targetCount,
+        cachedChapters: Math.min(targetCount, 3),
+        uncachedChapters: Math.max(0, targetCount - 3),
+        alreadyMemorized: Math.min(targetCount, 1),
+        missingIndices: [],
+        estimatedBatches: Math.ceil(targetCount / 3),
+        estimatedCallsMin: Math.ceil(targetCount / 5),
+        estimatedCallsMax: targetCount,
+        estimatedPromptTokens: targetCount * 3500,
+        todayRemainingCalls: 100,
+        onlineBook: true,
+      };
+    }
+    return invoke<RebuildEstimate>('ai_estimate_rebuild', { bookId, currentChapter });
+  },
+
+  async aiStartRebuild(bookId: string, currentChapter: number): Promise<RebuildStatus> {
+    if (!isTauriRuntime()) return previewSimulateRebuild(bookId, currentChapter, 'running');
+    return invoke<RebuildStatus>('ai_start_rebuild', { bookId, currentChapter });
+  },
+
+  async aiControlRebuild(
+    bookId: string,
+    action: 'pause' | 'resume' | 'cancel' | 'rollback',
+  ): Promise<RebuildStatus> {
+    if (!isTauriRuntime()) return previewSimulateRebuild(bookId, 0, action === 'resume' ? 'running' : action === 'cancel' ? 'cancelled' : 'paused');
+    return invoke<RebuildStatus>('ai_control_rebuild', { bookId, action });
+  },
+
+  async aiGetRebuildStatus(bookId: string): Promise<RebuildStatus> {
+    if (!isTauriRuntime()) return previewSimulateRebuild(bookId, 0, 'idle');
+    return invoke<RebuildStatus>('ai_get_rebuild_status', { bookId });
+  },
   async aiRefineChapter(bookId: string, chapterIndex: number): Promise<AiRefineResult> {
     if (!isTauriRuntime()) {
       const idx = Math.max(0, Math.floor(Number.isFinite(chapterIndex) ? chapterIndex : 0));
@@ -1443,3 +1643,231 @@ export const api = {
     }
   },
 };
+
+
+const PREVIEW_KB_KEY = 'reader-preview-knowledge-v2';
+
+function readPreviewKnowledgeMap(): Record<string, KnowledgeBase> {
+  try {
+    const raw = localStorage.getItem(PREVIEW_KB_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePreviewKnowledge(kb: KnowledgeBase): void {
+  try {
+    const map = readPreviewKnowledgeMap();
+    map[kb.bookId] = kb;
+    localStorage.setItem(PREVIEW_KB_KEY, JSON.stringify(map));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function readPreviewKnowledge(bookId: string, currentChapter: number): KnowledgeBase {
+  const cap = Math.max(0, Math.floor(currentChapter));
+  const existing = readPreviewKnowledgeMap()[bookId];
+  if (existing) {
+    return {
+      ...existing,
+      characters: existing.characters.filter((c) => c.firstChapter <= cap),
+      events: existing.events.filter((e) => e.firstChapter <= cap),
+      relationships: existing.relationships.filter((r) => r.firstChapter <= cap),
+    };
+  }
+  const legacy = readPreviewMemoryMap()[bookId] ?? emptyPreviewBookMemory(bookId);
+  const now = new Date().toISOString();
+  const kb: KnowledgeBase = {
+    version: 2,
+    bookId,
+    revision: 1,
+    updatedAt: now,
+    stageSummary: '',
+    mainQuest: '',
+    chapters: {},
+    characters: [],
+    events: [],
+    relationships: [],
+    factions: [],
+    clues: [],
+    changes: [],
+    conflicts: [],
+  };
+  for (const [k, entry] of Object.entries(legacy.chapters)) {
+    if (entry.chapterIndex <= cap) kb.chapters[k] = entry;
+  }
+  kb.characters = legacy.characters
+    .filter((c) => c.firstChapter <= cap)
+    .map((c, idx) => ({
+      id: `char_${bookId}_${idx}`,
+      name: c.name,
+      aliases: [...c.aliases],
+      tier: idx === 0 ? 'S' : 'A',
+      tierLocked: false,
+      gender: 'unknown',
+      ageGroup: 'unknown',
+      personality: [],
+      role: c.role,
+      status: c.status,
+      affiliation: '',
+      realm: '',
+      attributes: {},
+      firstChapter: c.firstChapter,
+      lastChapter: Math.min(c.lastChapter, cap),
+      lastSeenChapter: Math.min(c.lastChapter, cap),
+      appearanceChapters: [c.firstChapter],
+      dialogueChapters: [c.firstChapter],
+      totalLines: 0,
+      archived: false,
+      archivedReason: '',
+      manualOverride: false,
+      voiceId: null,
+      updatedAt: now,
+    }));
+  return kb;
+}
+
+function previewListCharacters(
+  bookId: string,
+  currentChapter: number,
+  filter?: string | null,
+  query?: string | null,
+): CharacterListResponse {
+  const kb = readPreviewKnowledge(bookId, currentChapter);
+  const q = (query ?? '').trim();
+  const f = filter || 'active';
+  const items = kb.characters
+    .map((profile) => {
+      const lastAppearance = profile.appearanceChapters.filter((c) => c <= currentChapter).pop() ?? profile.lastChapter;
+      return {
+        profile,
+        lastAppearance,
+        appearanceDistance: Math.max(0, currentChapter - lastAppearance),
+        recentText: `第 ${lastAppearance + 1} 章`,
+        hasVoice: Boolean(profile.voiceId),
+        voiceSummary: profile.voiceId ? '已配置音色' : '',
+        mentionedInCurrent: lastAppearance === currentChapter,
+      };
+    })
+    .filter((item) => {
+      const p = item.profile;
+      if (q && !p.name.includes(q) && !p.aliases.some((a) => a.includes(q))) return false;
+      if (f === 'active') return !p.archived;
+      if (f === 'archived') return p.archived;
+      if (['S', 'A', 'B', 'C'].includes(f)) return !p.archived && p.tier === f;
+      return true;
+    });
+  const active = items.filter((i) => !i.profile.archived);
+  const counts = {
+    active: kb.characters.filter((p) => !p.archived).length,
+    s: kb.characters.filter((p) => !p.archived && p.tier === 'S').length,
+    a: kb.characters.filter((p) => !p.archived && p.tier === 'A').length,
+    b: kb.characters.filter((p) => !p.archived && p.tier === 'B').length,
+    c: kb.characters.filter((p) => !p.archived && p.tier === 'C').length,
+    archived: kb.characters.filter((p) => p.archived).length,
+  };
+  void active;
+  return { characters: items, total: items.length, counts, currentChapter };
+}
+
+function previewCharacterDetail(bookId: string, characterId: string, currentChapter: number): CharacterDetailResponse {
+  const kb = readPreviewKnowledge(bookId, currentChapter);
+  const profile = kb.characters.find((c) => c.id === characterId) ?? kb.characters[0];
+  if (!profile) throw new Error('未找到该人物');
+  return {
+    profile,
+    timeline: [
+      {
+        id: `tl_${profile.id}`,
+        chapterIndex: profile.firstChapter,
+        kind: 'appearance',
+        title: `首次出场`,
+        detail: profile.role || profile.status,
+        evidence: [],
+        source: 'preview',
+        createdAt: profile.updatedAt,
+      },
+    ],
+    events: kb.events.filter((e) => e.participants.some((p) => p.characterId === profile.id)),
+    relationships: kb.relationships
+      .filter((r) => r.fromCharacterId === profile.id || r.toCharacterId === profile.id)
+      .map((relationship) => {
+        const isFrom = relationship.fromCharacterId === profile.id;
+        const other = kb.characters.find((c) => c.id === (isFrom ? relationship.toCharacterId : relationship.fromCharacterId));
+        return {
+          relationship,
+          otherCharacterId: other?.id ?? '',
+          otherCharacterName: other?.name ?? '未知',
+          otherTier: other?.tier ?? 'B',
+          direction: isFrom ? 'out' : 'in',
+        };
+      }),
+    stateAtChapter: {
+      chapterIndex: currentChapter,
+      role: profile.role,
+      status: profile.status,
+      affiliation: profile.affiliation,
+      realm: profile.realm,
+      personality: profile.personality,
+      summary: '',
+    },
+    voice: null,
+    relatedCharacters: kb.characters.filter((c) => c.id !== profile.id).slice(0, 5).map((c) => ({ id: c.id, name: c.name, tier: c.tier, role: c.role })),
+  };
+}
+
+function previewUpdateCharacter(req: UpdateCharacterRequest): CharacterDetailResponse {
+  const map = readPreviewKnowledgeMap();
+  const kb = map[req.bookId] ?? readPreviewKnowledge(req.bookId, 999999);
+  const pos = kb.characters.findIndex((c) => c.id === req.characterId);
+  if (pos >= 0) {
+    const p = kb.characters[pos];
+    if (req.tier) { p.tier = req.tier; p.tierLocked = true; }
+    if (req.tierLocked !== undefined && req.tierLocked !== null) p.tierLocked = req.tierLocked;
+    if (req.archived !== undefined && req.archived !== null) p.archived = req.archived;
+    if (req.role) p.role = req.role;
+    if (req.status) p.status = req.status;
+    if (req.aliases) p.aliases = req.aliases;
+    map[req.bookId] = kb;
+    writePreviewKnowledge(kb);
+  }
+  return previewCharacterDetail(req.bookId, req.characterId, 0);
+}
+
+function previewRelationshipGraph(bookId: string, currentChapter: number, centerId: string | null): RelationshipGraphResponse {
+  const kb = readPreviewKnowledge(bookId, currentChapter);
+  return {
+    nodes: kb.characters.filter((c) => !c.archived).slice(0, 40).map((c) => ({
+      id: c.id, label: c.name, tier: c.tier, role: c.role, archived: c.archived,
+      chapterCount: c.appearanceChapters.length, isFocus: c.id === centerId,
+    })),
+    edges: kb.relationships.map((r) => ({
+      id: r.id, source: r.fromCharacterId, target: r.toCharacterId, label: r.relationType,
+      polarity: r.polarity, directed: r.directed, strength: 1, firstChapter: r.firstChapter, lastChapter: r.lastChapter,
+    })),
+    currentChapter,
+  };
+}
+
+function previewSimulateRebuild(bookId: string, currentChapter: number, state: string): RebuildStatus {
+  return {
+    bookId,
+    runId: `preview-${bookId}`,
+    state,
+    totalChapters: Math.max(1, currentChapter + 1),
+    completedChapters: state === 'running' ? Math.max(1, Math.floor((currentChapter + 1) * 0.4)) : 0,
+    currentChapter,
+    cachedChapters: Math.max(1, currentChapter + 1),
+    fetchedChapters: 0,
+    failedChapters: [],
+    message: state === 'idle' ? '未开始重建' : '预览模式模拟状态',
+    usage: readPreviewUsage(),
+    startedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    canRollback: false,
+  };
+}

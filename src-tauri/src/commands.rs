@@ -2993,3 +2993,4 @@ mod tests {
         assert!(validate_font_magic("woff2", b"bad").is_err());
     }
 }
+

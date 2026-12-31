@@ -382,3 +382,377 @@ export interface AiRecommendResult {
   recommendations: AiBookRecommendation[];
   usage: AiUsageStats;
 }
+
+export interface AiEvidence {
+  id: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  paragraphIndex?: number | null;
+  snippet: string;
+  contentHash: string;
+  quote: string;
+}
+
+export interface CharacterStateSnapshot {
+  chapterIndex: number;
+  role: string;
+  status: string;
+  affiliation: string;
+  realm: string;
+  personality: string[];
+  summary: string;
+}
+
+export interface CharacterHistoryItem {
+  id: string;
+  chapterIndex: number;
+  kind: string;
+  title: string;
+  detail: string;
+  eventId?: string | null;
+  evidence: AiEvidence[];
+  source: string;
+  createdAt: string;
+}
+
+export interface CharacterProfile {
+  id: string;
+  name: string;
+  aliases: string[];
+  tier: 'S' | 'A' | 'B' | 'C' | string;
+  tierLocked: boolean;
+  gender: string;
+  ageGroup: string;
+  personality: string[];
+  role: string;
+  status: string;
+  affiliation: string;
+  realm: string;
+  attributes: Record<string, string>;
+  firstChapter: number;
+  lastChapter: number;
+  lastSeenChapter: number;
+  appearanceChapters: number[];
+  dialogueChapters: number[];
+  totalLines: number;
+  archived: boolean;
+  archivedReason: string;
+  manualOverride: boolean;
+  voiceId?: string | null;
+  updatedAt: string;
+}
+
+export interface CharacterEventRole {
+  characterId: string;
+  characterName: string;
+  roleInEvent: string;
+  action: string;
+  impact: string;
+  outcome: string;
+}
+
+export interface StoryEvent {
+  id: string;
+  title: string;
+  summary: string;
+  importance: string;
+  status: string;
+  firstChapter: number;
+  lastChapter: number;
+  participants: CharacterEventRole[];
+  factionNames: string[];
+  clueTitles: string[];
+  evidence: AiEvidence[];
+  updatedAt: string;
+}
+
+export interface RelationshipChange {
+  chapterIndex: number;
+  relationType: string;
+  description: string;
+  polarity: string;
+  evidence: AiEvidence[];
+}
+
+export interface RelationshipRecord {
+  id: string;
+  fromCharacterId: string;
+  toCharacterId: string;
+  relationType: string;
+  description: string;
+  polarity: string;
+  directed: boolean;
+  firstChapter: number;
+  lastChapter: number;
+  history: RelationshipChange[];
+  evidence: AiEvidence[];
+  updatedAt: string;
+}
+
+export interface FactionRecord {
+  id: string;
+  name: string;
+  description: string;
+  aliases: string[];
+  members: string[];
+  firstChapter: number;
+  lastChapter: number;
+  evidence: AiEvidence[];
+  updatedAt: string;
+}
+
+export interface ClueProgress {
+  chapterIndex: number;
+  status: string;
+  detail: string;
+  evidence: AiEvidence[];
+}
+
+export interface ClueRecord {
+  id: string;
+  title: string;
+  detail: string;
+  status: string;
+  firstChapter: number;
+  lastChapter: number;
+  history: ClueProgress[];
+  evidence: AiEvidence[];
+  updatedAt: string;
+}
+
+export interface MemoryChange {
+  id: string;
+  bookId: string;
+  kind: string;
+  entityType: string;
+  entityId: string;
+  entityLabel: string;
+  summary: string;
+  chapterIndex: number;
+  source: string;
+  evidence: AiEvidence[];
+  status: string;
+  beforeJson: string;
+  afterJson: string;
+  createdAt: string;
+  revertedAt: string;
+}
+
+export interface MemoryConflict {
+  id: string;
+  entityType: string;
+  entityId: string;
+  entityLabel: string;
+  description: string;
+  chapterIndex: number;
+  changeId: string;
+  evidence: AiEvidence[];
+  createdAt: string;
+  resolved: boolean;
+}
+
+export interface KnowledgeBase {
+  version: number;
+  bookId: string;
+  revision: number;
+  updatedAt: string;
+  stageSummary: string;
+  mainQuest: string;
+  chapters: Record<string, ChapterMemoryEntry>;
+  characters: CharacterProfile[];
+  events: StoryEvent[];
+  relationships: RelationshipRecord[];
+  factions: FactionRecord[];
+  clues: ClueRecord[];
+  changes: MemoryChange[];
+  conflicts: MemoryConflict[];
+}
+
+export interface CharacterTierCounts {
+  active: number;
+  s: number;
+  a: number;
+  b: number;
+  c: number;
+  archived: number;
+}
+
+export interface CharacterListItem {
+  profile: CharacterProfile;
+  lastAppearance: number;
+  appearanceDistance: number;
+  recentText: string;
+  hasVoice: boolean;
+  voiceSummary: string;
+  mentionedInCurrent: boolean;
+}
+
+export interface CharacterListResponse {
+  characters: CharacterListItem[];
+  total: number;
+  counts: CharacterTierCounts;
+  currentChapter: number;
+}
+
+export interface VoiceProfileView {
+  characterId: string;
+  voice: string;
+  voiceTemplate: string;
+  pitch: number;
+  rate: number;
+  locked: boolean;
+  templateName: string;
+}
+
+export interface RelationshipEdgeView {
+  relationship: RelationshipRecord;
+  otherCharacterId: string;
+  otherCharacterName: string;
+  otherTier: string;
+  direction: string;
+}
+
+export interface CharacterDetailResponse {
+  profile: CharacterProfile;
+  timeline: CharacterHistoryItem[];
+  events: StoryEvent[];
+  relationships: RelationshipEdgeView[];
+  stateAtChapter: CharacterStateSnapshot;
+  voice?: VoiceProfileView | null;
+  relatedCharacters: { id: string; name: string; tier: string; role: string }[];
+}
+
+export interface EventListResponse {
+  events: StoryEvent[];
+  total: number;
+  chaptersCovered: number[];
+}
+
+export interface GraphNode {
+  id: string;
+  label: string;
+  tier: string;
+  role: string;
+  archived: boolean;
+  chapterCount: number;
+  isFocus: boolean;
+}
+
+export interface GraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  label: string;
+  polarity: string;
+  directed: boolean;
+  strength: number;
+  firstChapter: number;
+  lastChapter: number;
+  eventId?: string | null;
+}
+
+export interface RelationshipGraphResponse {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  currentChapter: number;
+}
+
+export interface UpdateCharacterRequest {
+  bookId: string;
+  characterId: string;
+  name?: string | null;
+  aliases?: string[] | null;
+  tier?: string | null;
+  tierLocked?: boolean | null;
+  archived?: boolean | null;
+  role?: string | null;
+  status?: string | null;
+  gender?: string | null;
+  ageGroup?: string | null;
+  personality?: string[] | null;
+  attributes?: Record<string, string> | null;
+}
+
+export interface MemoryChangeListResponse {
+  changes: MemoryChange[];
+  conflicts: MemoryConflict[];
+}
+
+export interface AgentToolTrace {
+  round: number;
+  tool: string;
+  query: string;
+  summary: string;
+  chapterIndices: number[];
+  durationMs: number;
+}
+
+export interface AgentProgressEvent {
+  runId: string;
+  bookId: string;
+  phase: 'start' | 'thinking' | 'tool' | 'writing' | 'committing' | 'done' | 'cancelled' | 'error' | string;
+  round: number;
+  maxRounds: number;
+  message: string;
+  tool?: string | null;
+  citations: RagCitation[];
+  delta?: string | null;
+  toolTrace: AgentToolTrace[];
+}
+
+export interface AiAskRequest {
+  bookId: string;
+  currentChapter: number;
+  question: string;
+  history: AiChatTurn[];
+  streamId?: string | null;
+  deepMode?: boolean | null;
+  focusCharacterId?: string | null;
+  focusEventId?: string | null;
+  focusClueId?: string | null;
+}
+
+export interface AiRecapResult {
+  content: string;
+  fromCache: boolean;
+  usage: AiUsageStats;
+  coveredChapters: number[];
+  requestedCount: number;
+  fromFullText: boolean;
+  missingChapters: number[];
+  recapCount: number;
+}
+
+export interface RebuildEstimate {
+  bookId: string;
+  currentChapter: number;
+  targetCount: number;
+  cachedChapters: number;
+  uncachedChapters: number;
+  alreadyMemorized: number;
+  missingIndices: number[];
+  estimatedBatches: number;
+  estimatedCallsMin: number;
+  estimatedCallsMax: number;
+  estimatedPromptTokens: number;
+  todayRemainingCalls: number;
+  onlineBook: boolean;
+}
+
+export interface RebuildStatus {
+  bookId: string;
+  runId: string;
+  state: 'running' | 'paused' | 'completed' | 'cancelled' | 'error' | 'idle' | string;
+  totalChapters: number;
+  completedChapters: number;
+  currentChapter?: number | null;
+  cachedChapters: number;
+  fetchedChapters: number;
+  failedChapters: number[];
+  message: string;
+  usage: AiUsageStats;
+  startedAt: string;
+  updatedAt: string;
+  canRollback: boolean;
+}
+

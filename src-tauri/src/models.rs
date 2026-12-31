@@ -637,6 +637,16 @@ pub struct AiAskResponse {
     pub citations: Vec<RagCitation>,
     pub used_memory_chapters: usize,
     pub usage: AiUsageStats,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub tool_trace: Vec<AgentToolTrace>,
+    #[serde(default)]
+    pub rounds: usize,
+    #[serde(default)]
+    pub applied_change_ids: Vec<String>,
+    #[serde(default)]
+    pub conflict_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -868,3 +878,547 @@ mod tests {
         assert_eq!(bad.mobile_font_weight, 400);
     }
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AiEvidence {
+    pub id: String,
+    pub chapter_index: usize,
+    pub chapter_title: String,
+    pub paragraph_index: Option<usize>,
+    pub snippet: String,
+    pub content_hash: String,
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CharacterStateSnapshot {
+    pub chapter_index: usize,
+    pub role: String,
+    pub status: String,
+    pub affiliation: String,
+    pub realm: String,
+    pub personality: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CharacterHistoryItem {
+    pub id: String,
+    pub chapter_index: usize,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    pub event_id: Option<String>,
+    pub evidence: Vec<AiEvidence>,
+    pub source: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CharacterProfile {
+    pub id: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub tier: String,
+    pub tier_locked: bool,
+    pub gender: String,
+    pub age_group: String,
+    pub personality: Vec<String>,
+    pub role: String,
+    pub status: String,
+    pub affiliation: String,
+    pub realm: String,
+    pub attributes: std::collections::BTreeMap<String, String>,
+    pub first_chapter: usize,
+    pub last_chapter: usize,
+    pub last_seen_chapter: usize,
+    pub appearance_chapters: Vec<usize>,
+    pub dialogue_chapters: Vec<usize>,
+    pub total_lines: usize,
+    pub archived: bool,
+    pub archived_reason: String,
+    pub manual_override: bool,
+    pub voice_id: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CharacterEventRole {
+    pub character_id: String,
+    pub character_name: String,
+    pub role_in_event: String,
+    pub action: String,
+    pub impact: String,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StoryEvent {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub importance: String,
+    pub status: String,
+    pub first_chapter: usize,
+    pub last_chapter: usize,
+    pub participants: Vec<CharacterEventRole>,
+    pub faction_names: Vec<String>,
+    pub clue_titles: Vec<String>,
+    pub evidence: Vec<AiEvidence>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RelationshipChange {
+    pub chapter_index: usize,
+    pub relation_type: String,
+    pub description: String,
+    pub polarity: String,
+    pub evidence: Vec<AiEvidence>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RelationshipRecord {
+    pub id: String,
+    pub from_character_id: String,
+    pub to_character_id: String,
+    pub relation_type: String,
+    pub description: String,
+    pub polarity: String,
+    pub directed: bool,
+    pub first_chapter: usize,
+    pub last_chapter: usize,
+    pub history: Vec<RelationshipChange>,
+    pub evidence: Vec<AiEvidence>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FactionRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub aliases: Vec<String>,
+    pub members: Vec<String>,
+    pub first_chapter: usize,
+    pub last_chapter: usize,
+    pub evidence: Vec<AiEvidence>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClueProgress {
+    pub chapter_index: usize,
+    pub status: String,
+    pub detail: String,
+    pub evidence: Vec<AiEvidence>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClueRecord {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    pub status: String,
+    pub first_chapter: usize,
+    pub last_chapter: usize,
+    pub history: Vec<ClueProgress>,
+    pub evidence: Vec<AiEvidence>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MemoryChange {
+    pub id: String,
+    pub book_id: String,
+    pub kind: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub entity_label: String,
+    pub summary: String,
+    pub chapter_index: usize,
+    pub source: String,
+    pub evidence: Vec<AiEvidence>,
+    pub status: String,
+    pub before_json: String,
+    pub after_json: String,
+    pub created_at: String,
+    pub reverted_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MemoryConflict {
+    pub id: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub entity_label: String,
+    pub description: String,
+    pub chapter_index: usize,
+    pub change_id: String,
+    pub evidence: Vec<AiEvidence>,
+    pub created_at: String,
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KnowledgeBase {
+    pub version: u32,
+    pub book_id: String,
+    pub revision: u64,
+    pub updated_at: String,
+    pub stage_summary: String,
+    pub main_quest: String,
+    pub chapters: std::collections::BTreeMap<usize, ChapterMemoryEntry>,
+    pub characters: Vec<CharacterProfile>,
+    pub events: Vec<StoryEvent>,
+    pub relationships: Vec<RelationshipRecord>,
+    pub factions: Vec<FactionRecord>,
+    pub clues: Vec<ClueRecord>,
+    pub changes: Vec<MemoryChange>,
+    pub conflicts: Vec<MemoryConflict>,
+}
+
+impl KnowledgeBase {
+    pub fn empty(book_id: &str) -> Self {
+        Self {
+            version: 2,
+            book_id: book_id.to_string(),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CharacterBrief {
+    pub id: String,
+    pub name: String,
+    pub tier: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CharacterTierCounts {
+    pub active: usize,
+    pub s: usize,
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+    pub archived: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CharacterListItem {
+    pub profile: CharacterProfile,
+    pub last_appearance: usize,
+    pub appearance_distance: usize,
+    pub recent_text: String,
+    pub has_voice: bool,
+    pub voice_summary: String,
+    pub mentioned_in_current: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CharacterListResponse {
+    pub characters: Vec<CharacterListItem>,
+    pub total: usize,
+    pub counts: CharacterTierCounts,
+    pub current_chapter: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VoiceProfileView {
+    pub character_id: String,
+    pub voice: String,
+    pub voice_template: String,
+    pub pitch: i32,
+    pub rate: i32,
+    pub locked: bool,
+    pub template_name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RelationshipEdgeView {
+    pub relationship: RelationshipRecord,
+    pub other_character_id: String,
+    pub other_character_name: String,
+    pub other_tier: String,
+    pub direction: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CharacterDetailResponse {
+    pub profile: CharacterProfile,
+    pub timeline: Vec<CharacterHistoryItem>,
+    pub events: Vec<StoryEvent>,
+    pub relationships: Vec<RelationshipEdgeView>,
+    pub state_at_chapter: CharacterStateSnapshot,
+    pub voice: Option<VoiceProfileView>,
+    pub related_characters: Vec<CharacterBrief>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EventListResponse {
+    pub events: Vec<StoryEvent>,
+    pub total: usize,
+    pub chapters_covered: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GraphNode {
+    pub id: String,
+    pub label: String,
+    pub tier: String,
+    pub role: String,
+    pub archived: bool,
+    pub chapter_count: usize,
+    pub is_focus: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GraphEdge {
+    pub id: String,
+    pub source: String,
+    pub target: String,
+    pub label: String,
+    pub polarity: String,
+    pub directed: bool,
+    pub strength: i32,
+    pub first_chapter: usize,
+    pub last_chapter: usize,
+    pub event_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RelationshipGraphResponse {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub current_chapter: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UpdateCharacterRequest {
+    pub book_id: String,
+    pub character_id: String,
+    pub name: Option<String>,
+    pub aliases: Option<Vec<String>>,
+    pub tier: Option<String>,
+    pub tier_locked: Option<bool>,
+    pub archived: Option<bool>,
+    pub role: Option<String>,
+    pub status: Option<String>,
+    pub gender: Option<String>,
+    pub age_group: Option<String>,
+    pub personality: Option<Vec<String>>,
+    pub attributes: Option<std::collections::BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MergeCharactersRequest {
+    pub book_id: String,
+    pub source_character_id: String,
+    pub target_character_id: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MemoryChangeListResponse {
+    pub changes: Vec<MemoryChange>,
+    pub conflicts: Vec<MemoryConflict>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgentToolTrace {
+    pub round: usize,
+    pub tool: String,
+    pub query: String,
+    pub summary: String,
+    pub chapter_indices: Vec<usize>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgentProgressEvent {
+    pub run_id: String,
+    pub book_id: String,
+    pub phase: String,
+    pub round: usize,
+    pub max_rounds: usize,
+    pub message: String,
+    pub tool: Option<String>,
+    pub citations: Vec<RagCitation>,
+    pub delta: Option<String>,
+    pub tool_trace: Vec<AgentToolTrace>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AiAskRequest {
+    pub book_id: String,
+    pub current_chapter: usize,
+    pub question: String,
+    pub history: Vec<AiChatTurn>,
+    pub stream_id: Option<String>,
+    pub deep_mode: Option<bool>,
+    pub focus_character_id: Option<String>,
+    pub focus_event_id: Option<String>,
+    pub focus_clue_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExtractedCharacter {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub tier: String,
+    pub gender: String,
+    pub age_group: String,
+    pub personality: Vec<String>,
+    pub role: String,
+    pub status: String,
+    pub affiliation: String,
+    pub realm: String,
+    pub appearance_type: String,
+    pub importance_reason: String,
+    pub timeline_summary: String,
+    pub attributes: std::collections::BTreeMap<String, String>,
+    pub evidence_quotes: Vec<String>,
+    pub is_generic: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExtractedRelationship {
+    pub from_name: String,
+    pub to_name: String,
+    pub relation_type: String,
+    pub description: String,
+    pub polarity: String,
+    pub directed: bool,
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExtractedParticipant {
+    pub character_name: String,
+    pub role_in_event: String,
+    pub action: String,
+    pub impact: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExtractedEvent {
+    pub title: String,
+    pub summary: String,
+    pub importance: String,
+    pub status: String,
+    pub is_major: bool,
+    pub participants: Vec<ExtractedParticipant>,
+    pub faction_names: Vec<String>,
+    pub clue_titles: Vec<String>,
+    pub quotes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExtractedFaction {
+    pub name: String,
+    pub description: String,
+    pub aliases: Vec<String>,
+    pub member_names: Vec<String>,
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExtractedClue {
+    pub title: String,
+    pub detail: String,
+    pub status: String,
+    pub is_new: bool,
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChapterExtraction {
+    pub chapter_index: usize,
+    pub chapter_title: String,
+    pub summary: String,
+    pub key_events: Vec<String>,
+    pub main_quest_update: String,
+    pub characters: Vec<ExtractedCharacter>,
+    pub relationships: Vec<ExtractedRelationship>,
+    pub events: Vec<ExtractedEvent>,
+    pub factions: Vec<ExtractedFaction>,
+    pub clues: Vec<ExtractedClue>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RebuildEstimate {
+    pub book_id: String,
+    pub current_chapter: usize,
+    pub target_count: usize,
+    pub cached_chapters: usize,
+    pub uncached_chapters: usize,
+    pub already_memorized: usize,
+    pub missing_indices: Vec<usize>,
+    pub estimated_batches: usize,
+    pub estimated_calls_min: usize,
+    pub estimated_calls_max: usize,
+    pub estimated_prompt_tokens: u64,
+    pub today_remaining_calls: u64,
+    pub online_book: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RebuildStatus {
+    pub book_id: String,
+    pub run_id: String,
+    pub state: String,
+    pub total_chapters: usize,
+    pub completed_chapters: usize,
+    pub current_chapter: Option<usize>,
+    pub cached_chapters: usize,
+    pub fetched_chapters: usize,
+    pub failed_chapters: Vec<usize>,
+    pub message: String,
+    pub usage: AiUsageStats,
+    pub started_at: String,
+    pub updated_at: String,
+    pub can_rollback: bool,
+}
+
+
