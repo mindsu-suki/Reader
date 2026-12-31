@@ -8,8 +8,16 @@ on:
         required: true
         type: string
       tag:
-        description: 'Release tag (e.g. v4.5.2)'
+        description: 'Release tag (e.g. v4.6.0)'
         required: true
+        type: string
+      title:
+        description: 'Release title (defaults to Reader v<version> when left empty)'
+        required: false
+        type: string
+      notes_markdown:
+        description: 'Optional markdown body for the release notes (overrides built-in default when non-empty)'
+        required: false
         type: string
 
 permissions:
@@ -77,6 +85,12 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifacts/android
 
+      - name: Checkout repository for default release notes (if needed)
+        if: ${{ inputs.notes_markdown == '' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.verify.outputs.sha }}
+
       - name: Package release files and SHA256SUMS
         run: |
           set -euo pipefail
@@ -98,38 +112,35 @@ jobs:
           ls -lh release-files/
 
       - name: Create draft release, upload, verify, publish
+        env:
+          NOTES_INPUT: ${{ inputs.notes_markdown }}
+          TITLE_INPUT: ${{ inputs.title }}
         run: |
           set -euo pipefail
           VER="${TAG#v}"
           SHA="${{ steps.verify.outputs.sha }}"
-          NOTES="## Reader v${VER} — 修复 TTS 听书秒暂停与 57 项质量加固
+          if [ -n "$NOTES_INPUT" ]; then
+            printf '%s\n' "$NOTES_INPUT" > release-notes-body.md
+          elif [ -f "misc/release-notes-v${VER}.md" ]; then
+            cp "misc/release-notes-v${VER}.md" release-notes-body.md
+          else
+            printf '## Reader v%s\n' "$VER" > release-notes-body.md
+          fi
 
-          ### 重点修复（TTS 听书与 Android）
-          1. **根治 TTS 刚开始播放未发声即自动暂停、点继续又立刻暂停（P0）**：音频焦点统一交由 WebView / Chromium MediaSession 独占，移除原生保活服务重复申请 AudioFocus；原生桥接增加代际守卫与序号化指令去重；前端听书状态机重构，修复 AbortError 误跳段、解码静默跳章与焦点自动恢复不同步。
-          2. **修复 Android 本地 TXT/EPUB 与自定义字体导入 100% 失败（P1）**：移动端改用 512KB 分片 base64 IPC 导入并做路径与大小校验。
-          3. **书源导入与搜索后端修复**：原生 v4 书源缺字段严格报错、支持单对象 JSON 导入；规则调试支持 contentFilterRegex；多源搜索按 bookUrl 去重。
-
-          ### 其他桌面与移动端修复（57 项确认缺陷全量修复，独立终验 57/57 PASS）
-          - 新书不再误读旧书正文；删除当前书后主界面自愈；删除书籍内联二次确认。
-          - 末章进度不虚报倒退；切章失败真正重试；横向分页预加载；负章号拦截。
-          - 搜索慢响应不覆盖新词结果；找书子页状态同步；移动端返回历史栈正确不再跳到 about:blank。
-          - HEX 色值输入、快捷键录制过滤输入法干扰、Rust 正则校验、设置合并写盘、AI BaseURL 校验、书源草稿确认与弹窗焦点可访问性修复。
-
-          ### 构建与验证
-          - 前端单测 bun test：**132 passed / 0 failed**（1041 assertions，兼容 Bun 1.5）
-          - tsc --noEmit 与 vite build：**通过**
-          - Rust cargo test --lib：**66 passed / 0 failed / 1 ignored**
-          - Windows x64（Portable EXE + NSIS）与 Android arm64 APK 均来自下方同一 GitHub Actions Run 云端构建并签名验证通过
-
-          ### 溯源
-          - Commit: ${SHA}
-          - Build CI Run: https://github.com/${{ github.repository }}/actions/runs/${{ inputs.run_id }}"
-          printf '%s\n' "$NOTES" > release-notes.md
+          TITLE="${TITLE_INPUT:-Reader v${VER}}"
+          {
+            cat release-notes-body.md
+            printf '\n### 构建与验证\n'
+            printf -- '- Windows x64（Portable EXE + NSIS）与 Android arm64 APK 均来自 GitHub Actions 云端构建，前端单测、bun 类型检查与 Rust 单元测试通过后打包并签名验证\n'
+            printf '\n### 溯源\n'
+            printf -- '- Commit: %s\n' "$SHA"
+            printf -- '- Build CI Run: https://github.com/%s/actions/runs/%s\n' "$GH_REPO" "$RUN_ID"
+          } > release-notes.md
 
           gh release create "$TAG" \
             --repo "$GH_REPO" \
             --target "$SHA" \
-            --title "Reader v${VER} — 修复 TTS 听书秒暂停与 57 项质量加固" \
+            --title "$TITLE" \
             --notes-file release-notes.md \
             --draft
 
