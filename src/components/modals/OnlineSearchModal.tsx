@@ -8,6 +8,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import { useDialogFocusTrap } from '../../hooks/useDialogFocusTrap';
 import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { SearchResultItem } from '../../types/reader';
@@ -25,6 +26,26 @@ function validateHttpUrl(raw: string): string | null {
   } catch {
     return 'URL 格式无效，请输入完整链接（如 https://www.example.com/book/123/）';
   }
+}
+
+export function normalizeBookUrlForDedup(bookUrl: string): string {
+  return bookUrl.trim().replace(/\/+$/, '');
+}
+
+export function dedupeOnlineSearchResults<T extends { bookUrl: string }>(items: T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const item of items) {
+    const key = normalizeBookUrlForDedup(item.bookUrl);
+    if (!key) {
+      out.push(item);
+      continue;
+    }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
 }
 
 export const OnlineSearchModal: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
@@ -52,6 +73,9 @@ export const OnlineSearchModal: React.FC<{ embedded?: boolean }> = ({ embedded =
   const smartSeqRef = useRef(0);
   const addingRef = useRef<Set<string>>(new Set());
 
+  const dialogRef = useDialogFocusTrap<HTMLDivElement>(
+    !embedded && activeModal === 'online',
+  );
   const enabledSources = sources.filter((s) => s.enabled);
 
   // Reset stale selectedSourceId when that source is disabled or deleted
@@ -135,12 +159,17 @@ export const OnlineSearchModal: React.FC<{ embedded?: boolean }> = ({ embedded =
 
   const body = (
     <div
+      ref={embedded ? undefined : dialogRef}
+      tabIndex={embedded ? undefined : -1}
       onClick={(e) => e.stopPropagation()}
       className={
         embedded
           ? 'w-full h-full flex flex-col overflow-hidden'
           : 'w-full max-w-2xl h-full sm:h-auto sm:max-h-[82vh] flex flex-col sm:rounded-lg border shadow-2xl overflow-hidden'
       }
+      role={embedded ? undefined : 'dialog'}
+      aria-modal={embedded ? undefined : true}
+      aria-label={embedded ? undefined : '在线抓书'}
       style={{
         backgroundColor: 'var(--bg-elevated)',
         borderColor: 'var(--border-strong)',
@@ -158,6 +187,8 @@ export const OnlineSearchModal: React.FC<{ embedded?: boolean }> = ({ embedded =
           </div>
           <button
             onClick={() => setActiveModal(null)}
+            aria-label="关闭"
+            title="关闭"
             className="p-1 rounded hover:bg-[var(--bg-hover)]"
           >
             <X className="w-4 h-4" />
@@ -240,7 +271,7 @@ export const OnlineSearchModal: React.FC<{ embedded?: boolean }> = ({ embedded =
 
               <button
                 type="submit"
-                disabled={searching}
+                disabled={searching || !keyword.trim()}
                 className="px-4 py-2 rounded font-medium flex items-center gap-1.5 shrink-0 disabled:opacity-60"
                 style={{ backgroundColor: 'var(--accent)', color: '#fff' }}
               >
@@ -267,7 +298,7 @@ export const OnlineSearchModal: React.FC<{ embedded?: boolean }> = ({ embedded =
             )}
 
             <div className="space-y-1.5">
-              {results.map((item, idx) => {
+              {dedupeOnlineSearchResults(results).map((item, idx) => {
                 const isAdding = addingUrls.has(item.bookUrl);
                 return (
                   <div

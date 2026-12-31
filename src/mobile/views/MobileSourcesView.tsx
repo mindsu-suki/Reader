@@ -115,6 +115,7 @@ function validateSourceFields(d: BookSource): SourceValidationResult {
   }
 
   const searchRaw = d.searchUrl.trim();
+  const isPost = d.searchMethod.toUpperCase() === 'POST';
   if (!searchRaw) {
     errors.searchUrl = '搜索地址不能为空';
   } else {
@@ -122,6 +123,10 @@ function validateSourceFields(d: BookSource): SourceValidationResult {
       const su = new URL(searchRaw.replace('%s', 'test'));
       if (su.protocol !== 'http:' && su.protocol !== 'https:') {
         errors.searchUrl = '搜索地址必须以 http:// 或 https:// 开头';
+      } else if (!isPost && !searchRaw.includes('%s')) {
+        errors.searchUrl = 'GET 搜索地址必须包含 %s 关键词占位符（否则搜索词不会生效）';
+      } else if (isPost && !searchRaw.includes('%s') && !d.searchParams.includes('%s')) {
+        errors.searchUrl = 'POST 搜索地址或 POST 表单参数中至少需包含一个 %s 关键词占位符';
       }
     } catch {
       errors.searchUrl = '搜索地址格式无效（支持 %s 占位关键词）';
@@ -129,6 +134,38 @@ function validateSourceFields(d: BookSource): SourceValidationResult {
   }
 
   return errors;
+}
+
+type AiRuleFieldKey =
+  | 'bookNameRule'
+  | 'bookUrlRule'
+  | 'bookAuthorRule'
+  | 'chapterTitleRule'
+  | 'chapterUrlRule'
+  | 'contentRule';
+
+const AI_MODE_RULE_FIELDS: Record<'content' | 'toc' | 'search', AiRuleFieldKey[]> = {
+  search: ['bookNameRule', 'bookUrlRule', 'bookAuthorRule'],
+  toc: ['chapterTitleRule', 'chapterUrlRule'],
+  content: ['contentRule'],
+};
+
+export function computeAiRuleFillPatch(
+  draft: BookSource,
+  aiResult: AiGeneratedSourceRules,
+  mode: 'content' | 'toc' | 'search',
+): { patch: Partial<BookSource>; overwritesExisting: boolean } {
+  const patch: Partial<BookSource> = {};
+  let overwritesExisting = false;
+  for (const key of AI_MODE_RULE_FIELDS[mode]) {
+    const val = (aiResult[key] || '').trim();
+    if (!val) continue;
+    patch[key] = val;
+    if (draft[key].trim() && draft[key].trim() !== val) {
+      overwritesExisting = true;
+    }
+  }
+  return { patch, overwritesExisting };
 }
 
 function normalizeCharsetValue(raw: string): 'auto' | 'utf-8' | 'gbk' {
@@ -173,6 +210,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
   const [aiGenerating, setAiGenerating] = useState(false);
   const [aiRuleErr, setAiRuleErr] = useState<string | null>(null);
   const [aiRuleResult, setAiRuleResult] = useState<AiGeneratedSourceRules | null>(null);
+  const [confirmAiOverwrite, setConfirmAiOverwrite] = useState(false);
 
   // Sheets
   const [showImportSheet, setShowImportSheet] = useState(false);
@@ -306,6 +344,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
     setAiGenerating(false);
     setAiRuleErr(null);
     setAiRuleResult(null);
+    setConfirmAiOverwrite(false);
     setFilterRegexErr(null);
     setDraft({ ...source });
     setIsNewDraft(isNew);
@@ -327,6 +366,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
     setAiGenerating(false);
     setAiRuleErr(null);
     setAiRuleResult(null);
+    setConfirmAiOverwrite(false);
     setFilterRegexErr(null);
     setEditorOpen(false);
     setDraft(null);
@@ -624,6 +664,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
     setAiGenerating(true);
     setAiRuleErr(null);
     setAiRuleResult(null);
+    setConfirmAiOverwrite(false);
     try {
       const res = await api.aiGenerateSourceRules(rawUrl, aiRuleMode, draft.charset);
       if (!mountedRef.current || seq !== aiRuleSeqRef.current) return;
@@ -642,39 +683,23 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
     }
   };
 
-  const handleApplyAiRules = () => {
+  const handleApplyAiRules = (confirmedOverwrite = false) => {
     if (!draft || !aiRuleResult) return;
-    const patch: Partial<BookSource> = {};
-    const fields: Array<
-      | 'bookNameRule'
-      | 'bookUrlRule'
-      | 'bookAuthorRule'
-      | 'chapterTitleRule'
-      | 'chapterUrlRule'
-      | 'contentRule'
-    > = [
-      'bookNameRule',
-      'bookUrlRule',
-      'bookAuthorRule',
-      'chapterTitleRule',
-      'chapterUrlRule',
-      'contentRule',
-    ];
-    let filledCount = 0;
-    for (const key of fields) {
-      const val = aiRuleResult[key].trim();
-      if (val) {
-        patch[key] = val;
-        filledCount += 1;
-      }
-    }
+    const { patch, overwritesExisting } = computeAiRuleFillPatch(draft, aiRuleResult, aiRuleMode);
+    const filledCount = Object.keys(patch).length;
     if (filledCount === 0) {
-      notify('AI 未返回可回填的非空规则', 'info');
+      setConfirmAiOverwrite(false);
+      notify('AI 未返回当前模式可回填的非空规则', 'info');
+      return;
+    }
+    if (overwritesExisting && !confirmedOverwrite) {
+      setConfirmAiOverwrite(true);
       return;
     }
     setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
     setDirty(true);
-    notify(`已回填 ${filledCount} 条 AI 识别规则，请点击右上角保存`, 'success');
+    setConfirmAiOverwrite(false);
+    notify(`已回填 ${filledCount} 条当前模式 AI 识别规则，请点击右上角保存`, 'success');
   };
 
   const handleRunRuleTest = async () => {
@@ -718,6 +743,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
         mode: testMode,
         rule,
         charset: draft.charset,
+        contentFilterRegex: draft.contentFilterRegex,
       });
       if (!mountedRef.current || seq !== testSeqRef.current) return;
       setTestPreview(preview);
@@ -1419,6 +1445,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
                             setAiGenerating(false);
                             setAiRuleErr(null);
                             setAiRuleResult(null);
+                            setConfirmAiOverwrite(false);
                             setAiRuleMode(m.id);
                           }}
                           className="min-h-[38px] rounded-xl border text-[12.5px] font-medium whitespace-nowrap"
@@ -1534,9 +1561,38 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
                           </div>
                         )}
 
+                        {confirmAiOverwrite && (
+                          <div
+                            className="rounded-xl border p-3 space-y-2.5"
+                            style={{ borderColor: '#E53935', backgroundColor: c.card }}
+                          >
+                            <p className="text-[12px] leading-snug" style={{ color: c.text }}>
+                              覆盖当前模式已填规则？仅覆盖当前模式的目标字段，其他模式与手工填写的字段不受影响。
+                            </p>
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setConfirmAiOverwrite(false)}
+                                className="min-h-[34px] px-3 rounded-lg text-[12px] font-medium"
+                                style={{ backgroundColor: c.input, color: c.text }}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleApplyAiRules(true)}
+                                className="min-h-[34px] px-3 rounded-lg text-[12px] font-semibold text-white"
+                                style={{ backgroundColor: '#E53935' }}
+                              >
+                                确认覆盖
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
                         <button
                           type="button"
-                          onClick={handleApplyAiRules}
+                          onClick={() => handleApplyAiRules(false)}
                           disabled={ruleEntries.length === 0}
                           className="w-full min-h-[40px] rounded-xl text-[13px] font-semibold text-white flex items-center justify-center gap-1.5 disabled:opacity-45 active:opacity-85"
                           style={{ backgroundColor: c.accent }}
@@ -1728,7 +1784,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
       >
         <div className="p-4 space-y-3">
           <p className="text-[12px] leading-relaxed" style={{ color: c.secondary }}>
-            粘贴原版 <span className="font-mono">bs.json</span> 或 Reader v4 书源 JSON 数组，点击解析后自动合并到现有书源。
+            粘贴原版 <span className="font-mono">bs.json</span>、Reader v4 书源 JSON 数组或单个书源对象，点击解析后自动合并到现有书源。
           </p>
 
           <textarea

@@ -220,18 +220,68 @@ fn is_unsupported_legacy_api(item: &LegacyBookSource) -> bool {
         || item.title.to_ascii_lowercase().contains("[api]")
 }
 
-/// Convert legacy binbyu/Reader `misc/bs.json` array into v4 BookSource items.
+/// Parse native Reader v4 `BookSource` JSON or legacy binbyu/Reader `misc/bs.json` items.
+///
+/// Native v4 and legacy formats are strictly separated: once detected as native v4,
+/// missing/empty required fields are reported as errors and never fall back to legacy
+/// conversion (which would fabricate phantom sources with empty names/rules).
 pub fn parse_import_sources(json_str: &str) -> Result<Vec<BookSource>, String> {
-    // First try native v4 BookSource[] format
-    if let Ok(native) = serde_json::from_str::<Vec<BookSource>>(json_str) {
-        if !native.is_empty() && !native[0].name.is_empty() {
-            return Ok(native);
-        }
+    let value: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|e| format!("无法解析书源 JSON 格式: {e}"))?;
+
+    let items: Vec<serde_json::Value> = match value {
+        serde_json::Value::Array(arr) => arr,
+        serde_json::Value::Object(obj) => vec![serde_json::Value::Object(obj)],
+        _ => return Err("书源 JSON 必须是书源对象或书源数组".into()),
+    };
+    if items.is_empty() {
+        return Err("书源 JSON 数组不能为空".into());
     }
 
-    // Fallback to legacy binbyu/Reader bs.json format
-    let legacy: Vec<LegacyBookSource> =
-        serde_json::from_str(json_str).map_err(|e| format!("无法解析书源 JSON 格式: {e}"))?;
+    let is_native_v4 = items.iter().any(|v| {
+        v.get("searchUrl").is_some() || (v.get("name").is_some() && v.get("title").is_none())
+    });
+
+    if is_native_v4 {
+        let mut out = Vec::with_capacity(items.len());
+        for (idx, item_val) in items.iter().enumerate() {
+            let pos = idx + 1;
+            let obj = item_val.as_object().ok_or_else(|| {
+                format!("第 {pos} 条书源不是有效的 JSON 对象（需包含 id/name/host/searchUrl）")
+            })?;
+            let missing: Vec<&str> = ["id", "name", "host", "searchUrl"]
+                .into_iter()
+                .filter(|key| obj.get(*key).and_then(|v| v.as_str()).is_none())
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "第 {pos} 条原生书源缺少必填字符串字段 {}（原生书源需包含 id/name/host/searchUrl）",
+                    missing.join("/")
+                ));
+            }
+            let source: BookSource = serde_json::from_value(item_val.clone()).map_err(|e| {
+                format!("第 {pos} 条原生书源解析失败（需包含 id/name/host/searchUrl 等合法字段）: {e}")
+            })?;
+            if source.name.trim().is_empty() {
+                return Err(format!("第 {pos} 条原生书源的名称 name 不能为空"));
+            }
+            if source.host.trim().is_empty() {
+                return Err(format!("第 {pos} 条原生书源的 host 不能为空"));
+            }
+            if source.search_url.trim().is_empty() {
+                return Err(format!("第 {pos} 条原生书源的搜索地址 searchUrl 不能为空"));
+            }
+            if source.id.trim().is_empty() {
+                return Err(format!("第 {pos} 条原生书源的 id 不能为空"));
+            }
+            out.push(source);
+        }
+        return Ok(out);
+    }
+
+    // Legacy binbyu/Reader bs.json format
+    let legacy: Vec<LegacyBookSource> = serde_json::from_value(serde_json::Value::Array(items))
+        .map_err(|e| format!("无法解析书源 JSON 格式: {e}"))?;
 
     let mut out = Vec::with_capacity(legacy.len());
     for item in legacy {
@@ -322,4 +372,62 @@ pub fn parse_import_sources(json_str: &str) -> Result<Vec<BookSource>, String> {
         return Err("JSON 中未包含有效书源".into());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod import_parse_tests {
+    use super::parse_import_sources;
+
+    fn v4_json(id: &str, name: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","name":"{name}","host":"https://example.com","searchUrl":"https://example.com/s?q=%s","bookNameRule":".name"}}"#
+        )
+    }
+
+    #[test]
+    fn v4_missing_search_url_errors_without_legacy_fallback() {
+        let json = r#"[{"id":"v4-missing","name":"本应叫测试源","host":"https://broken.example.com","bookNameRule":".name"}]"#;
+        let err = parse_import_sources(json).expect_err("missing searchUrl must error");
+        assert!(err.contains("第 1 条") && err.contains("searchUrl"), "{err}");
+    }
+
+    #[test]
+    fn v4_first_item_blank_name_errors_without_washing_whole_batch() {
+        let good = v4_json("ok-1", "合法书源");
+        let bad_first = v4_json("bad-1", "   ");
+        let err = parse_import_sources(&format!("[{bad_first},{good}]"))
+            .expect_err("blank name must error");
+        assert!(err.contains("第 1 条") && err.contains("name"), "{err}");
+    }
+
+    #[test]
+    fn v4_single_object_and_legacy_single_object_and_array_succeed() {
+        let single = parse_import_sources(&v4_json("v4-single", "单个 v4")).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].id, "v4-single");
+        assert_eq!(single[0].search_url, "https://example.com/s?q=%s");
+
+        let legacy_obj = r#"{"title":"原版书源","host":"https://legacy.example.com","queryUrl":"https://legacy.example.com/s.php?q=%s","bookNameXpath":"//h3/a","bookMainpageXpath":"//h3/a/@href"}"#;
+        let legacy_one = parse_import_sources(legacy_obj).unwrap();
+        assert_eq!(legacy_one.len(), 1);
+        assert_eq!(legacy_one[0].name, "原版书源");
+        assert_eq!(legacy_one[0].search_url, "https://legacy.example.com/s.php?q=%s");
+        assert!(legacy_one[0].id.starts_with("legacy-"));
+
+        let legacy_arr = parse_import_sources(&format!("[{legacy_obj}]")).unwrap();
+        assert_eq!(legacy_arr.len(), 1);
+        assert_eq!(legacy_arr[0].name, "原版书源");
+    }
+
+    #[test]
+    fn mixed_v4_and_legacy_items_error_and_empty_or_non_object_fail() {
+        let v4 = v4_json("v4-a", "甲");
+        let legacy = r#"{"title":"乙","host":"https://legacy.example.com","queryUrl":"https://legacy.example.com/?q=%s"}"#;
+        let err = parse_import_sources(&format!("[{v4},{legacy}]")).expect_err("mixed must error");
+        assert!(err.contains("第 2 条"), "{err}");
+
+        assert!(parse_import_sources("[]").is_err());
+        assert!(parse_import_sources("123").is_err());
+        assert!(parse_import_sources("not json").is_err());
+    }
 }

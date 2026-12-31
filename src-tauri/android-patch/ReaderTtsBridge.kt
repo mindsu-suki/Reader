@@ -17,13 +17,25 @@ import java.lang.ref.WeakReference
 object TtsState {
   @Volatile var active: Boolean = false
   @Volatile var isServiceRunning: Boolean = false
+  @Volatile var serviceStopping: Boolean = false
   @Volatile var startPending: Boolean = false
   @Volatile var pendingStop: Boolean = false
   @Volatile var lastTitle: String = "Reader 听书"
   @Volatile var lastPlaying: Boolean = false
+  @Volatile var stateEpoch: Long = 0
+    private set
 
+  private val stateEpochCounter = java.util.concurrent.atomic.AtomicLong(0)
+  private val cmdSeqCounter = java.util.concurrent.atomic.AtomicLong(0)
   @Volatile private var webViewRef: WeakReference<WebView>? = null
   @Volatile private var serviceRef: WeakReference<TtsKeepAliveService>? = null
+
+  /** Advance the lifecycle generation so queued UI work from an older start/stop becomes a no-op. */
+  fun advanceStateEpoch(): Long {
+    val next = stateEpochCounter.incrementAndGet()
+    stateEpoch = next
+    return next
+  }
 
   fun attach(webView: WebView) {
     webViewRef = WeakReference(webView)
@@ -32,23 +44,29 @@ object TtsState {
   fun attachService(service: TtsKeepAliveService) {
     serviceRef = WeakReference(service)
     isServiceRunning = true
+    serviceStopping = false
   }
 
   fun detachService(service: TtsKeepAliveService) {
-    if (serviceRef?.get() === service) {
+    val current = serviceRef?.get()
+    if (current === service) {
       serviceRef = null
+      isServiceRunning = false
+      serviceStopping = false
+    } else if (current == null) {
+      serviceStopping = false
     }
-    isServiceRunning = false
   }
 
-  /** Forward a notification / audio-focus / noisy-receiver command safely to the JS TTS controller. */
+  /** Forward a notification button / noisy-receiver command safely to the JS TTS controller. */
   fun dispatch(cmd: String) {
     val wv = webViewRef?.get() ?: return
     val quoted = JSONObject.quote(cmd)
+    val seq = cmdSeqCounter.incrementAndGet()
     wv.post {
       try {
         wv.evaluateJavascript(
-          "(function(){try{if(window.__READER_TTS_COMMAND__){window.__READER_TTS_COMMAND__($quoted);}}catch(e){}})()",
+          "(function(){try{if(window.__READER_TTS_COMMAND__){window.__READER_TTS_COMMAND__($quoted,$seq);}}catch(e){}})()",
           null,
         )
       } catch (_: Throwable) {
@@ -69,6 +87,7 @@ object TtsState {
     val svc = serviceRef?.get()
     if (svc != null) {
       pendingStop = false
+      serviceStopping = true
       svc.stopGracefully()
       return
     }
@@ -77,6 +96,7 @@ object TtsState {
       pendingStop = true
       return
     }
+    serviceStopping = false
     try {
       context.applicationContext.stopService(Intent(context.applicationContext, TtsKeepAliveService::class.java))
     } catch (_: Exception) {
@@ -102,15 +122,19 @@ class ReaderTtsBridge(private val activity: Activity, webView: WebView) {
     TtsState.pendingStop = false
     TtsState.lastTitle = title.ifBlank { "Reader 听书" }
     TtsState.lastPlaying = true
+    val myEpoch = TtsState.advanceStateEpoch()
 
     activity.runOnUiThread {
-      // If the service is already alive (e.g. chapter advance in background), just refresh it directly —
+      if (TtsState.stateEpoch != myEpoch || !TtsState.active) return@runOnUiThread
+      // If the service is already alive and not stopping (e.g. chapter advance in background), just refresh it —
       // calling startForegroundService() from background throws ForegroundServiceStartNotAllowedException on API 31+.
-      if (TtsState.isServiceRunning) {
+      // When a stop has been issued but onDestroy() has not returned yet, fall through to startForegroundService()
+      // so AMS cancels the pending stop (or recreates the service) instead of refreshing a dying instance.
+      if (TtsState.isServiceRunning && !TtsState.serviceStopping) {
         TtsState.refreshNotification()
         return@runOnUiThread
       }
-      if (TtsState.startPending) {
+      if (TtsState.startPending && !TtsState.serviceStopping) {
         return@runOnUiThread
       }
       if (!activity.isFinishing && !activity.isDestroyed) {
@@ -140,7 +164,14 @@ class ReaderTtsBridge(private val activity: Activity, webView: WebView) {
 
   @JavascriptInterface
   fun stop() {
-    activity.runOnUiThread { TtsState.stopService(activity) }
+    TtsState.active = false
+    TtsState.lastPlaying = false
+    val myEpoch = TtsState.advanceStateEpoch()
+    activity.runOnUiThread {
+      if (TtsState.stateEpoch == myEpoch) {
+        TtsState.stopService(activity)
+      }
+    }
   }
 
   private fun requestNotificationPermissionIfNeeded() {

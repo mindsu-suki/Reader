@@ -1087,12 +1087,16 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     setClearingMemory(true);
     setMemoryError(null);
     try {
-      await clearBookMemory(targetBookId);
+      const ok = await clearBookMemory(targetBookId);
       if (
         !mountedRef.current ||
         seq !== clearSeqRef.current ||
         activeBookIdRef.current !== targetBookId
       ) {
+        return;
+      }
+      if (!ok) {
+        setMemoryError('清空记忆失败，原记忆已保留，请稍后重试');
         return;
       }
       const prefix = `${targetBookId}:`;

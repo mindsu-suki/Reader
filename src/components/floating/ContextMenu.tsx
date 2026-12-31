@@ -24,6 +24,24 @@ import { useReaderStore } from '../../store/useReaderStore';
 import { IDE_BLEND_PRESETS } from '../../themes/ideThemes';
 import { formatHotkeyLabel } from '../../utils/hotkeys';
 
+export const CONTEXT_MENU_WIDTH = 220;
+
+export function computeContextMenuPosition(
+  pos: { x: number; y: number },
+  viewport: { width: number; height: number },
+  menuWidth = CONTEXT_MENU_WIDTH,
+  menuHeight = 520,
+): { left: number; top: number; maxW: number; maxH: number } {
+  const pad = 4;
+  const maxW = Math.min(menuWidth, Math.max(40, viewport.width - pad * 2));
+  const maxH = Math.max(28, viewport.height - pad * 2);
+  const realW = Math.min(maxW, Math.max(1, menuWidth));
+  const realH = Math.min(maxH, Math.max(28, menuHeight));
+  const left = Math.max(pad, Math.min(pos.x, viewport.width - realW - pad));
+  const top = Math.max(pad, Math.min(pos.y, viewport.height - realH - pad));
+  return { left, top, maxW, maxH };
+}
+
 interface ContextMenuProps {
   pos: { x: number; y: number } | null;
   toolbarVisible: boolean;
@@ -62,7 +80,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const [coords, setCoords] = useState<{ left: number; top: number; maxW: number; maxH: number }>({
     left: 6,
     top: 6,
-    maxW: 212,
+    maxW: CONTEXT_MENU_WIDTH,
     maxH: 520,
   });
   const [subCoords, setSubCoords] = useState<{ left: number; top: number; width: number; maxH: number } | null>(null);
@@ -90,18 +108,18 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   // Measure real rendered menu size so bottom/right edge clamping never clips items
   useLayoutEffect(() => {
     if (!pos) return;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const pad = 4;
-    const maxW = Math.min(220, Math.max(120, vw - pad * 2));
-    const maxH = Math.max(28, vh - pad * 2);
     const el = menuRef.current;
-    const realW = el ? Math.min(maxW, Math.ceil(el.offsetWidth)) : maxW;
-    const realH = el ? Math.min(maxH, Math.ceil(el.scrollHeight + 2)) : Math.min(520, maxH);
-
-    const left = Math.max(pad, Math.min(pos.x, vw - realW - pad));
-    const top = Math.max(pad, Math.min(pos.y, vh - realH - pad));
-    setCoords({ left, top, maxW, maxH });
+    const next = computeContextMenuPosition(
+      pos,
+      { width: window.innerWidth, height: window.innerHeight },
+      CONTEXT_MENU_WIDTH,
+      el ? el.scrollHeight + 2 : 520,
+    );
+    setCoords((prev) =>
+      prev.left === next.left && prev.top === next.top && prev.maxW === next.maxW && prev.maxH === next.maxH
+        ? prev
+        : next,
+    );
   }, [pos, toolbarVisible, autoScroll, settings.alwaysOnTop]);
 
   // Position preset submenu as a fixed sibling outside overflow-y-auto so it is NEVER clipped

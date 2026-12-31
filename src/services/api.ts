@@ -35,12 +35,16 @@ import {
   ChapterMeta,
   CustomFontMeta,
   LegadoShelfItem,
+  MemoryCharacter,
+  MemoryClue,
+  MemoryFaction,
   RagCitation,
   RuleTestPreview,
   SearchResultItem,
   SourceHealthResult,
   TextSearchHit,
 } from '../types/reader';
+import { sanitizeAppSettings } from '../utils/settingsSanitize';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -254,8 +258,46 @@ const MOCK_SOURCES: BookSource[] = [
   },
 ];
 
+const PREVIEW_SETTINGS_KEY = 'reader-v41-preview-settings';
 const PREVIEW_AI_MEMORY_KEY = 'reader-v44-preview-ai-memory';
 const PREVIEW_AI_USAGE_KEY = 'reader-v44-preview-ai-usage';
+const LOCAL_IMPORT_CHUNK_SIZE = 512 * 1024;
+
+export function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const subChunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += subChunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + subChunkSize));
+  }
+  return btoa(binary);
+}
+
+async function importLocalBytesChunked<T>(
+  kind: 'book' | 'font',
+  filename: string,
+  bytes: Uint8Array,
+): Promise<T> {
+  const uploadId = await invoke<string>('begin_local_import', { kind });
+  try {
+    for (let offset = 0; offset < bytes.length; offset += LOCAL_IMPORT_CHUNK_SIZE) {
+      const chunk = bytes.subarray(offset, offset + LOCAL_IMPORT_CHUNK_SIZE);
+      await invoke<number>('append_local_import_chunk', {
+        uploadId,
+        chunkBase64: uint8ToBase64(chunk),
+      });
+    }
+    const finishCommand =
+      kind === 'book' ? 'finish_local_book_import' : 'finish_custom_font_import';
+    return await invoke<T>(finishCommand, { uploadId, filename });
+  } catch (err) {
+    try {
+      await invoke('abort_local_import', { uploadId }).catch(() => undefined);
+    } catch {
+      // Ignore cleanup failure so the original import error is rethrown.
+    }
+    throw err;
+  }
+}
 
 function todayIsoDate(): string {
   return new Date().toISOString().slice(0, 10);
@@ -302,8 +344,15 @@ function safeRemoveStorage(key: string): void {
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 function readPreviewUsage(): AiUsageStats {
-  const saved = safeReadStorage<Partial<AiUsageStats>>(PREVIEW_AI_USAGE_KEY, {});
+  const saved = safeReadStorage<unknown>(PREVIEW_AI_USAGE_KEY, null);
+  if (!isPlainObject(saved)) return emptyPreviewUsage();
   const today = todayIsoDate();
   const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
   const sameDay = saved.date === today;
@@ -338,9 +387,76 @@ function recordPreviewUsage(
 }
 
 function readPreviewMemoryMap(): Record<string, BookAiMemory> {
-  const raw = safeReadStorage<Record<string, BookAiMemory>>(PREVIEW_AI_MEMORY_KEY, {});
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  return raw;
+  const raw = safeReadStorage<unknown>(PREVIEW_AI_MEMORY_KEY, {});
+  if (!isPlainObject(raw)) return {};
+  const map: Record<string, BookAiMemory> = {};
+  for (const [bookId, rawMem] of Object.entries(raw)) {
+    map[bookId] = normalizePreviewBookMemory(rawMem, bookId);
+  }
+  return map;
+}
+
+function toFiniteNumber(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function toStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+    : [];
+}
+
+export function normalizePreviewBookMemory(raw: unknown, bookId: string): BookAiMemory {
+  const rec = isPlainObject(raw) ? raw : {};
+  const chapters: Record<string, ChapterMemoryEntry> = {};
+  if (isPlainObject(rec.chapters)) {
+    for (const [key, entry] of Object.entries(rec.chapters)) {
+      if (!isPlainObject(entry)) continue;
+      if (typeof entry.chapterIndex !== 'number' || !Number.isFinite(entry.chapterIndex)) continue;
+      chapters[key] = {
+        chapterIndex: entry.chapterIndex,
+        chapterTitle: typeof entry.chapterTitle === 'string' ? entry.chapterTitle : '',
+        summary: typeof entry.summary === 'string' ? entry.summary : '',
+        keyEvents: toStringArray(entry.keyEvents),
+        charactersMentioned: toStringArray(entry.charactersMentioned),
+        updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : '',
+      };
+    }
+  }
+  const characters: MemoryCharacter[] = Array.isArray(rec.characters)
+    ? rec.characters.filter(isPlainObject).map((c) => ({
+        name: typeof c.name === 'string' ? c.name : '',
+        aliases: toStringArray(c.aliases),
+        role: typeof c.role === 'string' ? c.role : '',
+        status: typeof c.status === 'string' ? c.status : '',
+        firstChapter: toFiniteNumber(c.firstChapter),
+        lastChapter: toFiniteNumber(c.lastChapter),
+      }))
+    : [];
+  const factions: MemoryFaction[] = Array.isArray(rec.factions)
+    ? rec.factions.filter(isPlainObject).map((f) => ({
+        name: typeof f.name === 'string' ? f.name : '',
+        description: typeof f.description === 'string' ? f.description : '',
+        lastChapter: toFiniteNumber(f.lastChapter),
+      }))
+    : [];
+  const clues: MemoryClue[] = Array.isArray(rec.clues)
+    ? rec.clues.filter(isPlainObject).map((c) => ({
+        title: typeof c.title === 'string' ? c.title : '',
+        detail: typeof c.detail === 'string' ? c.detail : '',
+        status: typeof c.status === 'string' ? c.status : '',
+        firstChapter: toFiniteNumber(c.firstChapter),
+        lastChapter: toFiniteNumber(c.lastChapter),
+      }))
+    : [];
+  return {
+    bookId,
+    updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : '',
+    chapters,
+    characters,
+    factions,
+    clues,
+  };
 }
 
 function writePreviewMemoryMap(map: Record<string, BookAiMemory>): void {
@@ -492,8 +608,8 @@ function rebuildPreviewEntities(mem: BookAiMemory): void {
 export const api = {
   async bootstrap(): Promise<AppBootstrap> {
     if (!isTauriRuntime()) {
-      const saved = localStorage.getItem('reader-v41-preview-settings');
-      const settings = saved ? { ...DEFAULT_SETTINGS, ...JSON.parse(saved) } : DEFAULT_SETTINGS;
+      const saved = safeReadStorage<unknown>(PREVIEW_SETTINGS_KEY, null);
+      const settings = sanitizeAppSettings(saved, DEFAULT_SETTINGS);
       return {
         settings,
         books: [MOCK_DEMO_BOOK],
@@ -506,7 +622,7 @@ export const api = {
 
   async saveSettings(settings: AppSettings): Promise<void> {
     if (!isTauriRuntime()) {
-      localStorage.setItem('reader-v41-preview-settings', JSON.stringify(settings));
+      safeWriteStorage(PREVIEW_SETTINGS_KEY, settings);
       return;
     }
     return invoke('save_settings', { settings });
@@ -543,6 +659,9 @@ export const api = {
     if (!isTauriRuntime()) {
       throw new Error('浏览器预览模式不支持导入本地文件，请在客户端使用。');
     }
+    if (isMobileRuntime()) {
+      return importLocalBytesChunked<BookMeta>('book', filename, bytes);
+    }
     return invoke<BookMeta>('import_local_book_bytes', bytes, {
       headers: { 'x-file-name': encodeURIComponent(filename) },
     });
@@ -551,6 +670,9 @@ export const api = {
   async importCustomFontBytes(filename: string, bytes: Uint8Array): Promise<CustomFontMeta> {
     if (!isTauriRuntime()) {
       throw new Error('浏览器预览模式不支持导入本地字体，请在客户端使用。');
+    }
+    if (isMobileRuntime()) {
+      return importLocalBytesChunked<CustomFontMeta>('font', filename, bytes);
     }
     return invoke<CustomFontMeta>('import_custom_font_bytes', bytes, {
       headers: { 'x-file-name': encodeURIComponent(filename) },
@@ -821,6 +943,7 @@ export const api = {
     mode: 'toc' | 'content';
     rule: string;
     charset: string;
+    contentFilterRegex?: string;
   }): Promise<RuleTestPreview> {
     if (!isTauriRuntime()) {
       return {
@@ -832,7 +955,13 @@ export const api = {
         error: '浏览器预览模式不支持发起爬虫请求，请在桌面端使用。',
       };
     }
-    return invoke<RuleTestPreview>('test_book_source_rule', payload);
+    return invoke<RuleTestPreview>('test_book_source_rule', {
+      url: payload.url,
+      mode: payload.mode,
+      rule: payload.rule,
+      charset: payload.charset,
+      contentFilterRegex: payload.contentFilterRegex ?? null,
+    });
   },
 
   async legadoListShelf(serverUrl: string): Promise<LegadoShelfItem[]> {

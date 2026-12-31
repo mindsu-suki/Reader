@@ -12,6 +12,7 @@ import {
 import { MobileSheet } from '../components/MobileSheet';
 import type { MobileReadingTheme } from '../mobileThemes';
 import { useReaderStore } from '../../store/useReaderStore';
+import { isTauriRuntime } from '../../services/api';
 import { getFirstVisibleParagraph } from '../../tts/domHelpers';
 import { ttsController } from '../../tts/ttsController';
 import { ttsCacheSize, ttsClearCache, ttsListVoices, type TtsVoice } from '../../tts/ttsApi';
@@ -125,8 +126,10 @@ export const MobileTtsSheet: React.FC<Props> = ({ open, onClose, onCloseAll, the
     try {
       await ttsClearCache();
       setCacheBytes(await ttsCacheSize());
-    } catch {
-      // ignore cache errors in web preview
+    } catch (err) {
+      if (isTauriRuntime()) {
+        useReaderStore.getState().notify('清理语音缓存失败: ' + String(err), 'error');
+      }
     } finally {
       setClearingCache(false);
     }
@@ -168,6 +171,7 @@ export const MobileTtsSheet: React.FC<Props> = ({ open, onClose, onCloseAll, the
       </div>
       <input
         type="range"
+        aria-label={label}
         min={min}
         max={max}
         step={step}
@@ -342,6 +346,7 @@ export const MobileTtsSheet: React.FC<Props> = ({ open, onClose, onCloseAll, the
 
         {slider('语速', settings.rate, -50, 100, 5, '%', (v) => updateSettings({ rate: v }))}
         {slider('音调', settings.pitch, -30, 30, 2, 'Hz', (v) => updateSettings({ pitch: v }))}
+        {slider('音量', settings.volume, -50, 50, 5, '%', (v) => updateSettings({ volume: v }))}
 
         {/* sleep timer */}
         <div>

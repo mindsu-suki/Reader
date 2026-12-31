@@ -23,14 +23,15 @@ import { isAiConfigured } from '../../utils/aiHelpers';
 import { BookCover } from '../components/BookCover';
 import { getAppChromeColors } from '../mobileThemes';
 
+export type DiscoverSubTab = 'search' | 'smart-url' | 'legado';
+
 export interface MobileDiscoverViewProps {
   isDark: boolean;
-  initialSubTab?: 'search' | 'smart-url' | 'legado';
+  initialSubTab?: DiscoverSubTab;
+  onSubTabChange?: (tab: DiscoverSubTab) => void;
   onOpenBook: (bookId: string) => void;
   onGoSources: () => void;
 }
-
-type DiscoverSubTab = 'search' | 'smart-url' | 'legado';
 
 const SUB_TABS: { id: DiscoverSubTab; label: string }[] = [
   { id: 'search', label: '书源搜书' },
@@ -72,6 +73,7 @@ function normalizeLegadoUrl(raw: string): string | null {
 export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
   isDark,
   initialSubTab,
+  onSubTabChange,
   onOpenBook,
   onGoSources,
 }) => {
@@ -107,6 +109,11 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
     }
   }, [initialSubTab]);
 
+  const switchSubTab = (next: DiscoverSubTab) => {
+    setActiveTab(next);
+    onSubTabChange?.(next);
+  };
+
   // --- Search tab state ---
   const enabledSources = useMemo(() => sources.filter((s) => s.enabled), [sources]);
   const [keyword, setKeyword] = useState('');
@@ -123,7 +130,6 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
   }, [enabledSources, selectedSourceId]);
 
   const runSearch = async (rawQuery: string, sourceId?: string) => {
-    if (searching) return;
     const q = rawQuery.trim();
     if (!q) {
       notify('请输入书名或作者关键词', 'info');
@@ -308,8 +314,10 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
       if (!mountedRef.current || seq !== legadoSeqRef.current) return;
       setLegadoItems(items);
       setFetchedServerUrl(normalized);
-      setLegadoUrlInput(normalized);
-      legadoDirtyRef.current = false;
+      if (!legadoDirtyRef.current) {
+        setLegadoUrlInput(normalized);
+        legadoDirtyRef.current = false;
+      }
       setLegadoFetched(true);
       void updateSettings({ legadoServerUrl: normalized });
       notify(`已拉取 ${items.length} 本 Legado 书架书籍`, 'success');
@@ -378,7 +386,7 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
                   type="button"
                   role="tab"
                   aria-selected={active}
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => switchSubTab(tab.id)}
                   className="min-h-[40px] rounded-full text-[13px] font-semibold transition-all whitespace-nowrap px-1"
                   style={{
                     backgroundColor: active ? c.card : 'transparent',
@@ -438,7 +446,7 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
                 )}
                 <button
                   type="submit"
-                  disabled={searching}
+                  disabled={!keyword.trim()}
                   className="min-h-[36px] px-4 rounded-full text-[13px] font-semibold text-white shrink-0 flex items-center justify-center gap-1 active:scale-95 transition-transform disabled:opacity-60"
                   style={{ backgroundColor: c.accent }}
                 >
@@ -728,7 +736,7 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setActiveTab('smart-url')}
+                    onClick={() => switchSubTab('smart-url')}
                     className="min-h-[40px] px-4 rounded-full text-[12.5px] font-semibold text-white"
                     style={{ backgroundColor: c.accent }}
                   >
@@ -764,7 +772,7 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setActiveTab('smart-url')}
+                    onClick={() => switchSubTab('smart-url')}
                     className="min-h-[40px] px-4 rounded-full text-[12.5px] font-semibold text-white"
                     style={{ backgroundColor: c.accent }}
                   >
@@ -1031,13 +1039,14 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
                   autoCapitalize="none"
                   autoCorrect="off"
                   value={legadoUrlInput}
+                  disabled={legadoLoading}
                   onChange={(e) => {
                     legadoDirtyRef.current = true;
                     setLegadoUrlInput(e.target.value);
                     if (legadoError) setLegadoError(null);
                   }}
                   placeholder="http://192.168.1.100:1122"
-                  className="flex-1 min-w-0 min-h-[44px] bg-transparent text-[13.5px] outline-none font-mono"
+                  className="flex-1 min-w-0 min-h-[44px] bg-transparent text-[13.5px] outline-none font-mono disabled:opacity-60"
                   style={{ color: c.text }}
                 />
                 {legadoUrlInput.length > 0 && (

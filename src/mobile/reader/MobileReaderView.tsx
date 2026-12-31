@@ -38,6 +38,7 @@ import {
   pageIndexToRatio,
   ratioToPageIndex,
   resolveSwipeCommit,
+  shouldPrefetchNextChapter,
   stripLeadingParagraphSpaces,
 } from './horizontalPagination';
 import { MobileReaderMenus, type ReaderOverlayKind } from './MobileReaderMenus';
@@ -173,6 +174,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   const [viewportReady, setViewportReady] = useState(false);
   const [pageIndex, setPageIndex] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
+  const [measuredChapterIndex, setMeasuredChapterIndex] = useState(-1);
   const [scrollLocalRatio, setScrollLocalRatio] = useState(0);
 
   // Gesture & animation state
@@ -556,6 +558,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     const totalChanged = computedTotal !== totalPagesRef.current;
     totalPagesRef.current = computedTotal;
     setTotalPages(computedTotal);
+    setMeasuredChapterIndex(currentChapter.chapterIndex);
 
     const chapterChanged = prevChapterIndexRef.current !== currentChapter.chapterIndex;
     prevChapterIndexRef.current = currentChapter.chapterIndex;
@@ -787,11 +790,25 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
 
   // Prefetch next chapter silently when reaching last 2 pages in horizontal modes
   useEffect(() => {
-    if (isScrollMode || loadingChapter || loadingNext || chapterError) return;
-    if (!hasNextChapter || totalPages <= 0) return;
-    if (pageIndex < totalPages - 2) return;
     const alreadyHasNext = loadedChapters.some((c) => c.chapterIndex === activeChapterIndex + 1);
-    if (alreadyHasNext || streamNextError) return;
+    if (
+      !shouldPrefetchNextChapter({
+        isScrollMode,
+        loadingChapter,
+        loadingNext,
+        chapterError,
+        streamNextError,
+        hasNextChapter,
+        alreadyHasNext,
+        measuredChapterIndex,
+        activeChapterIndex,
+        renderedChapterIndex: currentChapter?.chapterIndex ?? null,
+        totalPages,
+        pageIndex,
+      })
+    ) {
+      return;
+    }
     void loadNextInStream();
   }, [
     isScrollMode,
@@ -801,9 +818,11 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
     streamNextError,
     hasNextChapter,
     totalPages,
+    measuredChapterIndex,
     pageIndex,
     loadedChapters,
     activeChapterIndex,
+    currentChapter,
     loadNextInStream,
   ]);
 
@@ -1868,7 +1887,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
       void openBook(activeBookId);
       return;
     }
-    void loadChapter(activeChapterIndex, false, 0);
+    void useReaderStore.getState().retryFailedChapter();
   };
 
   const handleErrorOverlayClick = (e: React.MouseEvent<HTMLDivElement>) => {

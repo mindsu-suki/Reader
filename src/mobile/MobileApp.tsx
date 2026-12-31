@@ -6,7 +6,7 @@ import { isTtsActive, useTtsStore } from '../tts/useTtsStore';
 import { getAppChromeColors, getMobileTheme } from './mobileThemes';
 import { MobileReaderView } from './reader/MobileReaderView';
 import { MobileBookshelfView } from './views/MobileBookshelfView';
-import { MobileDiscoverView } from './views/MobileDiscoverView';
+import { MobileDiscoverView, type DiscoverSubTab } from './views/MobileDiscoverView';
 import { MobileProfileView } from './views/MobileProfileView';
 import { MobileSourcesView } from './views/MobileSourcesView';
 
@@ -17,7 +17,6 @@ declare global {
 }
 
 type HomeTab = 'shelf' | 'discover' | 'sources' | 'profile';
-type DiscoverSubTab = 'search' | 'smart-url' | 'legado';
 
 export const MobileApp: React.FC = () => {
   const { settings, toast, init } = useReaderStore();
@@ -31,6 +30,8 @@ export const MobileApp: React.FC = () => {
   const sourcesBackHandlerRef = useRef<(() => boolean) | null>(null);
   const profileBackHandlerRef = useRef<(() => boolean) | null>(null);
   const suppressNextPopStateRef = useRef<number>(0);
+  const readerExitPendingRef = useRef(false);
+  const historyInitRef = useRef(false);
   const lastBackExitAtRef = useRef<number>(0);
   const screenRef = useRef<'home' | 'reader'>(screen);
   const homeTabRef = useRef<HomeTab>(homeTab);
@@ -72,6 +73,56 @@ export const MobileApp: React.FC = () => {
     };
   }, []);
 
+  // BUG-017: stack layout (bottom -> top) starts as [appRoot, appGuard, guardReserve]
+  // with the pointer resting on appGuard below one reserved forward slot. enterReader's
+  // pushState fills that forward slot in place, so history.length never grows across
+  // enter/exit cycles and a UI exit via history.back() leaves a forward {reader:true}
+  // entry that goForward can revisit. appRoot and appGuard are never replaced.
+  useEffect(() => {
+    if (historyInitRef.current) return;
+    historyInitRef.current = true;
+    try {
+      window.history.replaceState({ ...(window.history.state || {}), reader: false, appRoot: true }, '');
+      window.history.pushState({ reader: false, appGuard: true }, '');
+      window.history.pushState({ reader: false, appGuard: true, guardReserve: true }, '');
+      suppressNextPopStateRef.current += 1;
+      window.history.back();
+    } catch {
+      suppressNextPopStateRef.current = 0;
+      // ignore history API failures in restricted webviews
+    }
+  }, []);
+
+  // Shared reader exit for UI "返回书架" and hardware __READER_HANDLE_BACK__.
+  // Stepping back to the underlying guard keeps a forward reader entry for goForward
+  // and leaves the pointer on appGuard rather than on the bottom appRoot slot.
+  const exitReaderToHome = useCallback((targetTab?: HomeTab) => {
+    const st = useReaderStore.getState();
+    st.flushPendingProgress();
+    st.pauseAutoMemoryDwell();
+    st.setAutoScroll(false);
+    if (targetTab) setHomeTab(targetTab);
+    setScreen('home');
+    pushedReaderStateRef.current = false;
+    try {
+      if (window.history.state?.reader) {
+        if (readerExitPendingRef.current) return;
+        readerExitPendingRef.current = true;
+        suppressNextPopStateRef.current += 1;
+        window.history.back();
+        window.setTimeout(() => {
+          readerExitPendingRef.current = false;
+        }, 1000);
+      } else if (!window.history.state?.appGuard) {
+        window.history.pushState({ reader: false, appGuard: true }, '');
+      }
+    } catch {
+      suppressNextPopStateRef.current = Math.max(0, suppressNextPopStateRef.current - 1);
+      readerExitPendingRef.current = false;
+      // ignore history API failures in restricted webviews
+    }
+  }, []);
+
   // Unified Android native back button handler (called by MainActivity.kt via evaluateJavascript)
   const handleHardwareBack = useCallback((): boolean => {
     const st = useReaderStore.getState();
@@ -80,12 +131,8 @@ export const MobileApp: React.FC = () => {
         lastBackExitAtRef.current = 0;
         return true;
       }
-      pushedReaderStateRef.current = false;
       lastBackExitAtRef.current = 0;
-      st.flushPendingProgress();
-      st.pauseAutoMemoryDwell();
-      st.setAutoScroll(false);
-      setScreen('home');
+      exitReaderToHome();
       return true;
     }
 
@@ -117,7 +164,7 @@ export const MobileApp: React.FC = () => {
     lastBackExitAtRef.current = now;
     st.notify('再按一次返回键退出 Reader', 'info');
     return true;
-  }, []);
+  }, [exitReaderToHome]);
 
   useEffect(() => {
     window.__READER_HANDLE_BACK__ = handleHardwareBack;
@@ -130,46 +177,84 @@ export const MobileApp: React.FC = () => {
 
   // Support browser popstate (?mobile=1 web preview) without conflicting with native __READER_HANDLE_BACK__
   useEffect(() => {
-    const onPopState = () => {
+    const onPopState = (e: PopStateEvent) => {
       if (suppressNextPopStateRef.current > 0) {
         suppressNextPopStateRef.current -= 1;
+        readerExitPendingRef.current = false;
         return;
       }
+      const st = useReaderStore.getState();
+      const targetIsReader = Boolean(e.state?.reader);
+
       if (screenRef.current === 'reader') {
+        if (targetIsReader) {
+          pushedReaderStateRef.current = true;
+          return;
+        }
         if (readerBackHandlerRef.current?.()) {
           try {
-            window.history.pushState({ reader: true }, '');
-            pushedReaderStateRef.current = true;
+            window.history.pushState({ reader: true, bookId: st.activeBookId }, '');
           } catch {
             // ignore history API failures in restricted webviews
           }
+          pushedReaderStateRef.current = true;
           return;
         }
-        pushedReaderStateRef.current = false;
-        const st = useReaderStore.getState();
-        st.flushPendingProgress();
-        st.pauseAutoMemoryDwell();
-        st.setAutoScroll(false);
-        setScreen('home');
+        // Browser back already moved the pointer onto a non-reader entry: sync UI only.
+        exitReaderToHome();
         return;
       }
-      if (homeTabRef.current === 'shelf') {
-        shelfBackHandlerRef.current?.();
-      } else if (homeTabRef.current === 'sources') {
-        sourcesBackHandlerRef.current?.();
-      } else if (homeTabRef.current === 'profile') {
-        profileBackHandlerRef.current?.();
+
+      if (targetIsReader) {
+        if (st.activeBookId) {
+          pushedReaderStateRef.current = true;
+          setScreen('reader');
+        } else {
+          try {
+            window.history.replaceState({ reader: false, appGuard: true }, '');
+          } catch {
+            // ignore history API failures in restricted webviews
+          }
+          pushedReaderStateRef.current = false;
+        }
+        return;
       }
+
+      readerExitPendingRef.current = false;
+      const homeBackHandler =
+        homeTabRef.current === 'shelf'
+          ? shelfBackHandlerRef.current
+          : homeTabRef.current === 'sources'
+            ? sourcesBackHandlerRef.current
+            : homeTabRef.current === 'profile'
+              ? profileBackHandlerRef.current
+              : null;
+      const consumed = homeBackHandler?.() ?? false;
+      if (!consumed && homeTabRef.current !== 'shelf') {
+        setHomeTab('shelf');
+      }
+      // If a sheet closed on landing on appRoot (or any non-guard entry), push a fresh
+      // guard above it so the next goBack is still absorbed by popstate inside the app.
+      if (consumed || !window.history.state?.appGuard) {
+        try {
+          window.history.pushState({ reader: false, appGuard: true }, '');
+        } catch {
+          // ignore history API failures in restricted webviews
+        }
+      }
+      pushedReaderStateRef.current = false;
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [exitReaderToHome]);
 
   const enterReader = useCallback((bookId: string) => {
     const st = useReaderStore.getState();
     const alreadyLoaded =
       st.activeBookId === bookId &&
+      st.chaptersBookId === bookId &&
       st.loadedChapters.length > 0 &&
+      st.loadedChapters.every((c) => c.bookId === bookId) &&
       !st.loadingChapter &&
       !st.chapterError;
     if (alreadyLoaded) {
@@ -183,33 +268,18 @@ export const MobileApp: React.FC = () => {
     } else {
       void st.openBook(bookId);
     }
-    if (!pushedReaderStateRef.current) {
-      try {
+    try {
+      if (window.history.state?.reader) {
+        window.history.replaceState({ reader: true, bookId }, '');
+      } else {
+        // Never replace appGuard/appRoot: push onto the reserved forward slot (or above top).
         window.history.pushState({ reader: true, bookId }, '');
-        pushedReaderStateRef.current = true;
-      } catch {
-        // ignore history API failures in restricted webviews
       }
+      pushedReaderStateRef.current = true;
+    } catch {
+      // ignore history API failures in restricted webviews
     }
     setScreen('reader');
-  }, []);
-
-  const exitReaderToHome = useCallback((targetTab: HomeTab = 'shelf') => {
-    const st = useReaderStore.getState();
-    st.flushPendingProgress();
-    st.pauseAutoMemoryDwell();
-    st.setAutoScroll(false);
-    setHomeTab(targetTab);
-    setScreen('home');
-    if (pushedReaderStateRef.current) {
-      pushedReaderStateRef.current = false;
-      suppressNextPopStateRef.current += 1;
-      try {
-        window.history.back();
-      } catch {
-        suppressNextPopStateRef.current = Math.max(0, suppressNextPopStateRef.current - 1);
-      }
-    }
   }, []);
 
   const handleGoDiscover = useCallback((subTab: DiscoverSubTab = 'search') => {
@@ -242,7 +312,14 @@ export const MobileApp: React.FC = () => {
         />
       ) : (
         <>
-          <div className="flex-1 min-h-0 overflow-hidden">
+          <div
+            className="flex-1 min-h-0 overflow-hidden"
+            style={
+              ttsActive
+                ? { paddingBottom: 'calc(7.5rem + env(safe-area-inset-bottom, 0px))' }
+                : undefined
+            }
+          >
             {homeTab === 'shelf' && (
               <MobileBookshelfView
                 isDark={theme.isDark}
@@ -255,6 +332,7 @@ export const MobileApp: React.FC = () => {
               <MobileDiscoverView
                 isDark={theme.isDark}
                 initialSubTab={discoverSubTab}
+                onSubTabChange={setDiscoverSubTab}
                 onOpenBook={enterReader}
                 onGoSources={() => setHomeTab('sources')}
               />

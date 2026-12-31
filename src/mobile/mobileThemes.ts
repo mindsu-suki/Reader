@@ -174,7 +174,7 @@ export function computeBookProgressPct(book: {
   const started = safeChapter > 0 || ratio > 0.001;
 
   let pct: number;
-  if (safeChapter === total - 1 && (ratio >= 0.98 || (total > 1 && ratio === 0))) {
+  if (safeChapter === total - 1 && ratio >= 0.98) {
     pct = 100;
   } else {
     pct = Math.max(0, Math.min(100, Math.round(((safeChapter + ratio) / total) * 100)));

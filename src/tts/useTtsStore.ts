@@ -21,6 +21,26 @@ const DEFAULT_SETTINGS: TtsSettings = {
   prefetchAhead: 2,
 };
 
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(Math.max(Math.round(value), min), max);
+}
+
+function sanitizeTtsSettings(obj: Record<string, unknown>, fallback: TtsSettings): TtsSettings {
+  return {
+    voice:
+      typeof obj.voice === 'string' && obj.voice.trim() ? obj.voice : fallback.voice,
+    rate: clampInt(obj.rate, -50, 100, fallback.rate),
+    pitch: clampInt(obj.pitch, -50, 50, fallback.pitch),
+    volume: clampInt(obj.volume, -50, 50, fallback.volume),
+    sleepMinutes:
+      typeof obj.sleepMinutes === 'number' && Number.isFinite(obj.sleepMinutes)
+        ? obj.sleepMinutes
+        : fallback.sleepMinutes,
+    prefetchAhead: clampInt(obj.prefetchAhead, 0, 10, fallback.prefetchAhead),
+  };
+}
+
 function loadSettings(): TtsSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
@@ -28,29 +48,7 @@ function loadSettings(): TtsSettings {
       const parsed: unknown = JSON.parse(raw);
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const obj = parsed as Record<string, unknown>;
-        return {
-          voice:
-            typeof obj.voice === 'string' && obj.voice.trim()
-              ? obj.voice
-              : DEFAULT_SETTINGS.voice,
-          rate: typeof obj.rate === 'number' && Number.isFinite(obj.rate) ? obj.rate : DEFAULT_SETTINGS.rate,
-          pitch:
-            typeof obj.pitch === 'number' && Number.isFinite(obj.pitch)
-              ? obj.pitch
-              : DEFAULT_SETTINGS.pitch,
-          volume:
-            typeof obj.volume === 'number' && Number.isFinite(obj.volume)
-              ? obj.volume
-              : DEFAULT_SETTINGS.volume,
-          sleepMinutes:
-            typeof obj.sleepMinutes === 'number' && Number.isFinite(obj.sleepMinutes)
-              ? obj.sleepMinutes
-              : DEFAULT_SETTINGS.sleepMinutes,
-          prefetchAhead:
-            typeof obj.prefetchAhead === 'number' && Number.isFinite(obj.prefetchAhead)
-              ? obj.prefetchAhead
-              : DEFAULT_SETTINGS.prefetchAhead,
-        };
+        return sanitizeTtsSettings(obj, DEFAULT_SETTINGS);
       }
     }
   } catch {
@@ -92,7 +90,7 @@ export const useTtsStore = create<TtsState>((set, get) => ({
   sleepAt: null,
 
   updateSettings(patch) {
-    const next = { ...get().settings, ...patch };
+    const next = sanitizeTtsSettings({ ...get().settings, ...patch }, get().settings);
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
     } catch {

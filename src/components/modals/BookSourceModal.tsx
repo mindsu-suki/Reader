@@ -15,6 +15,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { useDialogFocusTrap } from '../../hooks/useDialogFocusTrap';
 import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { BookSource, RuleTestPreview, SourceHealthResult } from '../../types/reader';
@@ -44,6 +45,75 @@ function createEmptySource(): BookSource {
   };
 }
 
+const BOOK_SOURCE_COMPARE_KEYS: (keyof BookSource)[] = [
+  'id',
+  'name',
+  'host',
+  'group',
+  'enabled',
+  'searchUrl',
+  'searchMethod',
+  'searchParams',
+  'charset',
+  'bookNameRule',
+  'bookUrlRule',
+  'bookAuthorRule',
+  'chapterPageRule',
+  'chapterTitleRule',
+  'chapterUrlRule',
+  'chapterNextUrlRule',
+  'chapterNextKeywordRule',
+  'chapterNextKeyword',
+  'contentRule',
+  'contentNextUrlRule',
+  'contentNextKeywordRule',
+  'contentNextKeyword',
+  'contentFilterRegex',
+];
+
+export function bookSourceDraftsEqual(a: BookSource | null, b: BookSource | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return BOOK_SOURCE_COMPARE_KEYS.every((key) => a[key] === b[key]);
+}
+
+function isNonEmptyPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  return Object.keys(value).length > 0;
+}
+
+export function validateBookSourceImportJson(
+  raw: string,
+): { ok: true } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: '请先粘贴书源 JSON 内容' };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `书源 JSON 格式无效：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  if (Array.isArray(parsed)) {
+    if (parsed.length === 0) return { ok: false, error: '书源 JSON 数组不能为空' };
+    for (let i = 0; i < parsed.length; i++) {
+      if (!isNonEmptyPlainObject(parsed[i])) {
+        return { ok: false, error: `第 ${i + 1} 项不是有效的非空书源对象` };
+      }
+    }
+    return { ok: true };
+  }
+  if (isNonEmptyPlainObject(parsed)) return { ok: true };
+  return {
+    ok: false,
+    error: '书源 JSON 必须是非空书源对象（单个对象）或非空书源对象数组',
+  };
+}
+
 function validateSourceDraft(d: BookSource): string | null {
   if (!d.name.trim()) return '书源名称不能为空';
   try {
@@ -63,15 +133,17 @@ function validateSourceDraft(d: BookSource): string | null {
   } catch {
     return '搜索 URL 格式无效';
   }
-  if (d.contentFilterRegex.trim()) {
-    try {
-      const re = new RegExp(d.contentFilterRegex.trim());
-      if (re.test('')) return '正文广告过滤正则不能匹配空字符串';
-    } catch (e) {
-      return `正文广告过滤正则无效: ${e instanceof Error ? e.message : String(e)}`;
-    }
-  }
   return null;
+}
+
+let activeDraftGuard: { isDirty: () => boolean; discard: () => void } | null = null;
+
+export function hasUnsavedBookSourceDraft(): boolean {
+  return activeDraftGuard?.isDirty() ?? false;
+}
+
+export function discardUnsavedBookSourceDraft(): void {
+  activeDraftGuard?.discard();
 }
 
 export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
@@ -80,150 +152,268 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
     sources,
     setActiveModal,
     setSources,
-    resetSources,
     importSources,
     notify,
   } = useReaderStore();
 
   const [selectedId, setSelectedId] = useState<string | null>(sources[0]?.id ?? null);
   const [draft, setDraft] = useState<BookSource | null>(sources[0] ? { ...sources[0] } : null);
-  const [dirty, setDirty] = useState(false);
+  const [baseline, setBaseline] = useState<BookSource | null>(
+    sources[0] ? { ...sources[0] } : null,
+  );
+  const dirty = !bookSourceDraftsEqual(draft, baseline);
+
   const [healthMap, setHealthMap] = useState<Record<string, SourceHealthResult>>({});
   const [checkingHealth, setCheckingHealth] = useState(false);
 
   const [showImport, setShowImport] = useState(false);
   const [importJson, setImportJson] = useState('');
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
+
+  const [confirmResetPresets, setConfirmResetPresets] = useState(false);
+  const [resettingPresets, setResettingPresets] = useState(false);
+  const [pendingDiscard, setPendingDiscard] = useState<{
+    label: string;
+    action: () => void;
+  } | null>(null);
+
+  const [saving, setSaving] = useState(false);
+  const [regexError, setRegexError] = useState<string | null>(null);
+  const [regexChecking, setRegexChecking] = useState(false);
 
   // Built-in rule tester
   const [testUrl, setTestUrl] = useState('');
   const [testMode, setTestMode] = useState<'toc' | 'content'>('content');
   const [testing, setTesting] = useState(false);
   const [testPreview, setTestPreview] = useState<RuleTestPreview | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
   const testSeqRef = useRef(0);
+  const regexSeqRef = useRef(0);
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const discardDraftRef = useRef<() => void>(() => {});
+  const lastTestDraftIdRef = useRef<string | null>(draft?.id ?? null);
+
+  const dialogRef = useDialogFocusTrap<HTMLDivElement>(
+    !embedded && activeModal === 'sources',
+  );
+  const contentFilterRegex = draft?.contentFilterRegex ?? '';
+
+  const resetRuleTestState = () => {
+    testSeqRef.current += 1;
+    setTesting(false);
+    setTestPreview(null);
+    setTestError(null);
+  };
+
+  const applyCleanDraft = (next: BookSource | null) => {
+    setSelectedId(next?.id ?? null);
+    setDraft(next ? { ...next } : null);
+    setBaseline(next ? { ...next } : null);
+    dirtyRef.current = false;
+  };
+
+  const discardDraftEdits = () => {
+    const currentSources = useReaderStore.getState().sources;
+    const matched = selectedId
+      ? currentSources.find((s) => s.id === selectedId)
+      : undefined;
+    applyCleanDraft(matched ?? currentSources[0] ?? null);
+    resetRuleTestState();
+  };
+  discardDraftRef.current = discardDraftEdits;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      testSeqRef.current += 1;
+      regexSeqRef.current += 1;
     };
   }, []);
 
-  // Keep draft aligned with external updates (reset/import/sync) when user isn't editing
+  useEffect(() => {
+    const guard = {
+      isDirty: () => dirtyRef.current,
+      discard: () => discardDraftRef.current(),
+    };
+    activeDraftGuard = guard;
+    return () => {
+      if (activeDraftGuard === guard) activeDraftGuard = null;
+    };
+  }, []);
+
+  // Keep clean draft aligned with external updates (reset/import/sync)
   useEffect(() => {
     if (dirty) return;
     if (sources.length === 0) {
-      setSelectedId(null);
-      setDraft(null);
+      if (draft !== null || baseline !== null) applyCleanDraft(null);
       return;
     }
     const matched = selectedId ? sources.find((s) => s.id === selectedId) : undefined;
-    if (matched) {
-      setDraft({ ...matched });
-    } else {
-      setSelectedId(sources[0].id);
-      setDraft({ ...sources[0] });
+    const next = matched ?? sources[0];
+    if (
+      selectedId !== next.id ||
+      !bookSourceDraftsEqual(draft, next) ||
+      !bookSourceDraftsEqual(baseline, next)
+    ) {
+      applyCleanDraft(next);
     }
   }, [sources, selectedId, dirty]);
 
+  // Switching the edited source id (including external sync) invalidates rule test results
+  useEffect(() => {
+    const id = draft?.id ?? null;
+    if (lastTestDraftIdRef.current !== id) {
+      lastTestDraftIdRef.current = id;
+      resetRuleTestState();
+    }
+  }, [draft?.id]);
+
+  // Rust regex engine validation via IPC, debounced and sequence-guarded
+  useEffect(() => {
+    const seq = ++regexSeqRef.current;
+    if (!contentFilterRegex.trim()) {
+      setRegexError(null);
+      setRegexChecking(false);
+      return;
+    }
+    setRegexChecking(true);
+    const timer = setTimeout(() => {
+      void api
+        .validateRegexPattern(contentFilterRegex)
+        .then((err) => {
+          if (!mountedRef.current || seq !== regexSeqRef.current) return;
+          setRegexError(err);
+          setRegexChecking(false);
+        })
+        .catch((err) => {
+          if (!mountedRef.current || seq !== regexSeqRef.current) return;
+          setRegexError(String(err));
+          setRegexChecking(false);
+        });
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [contentFilterRegex]);
+
   if (!embedded && activeModal !== 'sources') return null;
 
-  const confirmDiscardIfDirty = (): boolean => {
-    if (!dirty) return true;
-    return window.confirm('当前书源有未保存修改，确定放弃修改吗？');
+  const requestDiscardIfDirty = (label: string, action: () => void) => {
+    if (!dirtyRef.current) {
+      action();
+      return;
+    }
+    setConfirmResetPresets(false);
+    setPendingDiscard({ label, action });
+  };
+
+  const handleRequestClose = () => {
+    requestDiscardIfDirty('关闭书源管理', () => setActiveModal(null));
   };
 
   const selectSource = (s: BookSource) => {
     if (s.id === selectedId) return;
-    if (!confirmDiscardIfDirty()) return;
-    testSeqRef.current += 1;
-    setTesting(false);
-    setSelectedId(s.id);
-    setDraft({ ...s });
-    setDirty(false);
-    setTestPreview(null);
+    requestDiscardIfDirty('切换书源', () => {
+      applyCleanDraft(s);
+      resetRuleTestState();
+    });
   };
 
   const handleSaveDraft = async () => {
-    if (!draft) return;
+    if (!draft || saving) return;
     const err = validateSourceDraft(draft);
     if (err) {
       notify(err, 'error');
       return;
     }
-    const cleanedDraft: BookSource = {
-      ...draft,
-      name: draft.name.trim(),
-      host: draft.host.trim().replace(/\/+$/, ''),
-      searchUrl: draft.searchUrl.trim(),
-      contentFilterRegex: draft.contentFilterRegex.trim(),
-    };
-    const exists = sources.some((s) => s.id === cleanedDraft.id);
-    const next = exists
-      ? sources.map((s) => (s.id === cleanedDraft.id ? cleanedDraft : s))
-      : [cleanedDraft, ...sources];
-    const ok = await setSources(next);
-    if (ok) {
-      setDraft(cleanedDraft);
-      setDirty(false);
-      notify(`已保存书源：${cleanedDraft.name}`, 'success');
+    setSaving(true);
+    try {
+      const regexErr = await api.validateRegexPattern(draft.contentFilterRegex);
+      if (!mountedRef.current) return;
+      if (regexErr) {
+        setRegexError(regexErr);
+        notify(`正文广告过滤正则无效: ${regexErr}`, 'error');
+        return;
+      }
+      setRegexError(null);
+      const cleanedDraft: BookSource = {
+        ...draft,
+        name: draft.name.trim(),
+        host: draft.host.trim().replace(/\/+$/, ''),
+        searchUrl: draft.searchUrl.trim(),
+        contentFilterRegex: draft.contentFilterRegex.trim(),
+      };
+      const exists = sources.some((s) => s.id === cleanedDraft.id);
+      const next = exists
+        ? sources.map((s) => (s.id === cleanedDraft.id ? cleanedDraft : s))
+        : [cleanedDraft, ...sources];
+      const ok = await setSources(next);
+      if (!mountedRef.current) return;
+      if (ok) {
+        applyCleanDraft(cleanedDraft);
+        notify(`已保存书源：${cleanedDraft.name}`, 'success');
+      }
+    } catch (saveErr) {
+      if (mountedRef.current) notify(`保存书源失败: ${String(saveErr)}`, 'error');
+    } finally {
+      if (mountedRef.current) setSaving(false);
     }
   };
 
   const handleDelete = async (id: string) => {
     const next = sources.filter((s) => s.id !== id);
     const ok = await setSources(next);
-    if (!ok) return;
+    if (!mountedRef.current || !ok) return;
     if (selectedId === id) {
-      testSeqRef.current += 1;
-      setTesting(false);
-      setDirty(false);
-      setTestPreview(null);
-      setSelectedId(next[0]?.id ?? null);
-      setDraft(next[0] ? { ...next[0] } : null);
+      applyCleanDraft(next[0] ?? null);
+      resetRuleTestState();
     }
     notify('已删除书源', 'info');
   };
 
   const handleNewSource = () => {
-    if (!confirmDiscardIfDirty()) return;
-    const fresh = createEmptySource();
-    testSeqRef.current += 1;
-    setTesting(false);
-    setSelectedId(fresh.id);
-    setDraft(fresh);
-    setDirty(true);
-    setTestPreview(null);
+    requestDiscardIfDirty('新建书源', () => {
+      applyCleanDraft(createEmptySource());
+      resetRuleTestState();
+    });
   };
 
   const handleDuplicate = () => {
     if (!draft) return;
-    if (!confirmDiscardIfDirty()) return;
-    const copy: BookSource = {
-      ...draft,
-      id: `custom-${Date.now()}`,
-      name: `${draft.name} (副本)`,
-      group: '自定义',
-    };
-    testSeqRef.current += 1;
-    setTesting(false);
-    setSelectedId(copy.id);
-    setDraft(copy);
-    setDirty(true);
-    setTestPreview(null);
+    requestDiscardIfDirty('复制书源', () => {
+      const copy: BookSource = {
+        ...draft,
+        id: `custom-${Date.now()}`,
+        name: `${draft.name} (副本)`,
+        group: '自定义',
+      };
+      applyCleanDraft(copy);
+      resetRuleTestState();
+    });
   };
 
-  const handleResetPresets = async () => {
-    if (!window.confirm('重置将恢复默认预设书源并清除所有自定义书源，确定继续吗？')) {
-      return;
+  const performResetPresets = async () => {
+    if (resettingPresets) return;
+    setResettingPresets(true);
+    try {
+      // Call IPC directly: store.resetSources swallows failures. Only touch draft after success.
+      const fresh = await api.resetPresetSources();
+      if (!mountedRef.current) return;
+      useReaderStore.setState({ sources: fresh });
+      applyCleanDraft(fresh[0] ?? null);
+      resetRuleTestState();
+      setConfirmResetPresets(false);
+      notify(`已恢复 ${fresh.length} 套预设书源`, 'success');
+    } catch (err) {
+      if (!mountedRef.current) return;
+      // Keep original draft and dirty flag untouched on failure
+      notify(`重置书源失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      if (mountedRef.current) setResettingPresets(false);
     }
-    await resetSources();
-    const latest = useReaderStore.getState().sources;
-    setDirty(false);
-    setTestPreview(null);
-    setSelectedId(latest[0]?.id ?? null);
-    setDraft(latest[0] ? { ...latest[0] } : null);
   };
 
   const handleHealthCheck = async () => {
@@ -247,22 +437,49 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
     }
   };
 
-  const handleImportSubmit = async () => {
-    if (!importJson.trim()) {
-      notify('请先粘贴书源 JSON 内容', 'error');
+  const runImport = async () => {
+    if (importing) return;
+    const check = validateBookSourceImportJson(importJson);
+    if (!check.ok) {
+      setImportError(check.error);
+      notify(check.error, 'error');
       return;
     }
+    setImporting(true);
+    setImportError(null);
     try {
       await importSources(importJson);
+      if (!mountedRef.current) return;
       const latest = useReaderStore.getState().sources;
       setShowImport(false);
       setImportJson('');
-      setDirty(false);
-      setSelectedId(latest[0]?.id ?? null);
-      setDraft(latest[0] ? { ...latest[0] } : null);
+      setImportError(null);
+      applyCleanDraft(latest[0] ?? null);
+      resetRuleTestState();
     } catch (err) {
-      notify(`导入失败: ${String(err)}`, 'error');
+      if (!mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setImportError(msg);
+      notify(`导入失败: ${msg}`, 'error');
+    } finally {
+      if (mountedRef.current) setImporting(false);
     }
+  };
+
+  const handleImportSubmit = () => {
+    const check = validateBookSourceImportJson(importJson);
+    if (!check.ok) {
+      setImportError(check.error);
+      notify(check.error, 'error');
+      return;
+    }
+    if (dirtyRef.current) {
+      requestDiscardIfDirty('导入并覆盖当前书源草稿', () => {
+        void runImport();
+      });
+      return;
+    }
+    void runImport();
   };
 
   const handleExportCopy = async () => {
@@ -278,6 +495,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
     if (!draft || testing) return;
     const rawUrl = testUrl.trim();
     if (!rawUrl) {
+      setTestError(null);
       setTestPreview({
         ok: false,
         title: '参数缺失',
@@ -294,6 +512,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
         throw new Error('仅支持 http:// 或 https:// 链接');
       }
     } catch {
+      setTestError(null);
       setTestPreview({
         ok: false,
         title: 'URL 格式无效',
@@ -308,6 +527,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
     const seq = ++testSeqRef.current;
     setTesting(true);
     setTestPreview(null);
+    setTestError(null);
     try {
       const rule = testMode === 'toc' ? draft.chapterTitleRule : draft.contentRule;
       const preview = await api.testBookSourceRule({
@@ -315,19 +535,13 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
         mode: testMode,
         rule,
         charset: draft.charset,
+        contentFilterRegex: draft.contentFilterRegex,
       });
       if (!mountedRef.current || seq !== testSeqRef.current) return;
       setTestPreview(preview);
     } catch (err) {
       if (!mountedRef.current || seq !== testSeqRef.current) return;
-      setTestPreview({
-        ok: false,
-        title: '测试异常',
-        itemsCount: 0,
-        sampleItems: [],
-        sampleText: '',
-        error: String(err),
-      });
+      setTestError(String(err instanceof Error ? err.message : err));
     } finally {
       if (mountedRef.current && seq === testSeqRef.current) {
         setTesting(false);
@@ -338,17 +552,21 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
   const updateDraftField = <K extends keyof BookSource>(key: K, val: BookSource[K]) => {
     if (!draft) return;
     setDraft({ ...draft, [key]: val });
-    setDirty(true);
   };
 
   const body = (
     <div
+      ref={embedded ? undefined : dialogRef}
+      tabIndex={embedded ? undefined : -1}
       onClick={(e) => e.stopPropagation()}
       className={
         embedded
           ? 'w-full h-full flex flex-col overflow-hidden text-xs'
           : 'w-full max-w-5xl h-full sm:h-[84vh] flex flex-col sm:rounded-lg border shadow-2xl overflow-hidden text-xs'
       }
+      role={embedded ? undefined : 'dialog'}
+      aria-modal={embedded ? undefined : true}
+      aria-label={embedded ? undefined : '书源管理'}
       style={{
         backgroundColor: 'var(--bg-elevated)',
         borderColor: 'var(--border-strong)',
@@ -399,7 +617,10 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
             <span>复制导出</span>
           </button>
           <button
-            onClick={() => void handleResetPresets()}
+            onClick={() => {
+              setPendingDiscard(null);
+              setConfirmResetPresets(true);
+            }}
             className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)] flex items-center gap-1"
             style={{ borderColor: 'var(--border-strong)' }}
             title="恢复默认笔趣阁等预设书源"
@@ -409,7 +630,9 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
           </button>
           {!embedded && (
             <button
-              onClick={() => setActiveModal(null)}
+              onClick={handleRequestClose}
+              aria-label="关闭"
+              title="关闭"
               className="p-1 rounded hover:bg-[var(--bg-hover)] ml-1"
             >
               <X className="w-4 h-4" />
@@ -417,6 +640,61 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
           )}
         </div>
       </div>
+
+      {pendingDiscard && (
+        <div className="px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2 shrink-0 bg-amber-500/15 border-amber-500/40">
+          <span>当前书源有未保存修改，{pendingDiscard.label}将放弃这些修改。</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const action = pendingDiscard.action;
+                setPendingDiscard(null);
+                discardDraftEdits();
+                action();
+              }}
+              className="px-2.5 py-1 rounded bg-red-500/25 text-red-200 hover:bg-red-500/40"
+            >
+              放弃修改并继续
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingDiscard(null)}
+              className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: 'var(--border-strong)' }}
+            >
+              继续编辑
+            </button>
+          </div>
+        </div>
+      )}
+
+      {confirmResetPresets && (
+        <div className="px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2 shrink-0 bg-amber-500/15 border-amber-500/40">
+          <span>
+            重置将恢复默认预设书源并清除所有自定义书源
+            {dirty ? '，并放弃当前未保存修改' : ''}。确定继续吗？
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={resettingPresets}
+              onClick={() => void performResetPresets()}
+              className="px-2.5 py-1 rounded bg-red-500/25 text-red-200 hover:bg-red-500/40 disabled:opacity-50"
+            >
+              {resettingPresets ? '重置中...' : '确认重置预设'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmResetPresets(false)}
+              className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: 'var(--border-strong)' }}
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Optional Import Panel */}
       {showImport && (
@@ -426,7 +704,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
         >
           <div className="flex items-center justify-between">
             <span className="font-medium">
-              粘贴书源 JSON（兼容原版 binbyu/Reader 的 misc/bs.json 或 v4 书源格式）
+              粘贴书源 JSON（支持原版 bs.json、Reader v4 书源 JSON 数组或单个书源对象，单个对象无需 []）
             </span>
             <button
               onClick={() => setShowImport(false)}
@@ -448,13 +726,26 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
               color: 'var(--fg-primary)',
             }}
           />
-          <button
-            onClick={() => void handleImportSubmit()}
-            className="px-3 py-1.5 rounded font-medium"
-            style={{ backgroundColor: 'var(--accent)', color: '#fff' }}
-          >
-            解析并合并书源
-          </button>
+          {importError && (
+            <div className="p-2 rounded border border-red-500/40 bg-red-500/10 text-red-300 text-[11px] whitespace-pre-wrap break-all">
+              {importError}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={handleImportSubmit}
+              disabled={importing}
+              className="px-3 py-1.5 rounded font-medium disabled:opacity-60"
+              style={{ backgroundColor: 'var(--accent)', color: '#fff' }}
+            >
+              {importing ? '导入中...' : '解析并合并书源'}
+            </button>
+            {dirty && (
+              <span className="text-[11px] text-amber-300">
+                当前有未保存修改，导入覆盖前会请求确认。
+              </span>
+            )}
+          </div>
         </div>
       )}
 
@@ -532,6 +823,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                     }}
                     className="opacity-0 group-hover:opacity-100 p-1 hover:text-red-400"
                     title="删除"
+                    aria-label={`删除书源 ${s.name}`}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -562,14 +854,27 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                     <span>启用该书源</span>
                   </label>
                 </div>
-                <button
-                  onClick={() => void handleSaveDraft()}
-                  className="px-3.5 py-1.5 rounded font-medium flex items-center gap-1.5 shrink-0"
-                  style={{ backgroundColor: 'var(--accent)', color: '#fff' }}
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  <span>保存书源</span>
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {dirty && (
+                    <button
+                      type="button"
+                      onClick={discardDraftEdits}
+                      className="px-3 py-1.5 rounded border hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: 'var(--border-strong)' }}
+                    >
+                      放弃未保存修改
+                    </button>
+                  )}
+                  <button
+                    onClick={() => void handleSaveDraft()}
+                    disabled={saving}
+                    className="px-3.5 py-1.5 rounded font-medium flex items-center gap-1.5 disabled:opacity-60"
+                    style={{ backgroundColor: 'var(--accent)', color: '#fff' }}
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{saving ? '保存中...' : '保存书源'}</span>
+                  </button>
+                </div>
               </div>
 
               {/* Basic fields */}
@@ -695,6 +1000,8 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                     value={draft.contentFilterRegex}
                     onChange={(v) => updateDraftField('contentFilterRegex', v)}
                     mono
+                    error={regexError}
+                    hint={regexChecking ? '正在用后端引擎校验正则...' : undefined}
                   />
                 </div>
               </div>
@@ -744,6 +1051,11 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                   </button>
                 </div>
 
+                {testError && (
+                  <div className="p-2.5 rounded border border-red-500/40 bg-red-500/10 text-red-300 font-mono text-[11px] whitespace-pre-wrap break-all">
+                    {testError}
+                  </div>
+                )}
                 {testPreview && (
                   <div
                     className="p-2.5 rounded border font-mono text-[11px] max-h-44 overflow-y-auto whitespace-pre-wrap"
@@ -753,7 +1065,9 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                     }}
                   >
                     <div className="font-semibold mb-1" style={{ color: testPreview.ok ? '#57965C' : '#E06C75' }}>
-                      {testPreview.ok ? `✓ ${testPreview.title}` : `✗ ${testPreview.error || '提取失败'}`}
+                      {testPreview.ok
+                        ? `✓ ${testPreview.title}`
+                        : `✗ ${testPreview.error || testPreview.title || '提取失败'}`}
                     </div>
                     {testPreview.sampleItems.length > 0 && (
                       <div>{testPreview.sampleItems.join('\n')}</div>
@@ -778,7 +1092,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
   return (
     <div
       className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-0 sm:p-4"
-      onClick={() => setActiveModal(null)}
+      onClick={handleRequestClose}
     >
       {body}
     </div>
@@ -790,7 +1104,9 @@ const Field: React.FC<{
   value: string;
   onChange: (v: string) => void;
   mono?: boolean;
-}> = ({ label, value, onChange, mono }) => (
+  error?: string | null;
+  hint?: string;
+}> = ({ label, value, onChange, mono, error, hint }) => (
   <label className="block space-y-1">
     <span className="text-[11px]" style={{ color: 'var(--fg-secondary)' }}>
       {label}
@@ -801,9 +1117,15 @@ const Field: React.FC<{
       className={`w-full px-2.5 py-1.5 rounded border outline-none ${mono ? 'font-mono' : ''}`}
       style={{
         backgroundColor: 'var(--bg-input)',
-        borderColor: 'var(--border-strong)',
+        borderColor: error ? '#E06C75' : 'var(--border-strong)',
         color: 'var(--fg-primary)',
       }}
     />
+    {hint && (
+      <div className="text-[10px]" style={{ color: 'var(--fg-muted)' }}>
+        {hint}
+      </div>
+    )}
+    {error && <div className="text-[10px] text-red-400">{error}</div>}
   </label>
 );

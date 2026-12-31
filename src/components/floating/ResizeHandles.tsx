@@ -12,18 +12,25 @@ const HANDLES: { dir: ResizeDir; className: string }[] = [
   { dir: 'SouthEast', className: 'bottom-0 right-0 w-2 h-2 cursor-nwse-resize' },
 ];
 
-/** Invisible 8-way resize edges placed under the toolbar (z-30 < z-40) so buttons stay clickable. */
-export const ResizeHandles: React.FC = () => (
+export const ResizeHandles: React.FC<{
+  onOpenContextMenu?: (pos: { x: number; y: number }) => void;
+}> = ({ onOpenContextMenu }) => (
   <>
     {HANDLES.map((h) => (
       <div
         key={h.dir}
+        data-resize-handle={h.dir}
         onMouseDown={(e) => {
           if (e.button === 0) {
             e.preventDefault();
             e.stopPropagation();
             void api.windowStartResize(h.dir);
           }
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenContextMenu?.({ x: e.clientX, y: e.clientY });
         }}
         className={`fixed z-30 ${h.className}`}
       />

@@ -12,6 +12,16 @@ export interface MobileSheetProps {
   children: React.ReactNode;
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => el.getClientRects().length > 0,
+  );
+}
+
 export const MobileSheet: React.FC<MobileSheetProps> = ({
   open,
   onClose,
@@ -23,10 +33,28 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
   children,
 }) => {
   const backdropPointerDownRef = useRef(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
     backdropPointerDownRef.current = false;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const focusFirst = () => {
+      const dialog = dialogRef.current;
+      if (!dialog || dialog.contains(document.activeElement)) return;
+      const focusables = getFocusableElements(dialog);
+      if (focusables.length > 0) {
+        focusables[0].focus();
+      } else {
+        dialog.focus();
+      }
+    };
+    focusFirst();
+    const raf = window.requestAnimationFrame(focusFirst);
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
@@ -34,8 +62,42 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('keydown', onKeyDown);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
   }, [open, onClose]);
+
+  const handleDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'Tab') return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const focusables = getFocusableElements(dialog);
+    if (focusables.length === 0) {
+      e.preventDefault();
+      dialog.focus();
+      return;
+    }
+    const active = document.activeElement as HTMLElement | null;
+    const idx = active ? focusables.indexOf(active) : -1;
+    if (idx === -1) {
+      e.preventDefault();
+      focusables[e.shiftKey ? focusables.length - 1 : 0].focus();
+      return;
+    }
+    if (e.shiftKey && idx === 0) {
+      e.preventDefault();
+      focusables[focusables.length - 1].focus();
+    } else if (!e.shiftKey && idx === focusables.length - 1) {
+      e.preventDefault();
+      focusables[0].focus();
+    }
+  };
 
   if (!open) return null;
 
@@ -54,13 +116,16 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
         }}
       />
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={title}
+        tabIndex={-1}
+        onKeyDown={handleDialogKeyDown}
         onPointerDown={() => {
           backdropPointerDownRef.current = false;
         }}
-        className={`relative w-full rounded-t-2xl border-t shadow-2xl flex flex-col overflow-hidden safe-pb ${maxHeightClass}`}
+        className={`relative w-full rounded-t-2xl border-t shadow-2xl flex flex-col overflow-hidden safe-pb outline-none ${maxHeightClass}`}
         style={{
           backgroundColor: surfaceBg,
           color: textColor,

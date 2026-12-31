@@ -264,3 +264,48 @@ export function measureCurrentColumnMetrics(
   range.detach?.();
   return { visibleChars, visibleLines: lineBands.length };
 }
+
+export interface NextChapterPrefetchGate {
+  isScrollMode: boolean;
+  loadingChapter: boolean;
+  loadingNext: boolean;
+  chapterError: string | null;
+  streamNextError: string | null;
+  hasNextChapter: boolean;
+  alreadyHasNext: boolean;
+  /** Chapter index whose layout produced totalPages; -1 before first measurement. */
+  measuredChapterIndex: number;
+  activeChapterIndex: number;
+  /** Chapter index of the currently rendered content, if known. */
+  renderedChapterIndex?: number | null;
+  totalPages: number;
+  pageIndex: number;
+}
+
+/**
+ * Prefetch only after layout measurement belongs to activeChapterIndex and the
+ * reader has reached the last 2 pages. Prevents page 1 of a new chapter from
+ * prefetching with the previous chapter's stale totalPages.
+ */
+export function shouldPrefetchNextChapter(gate: NextChapterPrefetchGate): boolean {
+  if (
+    gate.isScrollMode ||
+    gate.loadingChapter ||
+    gate.loadingNext ||
+    gate.chapterError
+  ) {
+    return false;
+  }
+  if (gate.measuredChapterIndex !== gate.activeChapterIndex) return false;
+  if (
+    gate.renderedChapterIndex !== undefined &&
+    gate.renderedChapterIndex !== null &&
+    gate.renderedChapterIndex !== gate.activeChapterIndex
+  ) {
+    return false;
+  }
+  if (!gate.hasNextChapter || gate.totalPages <= 0) return false;
+  if (gate.pageIndex < gate.totalPages - 2) return false;
+  if (gate.alreadyHasNext || gate.streamNextError) return false;
+  return true;
+}

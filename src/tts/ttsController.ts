@@ -9,12 +9,13 @@ import { buildSegments, type TtsSegment } from './splitter';
 import { ttsPrefetch, ttsSynthesize, type TtsParams } from './ttsApi';
 import { isTtsActive, useTtsStore } from './useTtsStore';
 
-type TtsCommand = 'play' | 'pause' | 'toggle' | 'next' | 'prev' | 'stop' | 'forward' | 'backward';
+export type TtsCommand = 'play' | 'pause' | 'toggle' | 'next' | 'prev' | 'stop' | 'forward' | 'backward';
+type PlayResult = { type: 'ended' } | { type: 'cancelled' } | { type: 'error'; message: string };
 
 declare global {
   interface Window {
     /** Called by the native Android notification / media buttons. */
-    __READER_TTS_COMMAND__?: (cmd: TtsCommand) => void;
+    __READER_TTS_COMMAND__?: (cmd: TtsCommand, seq?: number) => void;
   }
 }
 
@@ -52,9 +53,17 @@ function sig(p: TtsParams): string {
 class TtsController {
   private audio: HTMLAudioElement | null = null;
   private runId = 0;
+  /** Explicit pause requested by the user; only resume()/start() clears it. */
   private userPaused = false;
+  /** Pause caused by system focus/interruption or autoplay policy rejection. */
+  private externalPaused = false;
+  private pauseWaiter: (() => void) | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryResolve: (() => void) | null = null;
   private jumpTo: number | null = null;
   private cancelPlay: (() => void) | null = null;
+  private resumePlayback: (() => void) | null = null;
+  private lastNativeCmdSeq = 0;
   private inflight = new Map<string, Promise<void>>();
   private preloaded: PreloadedPlan | null = null;
   private plan: ChapterPlan | null = null;
@@ -66,7 +75,7 @@ class TtsController {
 
   constructor() {
     if (typeof window !== 'undefined') {
-      window.__READER_TTS_COMMAND__ = (cmd) => this.handleCommand(cmd);
+      window.__READER_TTS_COMMAND__ = (cmd, seq) => this.handleCommand(cmd, seq);
     }
 
     // Keep TTS consistent with reader store lifecycle (book deletion, auto-read mutual exclusion, manual chapter jump).
@@ -140,6 +149,7 @@ class TtsController {
     this.preloaded = null;
     const run = ++this.runId;
     this.userPaused = false;
+    this.externalPaused = false;
     this.playingBookId = bookId;
 
     const bookMeta = reader.books.find((b) => b.id === bookId);
@@ -165,6 +175,7 @@ class TtsController {
     });
     this.setupMediaSession();
     startAndroidTtsService(this.notificationTitle(''));
+    this.syncNotification(); // immediately mark native lastPlaying=false while still loading
     await this.loop(run, bookId, chapterIndex, opts.fromParagraph ?? 0);
   }
 
@@ -172,6 +183,7 @@ class TtsController {
     const st = useTtsStore.getState();
     if (st.status !== 'playing' && st.status !== 'loading') return;
     this.userPaused = true;
+    this.externalPaused = false;
     this.audio?.pause();
     st.set({ status: 'paused' });
     this.syncNotification();
@@ -182,14 +194,22 @@ class TtsController {
     const st = useTtsStore.getState();
     if (st.status !== 'paused') return;
     this.userPaused = false;
+    this.externalPaused = false;
     const a = this.audio;
-    const hasLoadedAudio = Boolean(a && a.src && !a.ended);
-    if (a && hasLoadedAudio && a.paused) {
-      void a.play().catch(() => undefined);
-    }
-    st.set({ status: hasLoadedAudio ? 'playing' : 'loading' });
+    const hasLoadedAudio = Boolean(a && a.src && !a.ended && !a.error);
+    st.set({ status: 'loading' });
     this.syncNotification();
     this.syncMediaSessionState();
+
+    if (hasLoadedAudio && this.resumePlayback && this.cancelPlay) {
+      // Reuse the live playBuffer/src (preserves position); startPlay handles rejections.
+      this.resumePlayback();
+      return;
+    }
+    // Either the loop is waiting/synthesizing for the current segment (wake it below),
+    // or the current playBuffer lost its src and must restart the same segment.
+    if (this.cancelPlay) this.cancelPlay();
+    this.wakePauseWaiter();
   }
 
   toggle(): void {
@@ -203,6 +223,7 @@ class TtsController {
     this.clearSleepTimer();
     this.runId++;
     this.userPaused = false;
+    this.externalPaused = false;
     this.preloaded = null;
     this.plan = null;
     this.playingBookId = null;
@@ -227,7 +248,8 @@ class TtsController {
   skipSegments(delta: number): void {
     const st = useTtsStore.getState();
     if (!this.plan || this.plan.segments.length === 0) return;
-    const target = Math.min(Math.max(st.segmentIndex + delta, 0), this.plan.segments.length - 1);
+    const base = this.jumpTo !== null ? this.jumpTo : st.segmentIndex;
+    const target = Math.min(Math.max(base + delta, 0), this.plan.segments.length - 1);
     this.jumpTo = target;
     this.cancelPlay?.();
   }
@@ -306,20 +328,31 @@ class TtsController {
 
       let i = 0;
       while (i < plan.segments.length && alive()) {
+        if (this.jumpTo !== null) {
+          i = this.clampSegmentIndex(this.jumpTo, plan.segments.length);
+          this.jumpTo = null;
+        }
         const seg = plan.segments[i];
         const params = this.params();
         this.prefetchAhead(plan, i, params);
         this.maybePreloadNext(bookId, plan, i, params);
 
+        const paused = this.userPaused || this.externalPaused;
         useTtsStore.getState().set({
           segmentIndex: i,
           paragraphIndex: seg.paraIndex,
-          status: this.userPaused ? 'paused' : 'loading',
+          status: paused ? 'paused' : 'loading',
         });
+        this.syncNotification();
+        this.syncMediaSessionState();
+
+        if (!(await this.waitWhilePaused(run))) return;
+        if (this.jumpTo !== null) continue;
 
         let audio: ArrayBuffer;
         try {
-          await this.inflight.get(this.key(plan.chapterIndex, i, params));
+          // Do NOT await this.inflight here: background prefetch promises must not
+          // serialize foreground playback (Rust dedups by key with separate FG/BG pools).
           audio = await ttsSynthesize(seg.text, params);
         } catch (e) {
           if (!alive()) return;
@@ -328,34 +361,46 @@ class TtsController {
             this.fail(run, `语音合成失败：${String(e)}`);
             return;
           }
-          await new Promise((r) => setTimeout(r, 800 * failures));
+          await this.waitRetry(800 * failures);
           continue; // retry same segment
         }
         if (!alive()) return;
-        failures = 0;
 
-        if (this.jumpTo !== null) {
-          i = Math.min(Math.max(this.jumpTo, 0), plan.segments.length - 1);
-          this.jumpTo = null;
-          continue;
-        }
+        if (this.jumpTo !== null) continue;
+        if (!(await this.waitWhilePaused(run))) return;
+        if (this.jumpTo !== null) continue;
 
-        if (!this.userPaused) useTtsStore.getState().set({ status: 'playing' });
-        await this.playBuffer(audio, run);
+        const result = await this.playBuffer(audio, run);
         if (!alive()) return;
 
         if (this.jumpTo !== null) {
-          i = Math.min(Math.max(this.jumpTo, 0), plan.segments.length - 1);
+          i = this.clampSegmentIndex(this.jumpTo, plan.segments.length);
           this.jumpTo = null;
           continue;
         }
-        i++;
+        // Only a real ended event may advance to the next segment.
+        if (result.type === 'ended') {
+          failures = 0;
+          i++;
+          const { sleepAt } = useTtsStore.getState();
+          if (sleepAt !== null && Date.now() >= sleepAt) {
+            this.stop({ clearSleepMinutes: true });
+            return;
+          }
+          continue;
+        }
+        if (result.type === 'cancelled') {
+          // Pause/skip/settings/halt cancellation: stay on segment i unless jumpTo handled above.
+          continue;
+        }
 
-        const { sleepAt } = useTtsStore.getState();
-        if (sleepAt !== null && Date.now() >= sleepAt) {
-          this.stop({ clearSleepMinutes: true });
+        // Audio decode/play error: retry the SAME segment and fail explicitly at the threshold.
+        failures++;
+        if (failures >= MAX_CONSECUTIVE_FAILURES) {
+          this.fail(run, result.message || '音频解码/播放失败');
           return;
         }
+        await this.waitRetry(800 * failures);
       }
       if (!alive()) return;
 
@@ -423,6 +468,48 @@ class TtsController {
     } catch {
       return null;
     }
+  }
+
+  private clampSegmentIndex(index: number, count: number): number {
+    return Math.min(Math.max(index, 0), Math.max(0, count - 1));
+  }
+
+  private wakePauseWaiter(): void {
+    const wake = this.pauseWaiter;
+    if (wake) wake();
+  }
+
+  private async waitWhilePaused(run: number): Promise<boolean> {
+    while ((this.userPaused || this.externalPaused) && run === this.runId) {
+      if (useTtsStore.getState().status !== 'paused') {
+        useTtsStore.getState().set({ status: 'paused' });
+        this.syncNotification();
+        this.syncMediaSessionState();
+      }
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          if (this.pauseWaiter === done) this.pauseWaiter = null;
+          resolve();
+        };
+        this.pauseWaiter = done;
+      });
+    }
+    return run === this.runId;
+  }
+
+  private waitRetry(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        if (this.retryTimer !== null) {
+          clearTimeout(this.retryTimer);
+          this.retryTimer = null;
+        }
+        if (this.retryResolve === done) this.retryResolve = null;
+        resolve();
+      };
+      this.retryResolve = done;
+      this.retryTimer = setTimeout(done, ms);
+    });
   }
 
   private key(chapterIndex: number, segIndex: number, p: TtsParams): string {
@@ -541,74 +628,148 @@ class TtsController {
     return this.audio;
   }
 
-  private playBuffer(buf: ArrayBuffer, run: number): Promise<void> {
+  private playBuffer(buf: ArrayBuffer, run: number): Promise<PlayResult> {
     const audio = this.ensureAudio();
     const url = URL.createObjectURL(new Blob([buf], { type: 'audio/mpeg' }));
-    return new Promise<void>((resolve) => {
+    return new Promise<PlayResult>((resolve) => {
       let settled = false;
+      let playAttempt = 0;
       let myCancel: (() => void) | null = null;
 
-      const onExternalPause = () => {
-        // Sync UI/notification if WebView internally pauses audio (e.g. phone call / focus loss).
-        if (settled || run !== this.runId || this.userPaused || audio.ended) return;
-        this.userPaused = true;
-        useTtsStore.getState().set({ status: 'paused' });
+      const setPlaybackStatus = (status: 'playing' | 'paused') => {
+        if (useTtsStore.getState().status === status) return;
+        useTtsStore.getState().set({ status });
         this.syncNotification();
         this.syncMediaSessionState();
       };
 
-      const done = (clearSrc = false) => {
+      const onExternalPause = () => {
+        // Ignore internal/user pauses, ended pauses, and stale queued pause events that
+        // arrive AFTER resume() when audio.paused is already false again (BUG-004).
+        if (settled || run !== this.runId || this.userPaused || audio.ended || !audio.paused) return;
+        this.externalPaused = true;
+        setPlaybackStatus('paused');
+      };
+
+      const onPlayEvent = () => {
+        // System focus regain may auto-resume <audio> while UI is externally paused.
+        if (settled || run !== this.runId || audio.ended) return;
+        if (this.userPaused) {
+          if (!audio.paused) audio.pause();
+          return;
+        }
+        this.externalPaused = false;
+        setPlaybackStatus('playing');
+      };
+
+      const finish = (result: PlayResult, clearSrc = false) => {
         if (settled) return;
         settled = true;
         audio.removeEventListener('ended', onEnded);
         audio.removeEventListener('error', onError);
         audio.removeEventListener('pause', onExternalPause);
-        if (this.cancelPlay === myCancel) {
-          this.cancelPlay = null;
-        }
-        if (clearSrc) {
-          audio.removeAttribute('src');
-        }
+        audio.removeEventListener('play', onPlayEvent);
+        audio.removeEventListener('playing', onPlayEvent);
+        if (this.cancelPlay === myCancel) this.cancelPlay = null;
+        if (this.resumePlayback === startPlay) this.resumePlayback = null;
+        if (clearSrc) audio.removeAttribute('src');
         URL.revokeObjectURL(url);
-        resolve();
+        resolve(result);
       };
 
-      const onEnded = () => done(false);
-      const onError = () => done(true);
+      const onEnded = () => finish({ type: 'ended' }, false);
+      const onError = () => {
+        const code = audio.error?.code;
+        finish(
+          {
+            type: 'error',
+            message: code ? `音频解码/播放失败（MediaError ${code}）` : '音频解码/播放失败',
+          },
+          true,
+        );
+      };
+
+      const handlePlayError = (err: unknown) => {
+        if (settled || run !== this.runId) return;
+        const name = (err as { name?: unknown } | null)?.name;
+        if (name === 'NotAllowedError') {
+          // Autoplay policy / missing gesture: stay on current segment, wait for user resume.
+          this.externalPaused = true;
+          setPlaybackStatus('paused');
+          return;
+        }
+        if (name === 'AbortError') {
+          // Pause or internal interruption, NEVER a completed segment.
+          if (!this.userPaused && audio.paused) this.externalPaused = true;
+          if (this.userPaused || this.externalPaused || audio.paused) setPlaybackStatus('paused');
+          return;
+        }
+        finish(
+          {
+            type: 'error',
+            message: `音频播放失败：${String((err as Error | null)?.message || err)}`,
+          },
+          true,
+        );
+      };
+
+      const startPlay = () => {
+        if (settled || run !== this.runId || this.userPaused) return;
+        const attempt = ++playAttempt;
+        let p: Promise<void>;
+        try {
+          p = audio.play();
+        } catch (err) {
+          handlePlayError(err);
+          return;
+        }
+        // Mark playback attempt as playing once audio.paused flips (or when play() resolves),
+        // but always roll back on rejection and keep playBuffer open for user resume.
+        if (!audio.paused) setPlaybackStatus('playing');
+        Promise.resolve(p).then(
+          () => {
+            if (settled || attempt !== playAttempt || run !== this.runId || this.userPaused) return;
+            this.externalPaused = false;
+            setPlaybackStatus('playing');
+          },
+          (err: unknown) => {
+            if (attempt !== playAttempt) return;
+            handlePlayError(err);
+          },
+        );
+      };
 
       myCancel = () => {
-        // Mark settled before pausing so onExternalPause & AbortError from pending play() are ignored.
+        // Mark settled and remove listeners BEFORE pause() so internal pause/AbortError never leak.
+        finish({ type: 'cancelled' }, true);
         audio.pause();
-        done(true);
       };
 
       audio.addEventListener('ended', onEnded);
       audio.addEventListener('error', onError);
       audio.addEventListener('pause', onExternalPause);
+      audio.addEventListener('play', onPlayEvent);
+      audio.addEventListener('playing', onPlayEvent);
       this.cancelPlay = myCancel;
+      this.resumePlayback = startPlay;
       audio.src = url;
 
-      if (!this.userPaused) {
-        audio.play().catch((err: unknown) => {
-          // Ignore stale rejections (e.g. AbortError from skipSegments/stop or old runId).
-          if (settled || run !== this.runId) return;
-          if (err instanceof DOMException && err.name === 'NotAllowedError') {
-            this.userPaused = true;
-            useTtsStore.getState().set({ status: 'paused' });
-            this.syncNotification();
-            this.syncMediaSessionState();
-          } else {
-            done(true);
-          }
-        });
-      }
+      if (!this.userPaused && !this.externalPaused) startPlay();
     });
   }
 
-  /** Stop current audio and unblock any pending playBuffer. */
+  /** Stop current audio and unblock any pending playBuffer / pause wait. */
   private halt(): void {
     this.cancelPlay?.();
     this.cancelPlay = null;
+    this.resumePlayback = null;
+    this.wakePauseWaiter();
+    if (this.retryResolve) this.retryResolve();
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.retryResolve = null;
     if (this.audio) {
       this.audio.pause();
       this.audio.removeAttribute('src');
@@ -623,6 +784,8 @@ class TtsController {
     this.clearSleepTimer();
     this.preloaded = null;
     this.plan = null;
+    this.userPaused = false;
+    this.externalPaused = false;
     useTtsStore.getState().set({ status: 'error', error: message, sleepAt: null });
     stopAndroidTtsService();
     this.clearMediaSession();
@@ -638,11 +801,15 @@ class TtsController {
     const { status } = useTtsStore.getState();
     updateAndroidTtsService(
       this.notificationTitle(this.plan?.title ?? ''),
-      status === 'playing' || status === 'loading',
+      status === 'playing',
     );
   }
 
-  private handleCommand(cmd: TtsCommand): void {
+  handleCommand(cmd: TtsCommand, seq?: number): void {
+    if (typeof seq === 'number') {
+      if (seq <= this.lastNativeCmdSeq) return;
+      this.lastNativeCmdSeq = seq;
+    }
     switch (cmd) {
       case 'play':
         this.resume();
@@ -704,7 +871,7 @@ class TtsController {
   private syncMediaSessionState(): void {
     if (!('mediaSession' in navigator)) return;
     const { status } = useTtsStore.getState();
-    navigator.mediaSession.playbackState = status === 'paused' ? 'paused' : 'playing';
+    navigator.mediaSession.playbackState = status === 'playing' ? 'playing' : 'paused';
   }
 
   private clearMediaSession(): void {

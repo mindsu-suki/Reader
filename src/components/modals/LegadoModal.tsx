@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { BookPlus, Loader2, RefreshCw, Wifi, X } from 'lucide-react';
+import { useDialogFocusTrap } from '../../hooks/useDialogFocusTrap';
 import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { LegadoShelfItem } from '../../types/reader';
 
-function normalizeLegadoUrl(raw: string): { url?: string; error?: string } {
-  const trimmed = raw.trim().replace(/\/+$/, '');
+export function normalizeLegadoUrl(raw: string): { url?: string; error?: string } {
+  const trimmed = raw.trim();
   if (!trimmed) return { error: '请输入 Legado Web 服务地址' };
   const candidate = trimmed.includes('://') ? trimmed : `http://${trimmed}`;
   try {
@@ -14,9 +15,10 @@ function normalizeLegadoUrl(raw: string): { url?: string; error?: string } {
       return { error: `不支持的协议 ${parsed.protocol}，仅支持 http:// 或 https://` };
     }
     if (!parsed.hostname) return { error: '服务地址缺少主机名' };
-    return { url: parsed.toString().replace(/\/+$/, '') };
+    const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+    return { url: `${parsed.origin}${normalizedPath}` };
   } catch {
-    return { error: '服务地址格式无效，例如 http://192.168.1.100:1122' };
+    return { error: '服务地址缺少主机名或格式无效，例如 http://192.168.1.100:1122' };
   }
 }
 
@@ -39,6 +41,10 @@ export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false
 
   const fetchSeqRef = useRef(0);
   const addingRef = useRef<Set<string>>(new Set());
+
+  const dialogRef = useDialogFocusTrap<HTMLDivElement>(
+    !embedded && activeModal === 'legado',
+  );
 
   useEffect(() => {
     setServerUrl(settings.legadoServerUrl);
@@ -103,12 +109,17 @@ export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false
 
   const body = (
     <div
+      ref={embedded ? undefined : dialogRef}
+      tabIndex={embedded ? undefined : -1}
       onClick={(e) => e.stopPropagation()}
       className={
         embedded
           ? 'w-full h-full flex flex-col overflow-hidden text-xs'
           : 'w-full max-w-xl h-full sm:h-auto sm:max-h-[80vh] flex flex-col sm:rounded-lg border shadow-2xl overflow-hidden text-xs'
       }
+      role={embedded ? undefined : 'dialog'}
+      aria-modal={embedded ? undefined : true}
+      aria-label={embedded ? undefined : '局域网 Legado 同步'}
       style={{
         backgroundColor: 'var(--bg-elevated)',
         borderColor: 'var(--border-strong)',
@@ -126,6 +137,8 @@ export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false
           </div>
           <button
             onClick={() => setActiveModal(null)}
+            aria-label="关闭"
+            title="关闭"
             className="p-1 rounded hover:bg-[var(--bg-hover)]"
           >
             <X className="w-4 h-4" />

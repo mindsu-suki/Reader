@@ -27,6 +27,42 @@ import { useReaderStore } from './store/useReaderStore';
 import { AppSettings, BookMeta, BookSource } from './types/reader';
 import { matchesHotkey } from './utils/hotkeys';
 
+export class ReaderErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { error: string | null }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(err: Error) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="h-full w-full flex flex-col items-center justify-center gap-3 p-4 text-xs text-center">
+          <div className="font-semibold text-sm">阅读器渲染异常</div>
+          <div className="max-w-md break-words" style={{ color: 'var(--fg-secondary)' }}>
+            {this.state.error}
+          </div>
+          <button
+            type="button"
+            onClick={() => this.setState({ error: null })}
+            className="px-3 py-1.5 rounded font-medium"
+            style={{ backgroundColor: 'var(--accent)', color: '#fff' }}
+          >
+            重试
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export const App: React.FC = () => {
   const {
     settings,
@@ -154,11 +190,11 @@ export const App: React.FC = () => {
           setCtxPos(null);
           return;
         }
-        if (inInput) {
-          return;
-        }
         if (useReaderStore.getState().activeModal) {
           setActiveModal(null);
+          return;
+        }
+        if (inInput) {
           return;
         }
         useReaderStore.getState().flushPendingProgress();
@@ -196,7 +232,9 @@ export const App: React.FC = () => {
         }
         if (matchesHotkey(e, s.prevChapterHotkey)) {
           e.preventDefault();
-          void loadChapter(curIdx - 1);
+          if (state.chapters.length > 0 && curIdx > 0) {
+            void loadChapter(curIdx - 1);
+          }
           return;
         }
         if (matchesHotkey(e, s.nextChapterHotkey)) {
@@ -246,7 +284,7 @@ export const App: React.FC = () => {
         if (activeBook) void createBookmark(activeBook.scrollRatio);
       } else if (e.ctrlKey && !e.altKey && (e.key === '=' || e.key === '+')) {
         e.preventDefault();
-        void updateSettings({ fontSize: Math.min(24, s.fontSize + 0.5) });
+        void updateSettings({ fontSize: Math.min(28, s.fontSize + 0.5) });
       } else if (e.ctrlKey && !e.altKey && e.key === '-') {
         e.preventDefault();
         void updateSettings({ fontSize: Math.max(10, s.fontSize - 0.5) });
@@ -313,7 +351,7 @@ export const App: React.FC = () => {
         backgroundColor: isMobile && settings.bgOpacity < 0.1 ? settings.bgColor : undefined,
       }}
     >
-      {!isMobile && <ResizeHandles />}
+      {!isMobile && <ResizeHandles onOpenContextMenu={(pos) => setCtxPos(pos)} />}
       {!isMobile && toolbarVisible && !activeModal && (
         <HoverToolbar onHideToolbar={() => setToolbarVisible(false)} />
       )}
@@ -352,11 +390,13 @@ export const App: React.FC = () => {
       )}
 
       <div className="flex-1 min-h-0 relative overflow-hidden">
-        <FloatingReader
-          onOpenContextMenu={setCtxPos}
-          actionsRef={readerActionsRef}
-          onToggleMobileHud={() => setMobileHudVisible((v) => !v)}
-        />
+        <ReaderErrorBoundary>
+          <FloatingReader
+            onOpenContextMenu={setCtxPos}
+            actionsRef={readerActionsRef}
+            onToggleMobileHud={() => setMobileHudVisible((v) => !v)}
+          />
+        </ReaderErrorBoundary>
       </div>
 
       {isMobile && mobileHudVisible && !activeModal && (

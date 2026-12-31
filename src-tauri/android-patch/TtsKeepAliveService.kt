@@ -10,8 +10,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
@@ -26,47 +24,24 @@ import androidx.core.content.ContextCompat
  * Responsibilities:
  *  - Keep the process alive and hold a rolling PARTIAL_WAKE_LOCK *only while actively playing*.
  *  - Expose play/pause/prev/next/stop controls via BroadcastReceiver PendingIntents.
- *  - Pause automatically on headphone/Bluetooth unplug (ACTION_AUDIO_BECOMING_NOISY) and phone calls / audio focus loss.
+ *  - Pause automatically on headphone/Bluetooth unplug (ACTION_AUDIO_BECOMING_NOISY).
  *  - Clean up cleanly on swipe-away (onTaskRemoved) or notification dismissal (deleteIntent).
+ *
+ * Audio focus is owned exclusively by the WebView <audio> (Chromium AudioFocusDelegate / MediaSession).
+ * This Service intentionally never requests or abandons audio focus, avoiding focus fights with Chromium
+ * that otherwise pause playback immediately or fight every resume.
  */
 class TtsKeepAliveService : Service() {
   private val mainHandler = Handler(Looper.getMainLooper())
   private var wakeLock: PowerManager.WakeLock? = null
-  private var audioManager: AudioManager? = null
-  private var focusRequest: AudioFocusRequest? = null
-  private var hasAudioFocus: Boolean = false
-  private var pausedByTransientFocus: Boolean = false
   private var noisyRegistered: Boolean = false
+  private var stopSelfDispatched: Boolean = false
+  @Volatile private var serviceDestroyed: Boolean = false
 
   private val noisyReceiver = object : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
       if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && TtsState.lastPlaying) {
-        pausedByTransientFocus = false
         TtsState.dispatch("pause")
-      }
-    }
-  }
-
-  private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-    when (change) {
-      AudioManager.AUDIOFOCUS_LOSS -> {
-        hasAudioFocus = false
-        pausedByTransientFocus = false
-        if (TtsState.lastPlaying) TtsState.dispatch("pause")
-      }
-      AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-      AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-        if (TtsState.lastPlaying) {
-          pausedByTransientFocus = true
-          TtsState.dispatch("pause")
-        }
-      }
-      AudioManager.AUDIOFOCUS_GAIN -> {
-        hasAudioFocus = true
-        if (pausedByTransientFocus && TtsState.active) {
-          pausedByTransientFocus = false
-          TtsState.dispatch("play")
-        }
       }
     }
   }
@@ -75,7 +50,6 @@ class TtsKeepAliveService : Service() {
 
   override fun onCreate() {
     super.onCreate()
-    audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     try {
       ContextCompat.registerReceiver(
         this,
@@ -111,6 +85,7 @@ class TtsKeepAliveService : Service() {
       return START_NOT_STICKY
     }
 
+    stopSelfDispatched = false
     TtsState.attachService(this)
     syncPowerAndFocus(playing)
     return START_NOT_STICKY
@@ -119,6 +94,7 @@ class TtsKeepAliveService : Service() {
   /** Called directly from ReaderTtsBridge/MainActivity in-process (never calls startForegroundService). */
   fun refreshFromState(title: String, playing: Boolean) {
     mainHandler.post {
+      if (serviceDestroyed) return@post
       if (!TtsState.active) {
         stopGracefully()
         return@post
@@ -134,10 +110,21 @@ class TtsKeepAliveService : Service() {
   }
 
   fun stopGracefully() {
+    if (serviceDestroyed) return
+    TtsState.serviceStopping = true
     mainHandler.post {
-      abandonAudioFocus()
+      if (serviceDestroyed) return@post
+      // Abort only if stopSelf() has not already been sent to AMS for this instance.
+      // Once stopSelf() is sent, serviceStopping stays true until onDestroy() or a fresh
+      // startForegroundService()/onStartCommand re-attaches, so start() cannot take the
+      // refresh-only fast path on a service that AMS is still going to destroy.
+      if (TtsState.active && !stopSelfDispatched) {
+        TtsState.serviceStopping = false
+        return@post
+      }
       releaseWakeLock()
       stopForegroundCompat()
+      stopSelfDispatched = true
       stopSelf()
     }
   }
@@ -146,7 +133,6 @@ class TtsKeepAliveService : Service() {
     TtsState.dispatch("stop")
     TtsState.active = false
     TtsState.lastPlaying = false
-    abandonAudioFocus()
     releaseWakeLock()
     stopForegroundCompat()
     stopSelf()
@@ -154,6 +140,7 @@ class TtsKeepAliveService : Service() {
   }
 
   override fun onDestroy() {
+    serviceDestroyed = true
     if (noisyRegistered) {
       try {
         unregisterReceiver(noisyReceiver)
@@ -161,23 +148,33 @@ class TtsKeepAliveService : Service() {
       }
       noisyRegistered = false
     }
-    abandonAudioFocus()
     releaseWakeLock()
     TtsState.detachService(this)
     super.onDestroy()
+    if (TtsState.active) {
+      // AMS may destroy this instance after a newer session became active (e.g. a stale stopSelf()
+      // whose onStartCommand ran before onDestroy). Relaunch FGS so playback is never left without
+      // a foreground service / WakeLock.
+      val intent = Intent(this, TtsKeepAliveService::class.java).apply {
+        action = ACTION_START
+        putExtra(EXTRA_TITLE, TtsState.lastTitle)
+        putExtra(EXTRA_PLAYING, TtsState.lastPlaying)
+      }
+      TtsState.startPending = true
+      try {
+        ContextCompat.startForegroundService(this, intent)
+      } catch (_: Exception) {
+        TtsState.startPending = false
+      }
+    }
   }
 
   private fun syncPowerAndFocus(playing: Boolean) {
     if (playing) {
-      pausedByTransientFocus = false
       acquireWakeLock()
-      requestAudioFocus()
     } else {
       // Never hold CPU wake lock while paused (prevents overnight battery drain).
       releaseWakeLock()
-      if (!pausedByTransientFocus) {
-        abandonAudioFocus()
-      }
     }
   }
 
@@ -200,48 +197,6 @@ class TtsKeepAliveService : Service() {
     } catch (_: Exception) {
     }
     wakeLock = null
-  }
-
-  private fun requestAudioFocus() {
-    if (hasAudioFocus) return
-    val am = audioManager ?: return
-    val granted = if (Build.VERSION.SDK_INT >= 26) {
-      val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-        .setAudioAttributes(
-          AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build(),
-        )
-        .setOnAudioFocusChangeListener(focusListener, mainHandler)
-        .build()
-      focusRequest = req
-      am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-    } else {
-      @Suppress("DEPRECATION")
-      am.requestAudioFocus(
-        focusListener,
-        AudioManager.STREAM_MUSIC,
-        AudioManager.AUDIOFOCUS_GAIN,
-      ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-    }
-    hasAudioFocus = granted
-  }
-
-  private fun abandonAudioFocus() {
-    val am = audioManager ?: return
-    try {
-      if (Build.VERSION.SDK_INT >= 26) {
-        focusRequest?.let { am.abandonAudioFocusRequest(it) }
-      } else {
-        @Suppress("DEPRECATION")
-        am.abandonAudioFocus(focusListener)
-      }
-    } catch (_: Exception) {
-    }
-    focusRequest = null
-    hasAudioFocus = false
-    pausedByTransientFocus = false
   }
 
   private fun stopForegroundCompat() {

@@ -9,7 +9,11 @@ import {
   Settings,
   Wifi,
 } from 'lucide-react';
-import { BookSourceModal } from './components/modals/BookSourceModal';
+import {
+  BookSourceModal,
+  discardUnsavedBookSourceDraft,
+  hasUnsavedBookSourceDraft,
+} from './components/modals/BookSourceModal';
 import { LegadoModal } from './components/modals/LegadoModal';
 import { OnlineSearchModal } from './components/modals/OnlineSearchModal';
 import { SettingsModal } from './components/modals/SettingsModal';
@@ -51,11 +55,19 @@ class PanelErrorBoundary extends React.Component<
     if (this.state.error) {
       return (
         <div
-          className="w-screen h-screen p-6 text-xs font-mono space-y-2"
-          style={{ backgroundColor: '#1E1F22', color: '#E06C75' }}
+          className="h-full w-full p-6 text-xs font-mono space-y-3 overflow-auto"
+          style={{ backgroundColor: 'var(--bg-elevated)', color: '#E06C75' }}
         >
-          <div className="font-semibold text-sm">Panel Render Error</div>
+          <div className="font-semibold text-sm">当前面板渲染异常</div>
           <pre className="whitespace-pre-wrap">{this.state.error}</pre>
+          <button
+            type="button"
+            onClick={() => this.setState({ error: null })}
+            className="px-3 py-1.5 rounded border font-sans"
+            style={{ borderColor: 'var(--border-strong)', color: 'var(--fg-primary)' }}
+          >
+            重试当前面板
+          </button>
         </div>
       );
     }
@@ -66,7 +78,26 @@ class PanelErrorBoundary extends React.Component<
 export const PanelApp: React.FC<{ initialTab: string | null }> = ({ initialTab }) => {
   const { init, toast, activeModal, setActiveModal } = useReaderStore();
   const [tab, setTab] = useState<PanelTab>(() => normalizeTab(initialTab));
+  const [pendingTab, setPendingTab] = useState<PanelTab | null>(null);
   const [focusNonce, setFocusNonce] = useState(0);
+
+  const applyTabChange = (next: PanelTab) => {
+    setTab(next);
+    if (next === 'toc') setFocusNonce((n) => n + 1);
+  };
+
+  const requestTabChange = (next: PanelTab) => {
+    if (next === tab) {
+      setPendingTab(null);
+      return;
+    }
+    if (tab === 'sources' && hasUnsavedBookSourceDraft()) {
+      setPendingTab(next);
+      return;
+    }
+    setPendingTab(null);
+    applyTabChange(next);
+  };
 
   useEffect(() => {
     void init(false);
@@ -74,6 +105,7 @@ export const PanelApp: React.FC<{ initialTab: string | null }> = ({ initialTab }
 
   useEffect(() => {
     if (activeModal) {
+      setPendingTab(null);
       setTab(activeModal);
       setActiveModal(null);
     }
@@ -94,6 +126,7 @@ export const PanelApp: React.FC<{ initialTab: string | null }> = ({ initialTab }
     void api.consumePendingPanelTab().then((pending) => {
       if (!cancelled && pending) {
         const next = normalizeTab(pending);
+        setPendingTab(null);
         setTab(next);
         if (next === 'toc') setFocusNonce((n) => n + 1);
       }
@@ -101,6 +134,7 @@ export const PanelApp: React.FC<{ initialTab: string | null }> = ({ initialTab }
 
     sub<string>('panel:switch-tab', (e) => {
       const next = normalizeTab(e.payload);
+      setPendingTab(null);
       setTab(next);
       const st = useReaderStore.getState();
       if (!st.initialized) {
@@ -139,46 +173,73 @@ export const PanelApp: React.FC<{ initialTab: string | null }> = ({ initialTab }
     };
   }, []);
 
+  const pendingTabLabel = TABS.find((t) => t.id === pendingTab)?.label ?? '';
+
   return (
-    <PanelErrorBoundary>
-      <div
-        className="w-screen h-screen flex flex-col overflow-hidden text-xs"
+    <div
+      className="w-screen h-screen flex flex-col overflow-hidden text-xs"
+      style={{
+        backgroundColor: 'var(--bg-elevated)',
+        color: 'var(--fg-primary)',
+      }}
+    >
+      <nav
+        className="px-2 pt-1.5 border-b flex items-center gap-0.5 overflow-x-auto shrink-0 select-none"
         style={{
-          backgroundColor: 'var(--bg-elevated)',
-          color: 'var(--fg-primary)',
+          backgroundColor: 'var(--bg-sidebar)',
+          borderColor: 'var(--border)',
         }}
       >
-        <nav
-          className="px-2 pt-1.5 border-b flex items-center gap-0.5 overflow-x-auto shrink-0 select-none"
-          style={{
-            backgroundColor: 'var(--bg-sidebar)',
-            borderColor: 'var(--border)',
-          }}
-        >
-          {TABS.map((t) => {
-            const active = tab === t.id;
-            return (
-              <button
-                key={t.id}
-                onClick={() => {
-                  setTab(t.id);
-                  if (t.id === 'toc') setFocusNonce((n) => n + 1);
-                }}
-                className="px-3 py-2 border-b-2 font-medium flex items-center gap-1.5 shrink-0 transition-colors hover:text-[var(--fg-primary)]"
-                style={{
-                  borderColor: active ? 'var(--accent)' : 'transparent',
-                  color: active ? 'var(--fg-primary)' : 'var(--fg-secondary)',
-                  backgroundColor: active ? 'var(--bg-elevated)' : undefined,
-                }}
-              >
-                {t.icon}
-                <span>{t.label}</span>
-              </button>
-            );
-          })}
-        </nav>
+        {TABS.map((t) => {
+          const active = tab === t.id;
+          return (
+            <button
+              key={t.id}
+              onClick={() => requestTabChange(t.id)}
+              className="px-3 py-2 border-b-2 font-medium flex items-center gap-1.5 shrink-0 transition-colors hover:text-[var(--fg-primary)]"
+              style={{
+                borderColor: active ? 'var(--accent)' : 'transparent',
+                color: active ? 'var(--fg-primary)' : 'var(--fg-secondary)',
+                backgroundColor: active ? 'var(--bg-elevated)' : undefined,
+              }}
+            >
+              {t.icon}
+              <span>{t.label}</span>
+            </button>
+          );
+        })}
+      </nav>
 
-        <div className="flex-1 min-h-0 overflow-hidden">
+      {pendingTab && tab === 'sources' && (
+        <div className="px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2 shrink-0 bg-amber-500/15 border-amber-500/40">
+          <span>书源有未保存修改，切换到「{pendingTabLabel}」将放弃这些修改。</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const next = pendingTab;
+                discardUnsavedBookSourceDraft();
+                setPendingTab(null);
+                applyTabChange(next);
+              }}
+              className="px-2.5 py-1 rounded bg-red-500/25 text-red-200 hover:bg-red-500/40"
+            >
+              放弃修改并切换
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingTab(null)}
+              className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: 'var(--border-strong)' }}
+            >
+              继续编辑
+            </button>
+          </div>
+        </div>
+      )}
+
+      <PanelErrorBoundary key={tab}>
+        <div className="flex-1 min-h-0 overflow-hidden h-full">
           {(tab === 'toc' || tab === 'shelf' || tab === 'search') && (
             <ShelfAndTocModal embedded embeddedTab={tab} focusNonce={focusNonce} />
           )}
@@ -187,25 +248,25 @@ export const PanelApp: React.FC<{ initialTab: string | null }> = ({ initialTab }
           {tab === 'settings' && <SettingsModal embedded />}
           {tab === 'legado' && <LegadoModal embedded />}
         </div>
+      </PanelErrorBoundary>
 
-        {toast && (
-          <div
-            className="fixed bottom-3 right-3 z-50 px-3 py-1.5 rounded border shadow-lg text-xs max-w-sm pointer-events-none"
-            style={{
-              backgroundColor: 'var(--bg-editor)',
-              borderColor:
-                toast.kind === 'error'
-                  ? '#E06C75'
-                  : toast.kind === 'success'
-                    ? 'var(--accent)'
-                    : 'var(--border-strong)',
-              color: 'var(--fg-primary)',
-            }}
-          >
-            {toast.text}
-          </div>
-        )}
-      </div>
-    </PanelErrorBoundary>
+      {toast && (
+        <div
+          className="fixed bottom-3 right-3 z-50 px-3 py-1.5 rounded border shadow-lg text-xs max-w-sm pointer-events-none"
+          style={{
+            backgroundColor: 'var(--bg-editor)',
+            borderColor:
+              toast.kind === 'error'
+                ? '#E06C75'
+                : toast.kind === 'success'
+                  ? 'var(--accent)'
+                  : 'var(--border-strong)',
+            color: 'var(--fg-primary)',
+          }}
+        >
+          {toast.text}
+        </div>
+      )}
+    </div>
   );
 };

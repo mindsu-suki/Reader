@@ -48,6 +48,7 @@ import {
   getBurnInPresetPatch,
 } from '../../utils/burnInProtection';
 import { PixelRefreshOverlay } from '../../components/common/PixelRefreshOverlay';
+import { buildAiEndpointPreview, normalizeAndValidateAiBaseUrl } from '../../utils/aiBaseUrlMobile';
 import {
   MOBILE_READING_THEMES,
   getAppChromeColors,
@@ -75,28 +76,14 @@ const SUB_PAGE_TITLES: Record<ProfileSubPage, string> = {
 };
 
 function normalizeAiBaseUrl(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return isLocalAiBaseUrl(trimmed) ? `http://${trimmed}` : `https://${trimmed}`;
+  const res = normalizeAndValidateAiBaseUrl(raw);
+  return res.ok ? res.value : '';
 }
 
 function validateAiBaseUrl(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const candidate = normalizeAiBaseUrl(trimmed);
-  try {
-    const u = new URL(candidate);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-      return '接口地址仅支持 http:// 或 https:// 协议';
-    }
-    if (!u.hostname) {
-      return '接口地址缺少主机名';
-    }
-    return null;
-  } catch {
-    return '接口地址格式无效，例如 https://api.openai.com/v1';
-  }
+  if (!raw.trim()) return null;
+  const res = normalizeAndValidateAiBaseUrl(raw);
+  return res.ok ? null : res.error;
 }
 
 const AI_BATCH_OPTIONS: ReadonlyArray<{ value: 1 | 3 | 5; label: string; hint: string }> = [
@@ -281,17 +268,44 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
       if (nextMemoryModel !== storeState.settings.aiMemoryModel) {
         patch.aiMemoryModel = nextMemoryModel;
       }
-      if (Object.keys(patch).length > 0) {
-        void storeState.updateSettings(patch);
+      aiFlushRef.current.dirty = false;
+      if (Object.keys(patch).length === 0) {
+        if (mountedRef.current) setAiDraftsDirty(false);
+      } else {
+        void storeState.updateSettings(patch).then((ok) => {
+          if (!ok) {
+            aiFlushRef.current.dirty = true;
+            return;
+          }
+          if (mountedRef.current) {
+            setAiBaseUrlDraft(nextBaseUrl);
+            setAiApiKeyDraft(nextApiKey);
+            setAiModelDraft(nextModel);
+            setAiMemoryModelDraft(nextMemoryModel);
+            setAiDraftsDirty(false);
+          }
+        });
       }
     }
 
     if (aiSnap.dailyLimitDirty) {
       const parsed = Math.floor(Number(aiSnap.dailyLimit.trim()));
+      aiFlushRef.current.dailyLimitDirty = false;
       if (Number.isFinite(parsed)) {
         const clamped = Math.max(0, Math.min(10000, parsed));
         if (clamped !== storeState.settings.aiDailyCallLimit) {
-          void storeState.updateSettings({ aiDailyCallLimit: clamped });
+          void storeState.updateSettings({ aiDailyCallLimit: clamped }).then((ok) => {
+            if (!ok) {
+              aiFlushRef.current.dailyLimitDirty = true;
+              return;
+            }
+            if (mountedRef.current) {
+              setAiDailyLimitDraft(String(clamped));
+              setAiDailyLimitDirty(false);
+            }
+          });
+        } else if (mountedRef.current) {
+          setAiDailyLimitDirty(false);
         }
       }
     }
@@ -462,13 +476,17 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
   ]);
 
   // Derived summaries for clean hub rows
+  const customCleanRules = useMemo(
+    () => (Array.isArray(settings.customCleanRules) ? settings.customCleanRules : []),
+    [settings.customCleanRules],
+  );
   const currentTheme = getMobileTheme(settings.mobileThemeId);
   const aiReady = useMemo(() => isAiConfigured(settings), [settings]);
   const aiDraftIsLocal = useMemo(() => isLocalAiBaseUrl(aiBaseUrlDraft), [aiBaseUrlDraft]);
   const aiBaseUrlPreview = useMemo(() => {
     const trimmed = aiBaseUrlDraft.trim();
-    if (!trimmed || validateAiBaseUrl(trimmed)) return null;
-    return `${normalizeAiBaseUrl(trimmed)}/chat/completions`;
+    if (!trimmed) return null;
+    return buildAiEndpointPreview(trimmed) || null;
   }, [aiBaseUrlDraft]);
   const activePreset = useMemo(() => {
     const normalized = normalizeAiBaseUrl(aiBaseUrlDraft).toLowerCase();
@@ -533,7 +551,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
   const readingRowSubtitle = `${currentTheme.shortName} · ${pageTurnLabel} · ${settings.mobileFontSize}px · ${indentLabel}`;
   const autoReadRowSubtitle = describeAutoReadMode(settings);
   const oledRowSubtitle = describeBurnInProtection(settings);
-  const cleanerRowSubtitle = `${settings.enableBuiltinAdClean ? '内置净化已开' : '内置净化已关'} · ${settings.customCleanRules.length} 条自定义规则`;
+  const cleanerRowSubtitle = `${settings.enableBuiltinAdClean ? '内置净化已开' : '内置净化已关'} · ${customCleanRules.length} 条自定义规则`;
   const advancedRowSubtitle = `${settings.proxyUrl ? '已配置代理' : '网络直连'}${
     activeBook ? ` · 可导出《${activeBook.title}》` : ''
   }`;
@@ -891,7 +909,8 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
       isRegex: newRuleRegex,
       enabled: true,
     };
-    const latestRules = useReaderStore.getState().settings.customCleanRules;
+    const rawRules = useReaderStore.getState().settings.customCleanRules;
+    const latestRules = Array.isArray(rawRules) ? rawRules : [];
     const ok = await updateSettings({
       customCleanRules: [...latestRules, rule],
     });
@@ -904,14 +923,14 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
   };
 
   const handleToggleCleanRule = async (id: string) => {
-    const next = settings.customCleanRules.map((r) =>
+    const next = customCleanRules.map((r) =>
       r.id === id ? { ...r, enabled: !r.enabled } : r,
     );
     await updateSettings({ customCleanRules: next });
   };
 
   const handleDeleteCleanRule = async (id: string) => {
-    const next = settings.customCleanRules.filter((r) => r.id !== id);
+    const next = customCleanRules.filter((r) => r.id !== id);
     const ok = await updateSettings({ customCleanRules: next });
     if (ok) notify('已删除净化规则', 'info');
   };
@@ -2543,12 +2562,12 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                 </div>
 
                 <div className="space-y-2">
-                  {settings.customCleanRules.length === 0 ? (
+                  {customCleanRules.length === 0 ? (
                     <p className="text-[12px] text-center py-2" style={{ color: c.muted }}>
                       暂无自定义净化规则
                     </p>
                   ) : (
-                    settings.customCleanRules.map((rule) => (
+                    customCleanRules.map((rule) => (
                       <div
                         key={rule.id}
                         className="rounded-xl border px-3 py-2 flex items-center gap-2"

@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
 #[cfg(desktop)]
 use std::str::FromStr;
@@ -670,9 +672,24 @@ pub fn import_local_book_bytes(
         .map(|s| percent_decode_str(s).decode_utf8_lossy().into_owned())
         .ok_or_else(|| "缺少 x-file-name 请求头".to_string())?;
 
-    let title_override = extract_display_stem(&raw_filename);
-    let (safe_stem, ext) = sanitize_import_filename(&raw_filename)?;
-    let hash8 = short_sha256_hex8(&raw_bytes);
+    import_local_book_from_bytes(&app, &state, &raw_filename, &raw_bytes)
+}
+
+fn import_local_book_from_bytes(
+    app: &AppHandle,
+    state: &AppState,
+    raw_filename: &str,
+    raw_bytes: &[u8],
+) -> Result<BookMeta, String> {
+    if raw_bytes.is_empty() {
+        return Err("文件内容为空".to_string());
+    }
+    if raw_bytes.len() > MAX_IMPORT_BYTES {
+        return Err("文件超过 64 MB 大小上限".to_string());
+    }
+    let title_override = extract_display_stem(raw_filename);
+    let (safe_stem, ext) = sanitize_import_filename(raw_filename)?;
+    let hash8 = short_sha256_hex8(raw_bytes);
     let target_path = state
         .storage
         .imports_dir()
@@ -683,9 +700,9 @@ pub fn import_local_book_bytes(
         .iter()
         .any(|b| normalize_local_path_key(&b.path_or_url) == target_key);
 
-    write_bytes_atomic(&target_path, &raw_bytes)
+    write_bytes_atomic(&target_path, raw_bytes)
         .map_err(|e| format!("保存导入文件失败: {e}"))?;
-    match import_local_book_impl(&app, &state, target_str, title_override) {
+    match import_local_book_impl(app, state, target_str, title_override) {
         Ok(meta) => Ok(meta),
         Err(e) => {
             if !already_referenced {
@@ -770,11 +787,25 @@ pub fn import_custom_font_bytes(
         .map(|s| percent_decode_str(s).decode_utf8_lossy().into_owned())
         .ok_or_else(|| "缺少 x-file-name 请求头".to_string())?;
 
-    let display_name = extract_display_stem(&raw_filename);
-    let (safe_stem, ext) = sanitize_font_filename(&raw_filename)?;
-    validate_font_magic(&ext, &raw_bytes)?;
+    import_custom_font_from_bytes(&state, &raw_filename, &raw_bytes)
+}
 
-    let hash8 = short_sha256_hex8(&raw_bytes);
+fn import_custom_font_from_bytes(
+    state: &AppState,
+    raw_filename: &str,
+    raw_bytes: &[u8],
+) -> Result<CustomFontMeta, String> {
+    if raw_bytes.is_empty() {
+        return Err("字体文件内容为空".to_string());
+    }
+    if raw_bytes.len() > MAX_FONT_BYTES {
+        return Err("字体文件超过 32 MB 大小上限".to_string());
+    }
+    let display_name = extract_display_stem(raw_filename);
+    let (safe_stem, ext) = sanitize_font_filename(raw_filename)?;
+    validate_font_magic(&ext, raw_bytes)?;
+
+    let hash8 = short_sha256_hex8(raw_bytes);
     let id = format!("font-{hash8}");
     let filename = format!("{id}.{ext}");
     let meta = CustomFontMeta {
@@ -784,7 +815,241 @@ pub fn import_custom_font_bytes(
         size_bytes: raw_bytes.len() as u64,
         added_at: chrono::Local::now().to_rfc3339(),
     };
-    state.storage.save_custom_font(meta, &raw_bytes)
+    state.storage.save_custom_font(meta, raw_bytes)
+}
+
+const MAX_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
+static LOCAL_IMPORT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn base64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Pure-std base64 decoder (accepts standard `=` padding, ignores ASCII whitespace).
+pub fn decode_base64_std(s: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = s
+        .bytes()
+        .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    let padded = clean.len() % 4 == 0;
+    if !padded && clean.len() % 4 == 1 {
+        return Err("Base64 数据长度无效".to_string());
+    }
+    let mut padding = 0usize;
+    for &b in clean.iter().rev() {
+        if b == b'=' {
+            padding += 1;
+        } else {
+            break;
+        }
+    }
+    if padding > 2 || (!padded && padding > 0) {
+        return Err("Base64 填充符不正确".to_string());
+    }
+
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    let body_len = clean.len() - padding;
+    let mut i = 0usize;
+    while i + 4 <= body_len {
+        let a = base64_val(clean[i]).ok_or_else(|| "Base64 含非法字符".to_string())? as u32;
+        let b = base64_val(clean[i + 1]).ok_or_else(|| "Base64 含非法字符".to_string())? as u32;
+        let c = base64_val(clean[i + 2]).ok_or_else(|| "Base64 含非法字符".to_string())? as u32;
+        let d = base64_val(clean[i + 3]).ok_or_else(|| "Base64 含非法字符".to_string())? as u32;
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+        i += 4;
+    }
+
+    let rem = body_len - i;
+    if rem == 1 {
+        return Err("Base64 数据不完整".to_string());
+    }
+    if rem == 2 {
+        let a = base64_val(clean[i]).ok_or_else(|| "Base64 含非法字符".to_string())? as u32;
+        let b = base64_val(clean[i + 1]).ok_or_else(|| "Base64 含非法字符".to_string())? as u32;
+        if b & 0x0f != 0 {
+            return Err("Base64 末尾编码不规范".to_string());
+        }
+        let n = (a << 18) | (b << 12);
+        out.push(((n >> 16) & 0xff) as u8);
+    } else if rem == 3 {
+        let a = base64_val(clean[i]).ok_or_else(|| "Base64 含非法字符".to_string())? as u32;
+        let b = base64_val(clean[i + 1]).ok_or_else(|| "Base64 含非法字符".to_string())? as u32;
+        let c = base64_val(clean[i + 2]).ok_or_else(|| "Base64 含非法字符".to_string())? as u32;
+        if c & 0x03 != 0 {
+            return Err("Base64 末尾编码不规范".to_string());
+        }
+        let n = (a << 18) | (b << 12) | (c << 6);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+    }
+
+    if padding > 0 {
+        let expected_len = (clean.len() / 4) * 3 - padding;
+        if out.len() != expected_len {
+            return Err("Base64 填充与数据长度不一致".to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn validate_upload_id(upload_id: &str) -> Result<(), String> {
+    let len = upload_id.len();
+    if !(8..=64).contains(&len)
+        || !upload_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("无效的上传会话 ID".to_string());
+    }
+    Ok(())
+}
+
+fn local_import_staging_part(state: &AppState, upload_id: &str) -> Result<PathBuf, String> {
+    validate_upload_id(upload_id)?;
+    let dir = state.storage.imports_dir().join(".staging");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时导入目录失败: {e}"))?;
+    Ok(dir.join(format!("{upload_id}.part")))
+}
+
+fn read_staging_part_bytes(part_path: &std::path::Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(part_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "导入会话不存在或已结束，请重新导入".to_string()
+        } else {
+            format!("读取临时导入文件失败: {e}")
+        }
+    })?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "临时导入文件超过 {} MB 大小上限",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
+}
+
+#[tauri::command(async)]
+pub fn begin_local_import(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+) -> Result<String, String> {
+    let _ = &app;
+    if kind != "book" && kind != "font" {
+        return Err("导入类型 kind 只能是 book 或 font".to_string());
+    }
+    let dir = state.storage.imports_dir().join(".staging");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时导入目录失败: {e}"))?;
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let counter = LOCAL_IMPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let upload_id = format!("u{:x}{:x}", nanos, counter);
+        let part_path = dir.join(format!("{upload_id}.part"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)
+        {
+            Ok(_) => return Ok(upload_id),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建临时导入文件失败: {e}")),
+        }
+    }
+    Err("生成唯一导入会话 ID 失败，请重试".to_string())
+}
+
+#[tauri::command]
+pub fn append_local_import_chunk(
+    state: State<'_, AppState>,
+    upload_id: String,
+    chunk_base64: String,
+) -> Result<u64, String> {
+    let part_path = local_import_staging_part(&state, &upload_id)?;
+    if !part_path.is_file() {
+        return Err("导入会话不存在或已结束，请重新导入".to_string());
+    }
+    // 1 MB binary is ~1.4 MB base64; reject oversized payloads before allocating.
+    if chunk_base64.len() > MAX_UPLOAD_CHUNK_BYTES * 2 {
+        return Err("单个分片大小不能超过 1 MB".to_string());
+    }
+    let bytes = decode_base64_std(&chunk_base64)?;
+    if bytes.len() > MAX_UPLOAD_CHUNK_BYTES {
+        return Err("单个分片大小不能超过 1 MB".to_string());
+    }
+
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(&part_path)
+        .map_err(|e| format!("打开临时导入文件失败: {e}"))?;
+    file.write_all(&bytes)
+        .map_err(|e| format!("写入临时导入分片失败: {e}"))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("读取临时文件大小失败: {e}"))?
+        .len();
+    drop(file);
+
+    if len > MAX_IMPORT_BYTES as u64 {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("导入文件超过 64 MB 大小上限".to_string());
+    }
+    Ok(len)
+}
+
+#[tauri::command(async)]
+pub fn finish_local_book_import(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    upload_id: String,
+    filename: String,
+) -> Result<BookMeta, String> {
+    let part_path = local_import_staging_part(&state, &upload_id)?;
+    let result = read_staging_part_bytes(&part_path, MAX_IMPORT_BYTES)
+        .and_then(|bytes| import_local_book_from_bytes(&app, &state, &filename, &bytes));
+    let _ = std::fs::remove_file(&part_path);
+    result
+}
+
+#[tauri::command(async)]
+pub fn finish_custom_font_import(
+    state: State<'_, AppState>,
+    upload_id: String,
+    filename: String,
+) -> Result<CustomFontMeta, String> {
+    let part_path = local_import_staging_part(&state, &upload_id)?;
+    let result = read_staging_part_bytes(&part_path, MAX_FONT_BYTES)
+        .and_then(|bytes| import_custom_font_from_bytes(&state, &filename, &bytes));
+    let _ = std::fs::remove_file(&part_path);
+    result
+}
+
+#[tauri::command]
+pub fn abort_local_import(
+    state: State<'_, AppState>,
+    upload_id: String,
+) -> Result<(), String> {
+    let part_path = local_import_staging_part(&state, &upload_id)?;
+    match std::fs::remove_file(&part_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("清理临时导入文件失败: {e}")),
+    }
 }
 
 #[tauri::command]
@@ -1651,10 +1916,28 @@ pub async fn test_book_source_rule(
     mode: String,
     rule: String,
     charset: String,
+    content_filter_regex: Option<String>,
 ) -> Result<RuleTestPreview, String> {
     validate_public_http_url(&url)?;
-    let proxy = lock_unpoisoned(&state.settings).proxy_url.clone();
-    Ok(test_rule_on_url(&url, &mode, &rule, &charset, &proxy).await)
+    let (proxy, enable_builtin, custom_rules) = {
+        let settings = lock_unpoisoned(&state.settings);
+        (
+            settings.proxy_url.clone(),
+            settings.enable_builtin_ad_clean,
+            settings.custom_clean_rules.clone(),
+        )
+    };
+    Ok(test_rule_on_url(
+        &url,
+        &mode,
+        &rule,
+        &charset,
+        &proxy,
+        enable_builtin,
+        &custom_rules,
+        content_filter_regex.as_deref(),
+    )
+    .await)
 }
 
 #[tauri::command]
@@ -2503,9 +2786,23 @@ mod tests {
     #[cfg(desktop)]
     use super::normalize_global_shortcut;
     use super::{
-        sanitize_font_filename, sanitize_import_filename, sanitize_scroll_ratio,
-        validate_font_magic, validate_regex_pattern,
+        decode_base64_std, sanitize_font_filename, sanitize_import_filename,
+        sanitize_scroll_ratio, validate_font_magic, validate_regex_pattern,
     };
+
+    #[test]
+    fn base64_std_decodes_padding_whitespace_and_rejects_invalid() {
+        assert_eq!(decode_base64_std("").unwrap(), Vec::<u8>::new());
+        assert_eq!(decode_base64_std("TQ==").unwrap(), b"M".to_vec());
+        assert_eq!(decode_base64_std("TWE=").unwrap(), b"Ma".to_vec());
+        assert_eq!(decode_base64_std("TWFu").unwrap(), b"Man".to_vec());
+        assert_eq!(decode_base64_std("T W\r\nFu\t").unwrap(), b"Man".to_vec());
+        assert_eq!(decode_base64_std("//+/").unwrap(), vec![0xff, 0xff, 0xbf]);
+        assert!(decode_base64_std("TQ==TQ==").is_err());
+        assert!(decode_base64_std("TWE*").is_err());
+        assert!(decode_base64_std("A").is_err());
+        assert!(decode_base64_std("A===").is_err());
+    }
     use crate::models::AppSettings;
 
     #[cfg(desktop)]

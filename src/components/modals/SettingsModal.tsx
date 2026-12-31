@@ -16,7 +16,12 @@ import {
 } from 'lucide-react';
 import { api, DEFAULT_SETTINGS } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
-import { IDE_BLEND_PRESETS, hexToRgba, normalizeHexColor } from '../../themes/ideThemes';
+import {
+  IDE_BLEND_PRESETS,
+  hexToRgba,
+  normalizeHexColor,
+  normalizeHexDraftInput,
+} from '../../themes/ideThemes';
 import { AppSettings, AutoPageMode, CleanRule, PrefixStyle } from '../../types/reader';
 import { computeAutoPageSchedule, describeAutoReadMode } from '../../utils/autoRead';
 import { resolveDesktopPadding } from '../../mobile/mobileFonts';
@@ -25,6 +30,7 @@ import {
   formatHotkeyLabel,
   isValidGlobalHotkey,
   normalizeHotkeyString,
+  shouldIgnoreHotkeyRecordingKey,
 } from '../../utils/hotkeys';
 
 const FONT_PRESETS = [
@@ -126,18 +132,6 @@ const RESERVED_SHORTCUTS = new Set([
   'Ctrl+-',
 ]);
 
-function validateRegexPattern(raw: string): string | null {
-  try {
-    const re = new RegExp(raw);
-    if (re.test('')) {
-      return '正则不能匹配空字符串（如 .* / ^ / a*）';
-    }
-    return null;
-  } catch (err) {
-    return `正则表达式语法无效: ${err instanceof Error ? err.message : String(err)}`;
-  }
-}
-
 function validateProxyUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -183,6 +177,25 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
   const [chapterRegexDraft, setChapterRegexDraft] = useState(settings.chapterRegex);
   const [chapterRegexErr, setChapterRegexErr] = useState<string | null>(null);
 
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const newRuleRegexSeqRef = useRef(0);
+  const chapterRegexLiveSeqRef = useRef(0);
+  const chapterRegexCommitSeqRef = useRef(0);
+
+  // Defensive against malformed Preview customCleanRules (null / non-array / null items).
+  const cleanRules: CleanRule[] = Array.isArray(settings.customCleanRules)
+    ? settings.customCleanRules.filter(
+        (r): r is CleanRule => Boolean(r && typeof r === 'object' && typeof r.id === 'string'),
+      )
+    : [];
+  const safeFontSize = Number.isFinite(settings.fontSize)
+    ? Math.min(28, Math.max(10, settings.fontSize))
+    : DEFAULT_SETTINGS.fontSize;
+
+  useEffect(() => {
+    setSyncDesktopPadding(desktopPadding.left === desktopPadding.right);
+  }, [desktopPadding.left, desktopPadding.right]);
+
   useEffect(() => {
     setProxyDraft(settings.proxyUrl);
     setProxyErr(null);
@@ -193,6 +206,85 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
     setChapterRegexErr(null);
   }, [settings.chapterRegex]);
 
+  // Flush pending debounced slider/color edits on internal tab switch or unmount.
+  useEffect(() => {
+    return () => {
+      void useReaderStore.getState().flushPendingSettings();
+    };
+  }, [tab]);
+
+  useEffect(() => {
+    if (!embedded && activeModal !== 'settings') {
+      void useReaderStore.getState().flushPendingSettings();
+    }
+  }, [embedded, activeModal]);
+
+  // Live Rust regex validation (200ms debounce + seq guard against out-of-order IPC replies).
+  useEffect(() => {
+    if (!newRuleRegex || !newRulePattern.trim()) return;
+    const pat = newRulePattern.trim();
+    const seq = ++newRuleRegexSeqRef.current;
+    const timer = window.setTimeout(() => {
+      void api.validateRegexPattern(pat).then((err) => {
+        if (seq !== newRuleRegexSeqRef.current) return;
+        setNewRuleErr(err);
+      });
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [newRuleRegex, newRulePattern]);
+
+  useEffect(() => {
+    const trimmed = chapterRegexDraft.trim();
+    if (!trimmed) {
+      setChapterRegexErr(null);
+      return;
+    }
+    const seq = ++chapterRegexLiveSeqRef.current;
+    const timer = window.setTimeout(() => {
+      void api.validateRegexPattern(trimmed).then((err) => {
+        if (seq !== chapterRegexLiveSeqRef.current) return;
+        setChapterRegexErr(err);
+      });
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [chapterRegexDraft]);
+
+  // Initial focus + Tab/Shift+Tab focus trap + restore focus on close (non-embedded dialog).
+  useEffect(() => {
+    if (embedded || activeModal !== 'settings') return;
+    const prevFocus = document.activeElement as HTMLElement | null;
+    const root = dialogRef.current;
+    if (!root) return;
+    const getFocusable = () =>
+      Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => el.getClientRects().length > 0);
+    const first = getFocusable()[0] || root;
+    first.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return;
+      const items = getFocusable();
+      if (!items.length) return;
+      const firstEl = items[0];
+      const lastEl = items[items.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey && (active === firstEl || !root.contains(active))) {
+        e.preventDefault();
+        lastEl.focus();
+      } else if (!e.shiftKey && (active === lastEl || !root.contains(active))) {
+        e.preventDefault();
+        firstEl.focus();
+      }
+    };
+    root.addEventListener('keydown', onKeyDown);
+    return () => {
+      root.removeEventListener('keydown', onKeyDown);
+      prevFocus?.focus?.();
+    };
+  }, [embedded, activeModal]);
+
   if (!embedded && activeModal !== 'settings') return null;
 
   const handleAddCleanRule = async () => {
@@ -202,7 +294,9 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
       return;
     }
     if (newRuleRegex) {
-      const err = validateRegexPattern(pat);
+      const seq = ++newRuleRegexSeqRef.current;
+      const err = await api.validateRegexPattern(pat);
+      if (seq !== newRuleRegexSeqRef.current || pat !== newRulePattern.trim()) return;
       if (err) {
         setNewRuleErr(err);
         notify(err, 'error');
@@ -217,7 +311,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
       isRegex: newRuleRegex,
       enabled: true,
     };
-    const ok = await updateSettings({ customCleanRules: [...settings.customCleanRules, rule] });
+    const ok = await updateSettings({ customCleanRules: [...cleanRules, rule] });
     if (ok) {
       setNewRuleName('');
       setNewRulePattern('');
@@ -241,7 +335,9 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
 
   const commitChapterRegex = async () => {
     const trimmed = chapterRegexDraft.trim();
-    const err = trimmed ? validateRegexPattern(trimmed) : null;
+    const seq = ++chapterRegexCommitSeqRef.current;
+    const err = trimmed ? await api.validateRegexPattern(trimmed) : null;
+    if (seq !== chapterRegexCommitSeqRef.current) return;
     setChapterRegexErr(err);
     if (err) {
       notify(err, 'error');
@@ -259,6 +355,10 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
       return;
     }
     const normalized = value ? normalizeHotkeyString(value) : '';
+    if (meta.isGlobal && !normalized) {
+      notify('全局老板键不能为空，可按 Esc 取消或使用恢复默认', 'info');
+      return;
+    }
     if (normalized) {
       if (meta.isGlobal && !isValidGlobalHotkey(normalized)) {
         notify('全局老板键需包含修饰键（如 Alt+H / Ctrl+Shift+H）或 F1-F12，且仅支持常见按键', 'error');
@@ -305,6 +405,11 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
 
   const body = (
     <div
+      ref={dialogRef}
+      role={embedded ? undefined : 'dialog'}
+      aria-modal={embedded ? undefined : true}
+      aria-labelledby={embedded ? undefined : 'settings-modal-title'}
+      tabIndex={embedded ? undefined : -1}
       onClick={(e) => e.stopPropagation()}
       className={
         embedded
@@ -324,10 +429,15 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
         >
           <div className="flex items-center gap-2">
             <Settings className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-            <span className="font-semibold text-sm">悬浮窗外观、快捷键与净化设置</span>
+            <span id="settings-modal-title" className="font-semibold text-sm">
+              悬浮窗外观、快捷键与净化设置
+            </span>
           </div>
           <button
+            type="button"
             onClick={() => setActiveModal(null)}
+            aria-label="关闭"
+            title="关闭"
             className="p-1 rounded hover:bg-[var(--bg-hover)]"
           >
             <X className="w-4 h-4" />
@@ -442,17 +552,26 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                   <ColorField
                     label="背景颜色"
                     value={settings.bgColor}
-                    onChange={(v) => void updateSettings({ bgColor: v })}
+                    onChange={(v, immediate) =>
+                      void updateSettings({ bgColor: v }, immediate ? undefined : { debounce: true })
+                    }
                   />
                   <ColorField
                     label="正文颜色"
                     value={settings.textColor}
-                    onChange={(v) => void updateSettings({ textColor: v })}
+                    onChange={(v, immediate) =>
+                      void updateSettings({ textColor: v }, immediate ? undefined : { debounce: true })
+                    }
                   />
                   <ColorField
                     label="标题颜色"
                     value={settings.titleColor}
-                    onChange={(v) => void updateSettings({ titleColor: v })}
+                    onChange={(v, immediate) =>
+                      void updateSettings(
+                        { titleColor: v },
+                        immediate ? undefined : { debounce: true },
+                      )
+                    }
                   />
                 </div>
 
@@ -463,7 +582,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                   min={0}
                   max={100}
                   step={1}
-                  onChange={(v) => void updateSettings({ bgOpacity: v / 100 })}
+                  onChange={(v) => void updateSettings({ bgOpacity: v / 100 }, { debounce: true })}
                 />
                 <RangeRow
                   label="文字透明度（Alt+滚轮）"
@@ -472,7 +591,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                   min={15}
                   max={100}
                   step={5}
-                  onChange={(v) => void updateSettings({ textOpacity: v / 100 })}
+                  onChange={(v) => void updateSettings({ textOpacity: v / 100 }, { debounce: true })}
                 />
 
                 <div className="grid grid-cols-2 gap-2">
@@ -541,7 +660,9 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                 <span className="font-medium">自定义字体族 CSS（可填任意系统已装字体名）</span>
                 <input
                   value={settings.fontFamily}
-                  onChange={(e) => void updateSettings({ fontFamily: e.target.value })}
+                  onChange={(e) =>
+                    void updateSettings({ fontFamily: e.target.value }, { debounce: true })
+                  }
                   className="w-full px-2.5 py-1.5 rounded border font-mono outline-none"
                   style={{
                     backgroundColor: 'var(--bg-input)',
@@ -553,12 +674,12 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
 
               <RangeRow
                 label="字体大小（0.5px 精细步进，对齐 IDE 字号）"
-                value={settings.fontSize}
+                value={safeFontSize}
                 suffix="px"
                 min={10}
-                max={24}
+                max={28}
                 step={0.5}
-                onChange={(v) => void updateSettings({ fontSize: v })}
+                onChange={(v) => void updateSettings({ fontSize: v }, { debounce: true })}
               />
               <RangeRow
                 label="行高倍率"
@@ -566,7 +687,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                 min={1.15}
                 max={2.4}
                 step={0.05}
-                onChange={(v) => void updateSettings({ lineHeight: v })}
+                onChange={(v) => void updateSettings({ lineHeight: v }, { debounce: true })}
               />
               <RangeRow
                 label="字间距"
@@ -575,7 +696,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                 min={0}
                 max={3}
                 step={0.2}
-                onChange={(v) => void updateSettings({ letterSpacing: v })}
+                onChange={(v) => void updateSettings({ letterSpacing: v }, { debounce: true })}
               />
               <RangeRow
                 label="段落间距"
@@ -584,7 +705,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                 min={0}
                 max={20}
                 step={1}
-                onChange={(v) => void updateSettings({ paragraphGap: v })}
+                onChange={(v) => void updateSettings({ paragraphGap: v }, { debounce: true })}
               />
               <div className="space-y-2.5 p-2.5 rounded border" style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-editor)' }}>
                 <div className="flex items-center justify-between gap-2">
@@ -619,13 +740,19 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                     step={1}
                     onChange={(v) => {
                       if (syncDesktopPadding) {
-                        void updateSettings({ paddingX: v, paddingLeft: v, paddingRight: v });
+                        void updateSettings(
+                          { paddingX: v, paddingLeft: v, paddingRight: v },
+                          { debounce: true },
+                        );
                       } else {
-                        void updateSettings({
-                          paddingX: Math.round((v + desktopPadding.right) / 2),
-                          paddingLeft: v,
-                          paddingRight: desktopPadding.right,
-                        });
+                        void updateSettings(
+                          {
+                            paddingX: Math.round((v + desktopPadding.right) / 2),
+                            paddingLeft: v,
+                            paddingRight: desktopPadding.right,
+                          },
+                          { debounce: true },
+                        );
                       }
                     }}
                   />
@@ -638,13 +765,19 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                     step={1}
                     onChange={(v) => {
                       if (syncDesktopPadding) {
-                        void updateSettings({ paddingX: v, paddingLeft: v, paddingRight: v });
+                        void updateSettings(
+                          { paddingX: v, paddingLeft: v, paddingRight: v },
+                          { debounce: true },
+                        );
                       } else {
-                        void updateSettings({
-                          paddingX: Math.round((desktopPadding.left + v) / 2),
-                          paddingLeft: desktopPadding.left,
-                          paddingRight: v,
-                        });
+                        void updateSettings(
+                          {
+                            paddingX: Math.round((desktopPadding.left + v) / 2),
+                            paddingLeft: desktopPadding.left,
+                            paddingRight: v,
+                          },
+                          { debounce: true },
+                        );
                       }
                     }}
                   />
@@ -657,7 +790,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                 min={2}
                 max={28}
                 step={2}
-                onChange={(v) => void updateSettings({ paddingY: v })}
+                onChange={(v) => void updateSettings({ paddingY: v }, { debounce: true })}
               />
 
               <div className="grid grid-cols-2 gap-2">
@@ -777,7 +910,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                     min={0.5}
                     max={60}
                     step={0.5}
-                    onChange={(v) => void updateSettings({ autoPageInterval: v })}
+                    onChange={(v) => void updateSettings({ autoPageInterval: v }, { debounce: true })}
                   />
                 )}
 
@@ -790,7 +923,9 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                       min={100}
                       max={1500}
                       step={25}
-                      onChange={(v) => void updateSettings({ autoPageCharsPerMin: v })}
+                      onChange={(v) =>
+                        void updateSettings({ autoPageCharsPerMin: v }, { debounce: true })
+                      }
                     />
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-[11px] mr-1" style={{ color: 'var(--fg-muted)' }}>
@@ -833,7 +968,12 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                     min={0.3}
                     max={6}
                     step={0.1}
-                    onChange={(v) => void updateSettings({ autoPageSecPerLine: Number(v.toFixed(1)) })}
+                    onChange={(v) =>
+                      void updateSettings(
+                        { autoPageSecPerLine: Number(v.toFixed(1)) },
+                        { debounce: true },
+                      )
+                    }
                   />
                 )}
 
@@ -846,7 +986,9 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                       min={0}
                       max={10}
                       step={0.5}
-                      onChange={(v) => void updateSettings({ autoPageExtraPause: v })}
+                      onChange={(v) =>
+                        void updateSettings({ autoPageExtraPause: v }, { debounce: true })
+                      }
                     />
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <RangeRow
@@ -857,12 +999,15 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                         max={15}
                         step={0.5}
                         onChange={(v) =>
-                          void updateSettings({
-                            autoPageMinInterval: v,
-                            ...(v > settings.autoPageMaxInterval
-                              ? { autoPageMaxInterval: v }
-                              : {}),
-                          })
+                          void updateSettings(
+                            {
+                              autoPageMinInterval: v,
+                              ...(v > settings.autoPageMaxInterval
+                                ? { autoPageMaxInterval: v }
+                                : {}),
+                            },
+                            { debounce: true },
+                          )
                         }
                       />
                       <RangeRow
@@ -873,12 +1018,15 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                         max={120}
                         step={1}
                         onChange={(v) =>
-                          void updateSettings({
-                            autoPageMaxInterval: v,
-                            ...(v < settings.autoPageMinInterval
-                              ? { autoPageMinInterval: v }
-                              : {}),
-                          })
+                          void updateSettings(
+                            {
+                              autoPageMaxInterval: v,
+                              ...(v < settings.autoPageMinInterval
+                                ? { autoPageMinInterval: v }
+                                : {}),
+                            },
+                            { debounce: true },
+                          )
                         }
                       />
                     </div>
@@ -969,7 +1117,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                 <div>
                   <div className="font-semibold">快捷键自定义配置</div>
                   <div className="text-[11px] mt-0.5" style={{ color: 'var(--fg-muted)' }}>
-                    点击右侧按键框后直接按下想要的按键即可录入，按 Esc 取消录制
+                    点击右侧按键框后按键录入，Esc 取消，Backspace/Delete 清空窗口快捷键（中文输入法组合中不录入）
                   </div>
                 </div>
                 <button
@@ -1112,30 +1260,58 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                 </div>
               </div>
 
-              {settings.customCleanRules.map((r) => (
-                <div
-                  key={r.id}
-                  className="px-3 py-2 rounded border flex items-center justify-between"
-                  style={{ borderColor: 'var(--border)' }}
-                >
-                  <div>
-                    <span className="font-medium mr-2">{r.name}</span>
-                    <code className="font-mono text-[11px]" style={{ color: 'var(--fg-muted)' }}>
-                      {r.isRegex ? `/${r.pattern}/` : r.pattern}
-                    </code>
-                  </div>
-                  <button
-                    onClick={() =>
-                      void updateSettings({
-                        customCleanRules: settings.customCleanRules.filter((x) => x.id !== r.id),
-                      })
-                    }
-                    className="p-1 hover:text-red-400"
+              {cleanRules.map((r) => {
+                const enabled = r.enabled !== false;
+                return (
+                  <div
+                    key={r.id}
+                    className="px-3 py-2 rounded border flex items-center justify-between gap-2"
+                    style={{ borderColor: 'var(--border)', opacity: enabled ? 1 : 0.6 }}
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
+                    <div className="min-w-0 flex items-center gap-2">
+                      <label
+                        className="inline-flex items-center gap-1 shrink-0 cursor-pointer text-[11px]"
+                        style={{ color: 'var(--fg-secondary)' }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={enabled}
+                          aria-label={`启用规则 ${r.name || r.pattern}`}
+                          onChange={(e) => {
+                            const nextEnabled = e.target.checked;
+                            void updateSettings({
+                              customCleanRules: cleanRules.map((x) =>
+                                x.id === r.id ? { ...x, enabled: nextEnabled } : x,
+                              ),
+                            });
+                          }}
+                          className="accent-[var(--accent)]"
+                        />
+                        <span>{enabled ? '启用' : '停用'}</span>
+                      </label>
+                      <div className="min-w-0 truncate">
+                        <span className="font-medium mr-2">{r.name}</span>
+                        <code className="font-mono text-[11px]" style={{ color: 'var(--fg-muted)' }}>
+                          {r.isRegex ? `/${r.pattern}/` : r.pattern}
+                        </code>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={`删除规则 ${r.name || r.pattern}`}
+                      title="删除规则"
+                      onClick={() =>
+                        void updateSettings({
+                          customCleanRules: cleanRules.filter((x) => x.id !== r.id),
+                        })
+                      }
+                      className="p-1 hover:text-red-400 shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -1243,8 +1419,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                   value={chapterRegexDraft}
                   onChange={(e) => {
                     setChapterRegexDraft(e.target.value);
-                    const t = e.target.value.trim();
-                    if (chapterRegexErr) setChapterRegexErr(t ? validateRegexPattern(t) : null);
+                    if (!e.target.value.trim()) setChapterRegexErr(null);
                   }}
                   onBlur={() => void commitChapterRegex()}
                   onKeyDown={(e) => {
@@ -1331,11 +1506,24 @@ const HotkeyRow: React.FC<{
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
     if (!recording) return;
+    if (shouldIgnoreHotkeyRecordingKey({ isComposing: e.nativeEvent.isComposing, key: e.key, keyCode: e.keyCode })) {
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
 
     if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
       stopRecording();
+      return;
+    }
+
+    if (e.key === 'Backspace' || e.key === 'Delete') {
+      stopRecording();
+      if (meta.isGlobal) {
+        notify('全局老板键不能为空，可按 Esc 取消或使用恢复默认', 'info');
+      } else {
+        onChange('');
+      }
       return;
     }
 
@@ -1384,6 +1572,7 @@ const HotkeyRow: React.FC<{
           }}
           onBlur={stopRecording}
           onKeyDown={handleKeyDown}
+          aria-label={`录制 ${meta.label}`}
           className="min-w-[104px] px-2.5 py-1 rounded border font-mono text-[11px] text-center outline-none transition-colors"
           style={{
             backgroundColor: recording ? 'var(--bg-elevated)' : 'var(--bg-input)',
@@ -1399,6 +1588,7 @@ const HotkeyRow: React.FC<{
           <button
             type="button"
             onClick={() => onChange('')}
+            aria-label={`清空 ${meta.label} 快捷键`}
             className="p-1 rounded hover:bg-[var(--bg-hover)] opacity-65 hover:opacity-100"
             title="清空此快捷键"
           >
@@ -1413,34 +1603,43 @@ const HotkeyRow: React.FC<{
 const ColorField: React.FC<{
   label: string;
   value: string;
-  onChange: (v: string) => void;
+  onChange: (v: string, immediate?: boolean) => void;
 }> = ({ label, value, onChange }) => {
   const [draft, setDraft] = useState(value);
   const [invalid, setInvalid] = useState(false);
+  const [focused, setFocused] = useState(false);
 
+  // While focused the user owns the draft: never overwrite mid-typing (e.g. 3-digit -> 6-digit).
   useEffect(() => {
-    setDraft(value);
-    setInvalid(false);
-  }, [value]);
+    if (!focused) {
+      setDraft(value);
+      setInvalid(false);
+    }
+  }, [value, focused]);
 
   const handleTextChange = (raw: string) => {
-    setDraft(raw);
-    const norm = normalizeHexColor(raw);
-    if (norm) {
-      setInvalid(false);
-      if (norm !== value.toUpperCase()) onChange(norm);
-    } else {
+    const next = normalizeHexDraftInput(raw);
+    if (next === null) {
       setInvalid(true);
+      return;
+    }
+    setDraft(next);
+    setInvalid(false);
+    // Only commit complete 6-digit colors during typing; 3-digit expansion happens on blur.
+    if (/^#[0-9a-fA-F]{6}$/.test(next) && next.toUpperCase() !== value.toUpperCase()) {
+      onChange(next, false);
     }
   };
 
   const handleBlur = () => {
+    setFocused(false);
     const norm = normalizeHexColor(draft);
     if (norm) {
       setDraft(norm);
       setInvalid(false);
-      if (norm !== value.toUpperCase()) onChange(norm);
+      if (norm.toUpperCase() !== value.toUpperCase()) onChange(norm, true);
     } else {
+      // Revert incomplete drafts (e.g. bare `#` or `#12`) back to the last saved color.
       setDraft(value);
       setInvalid(false);
     }
@@ -1460,12 +1659,15 @@ const ColorField: React.FC<{
       >
         <input
           type="color"
+          aria-label={`${label}取色器`}
           value={pickerVal}
-          onChange={(e) => onChange(e.target.value.toUpperCase())}
+          onChange={(e) => onChange(e.target.value.toUpperCase(), false)}
           className="w-5 h-5 border-0 bg-transparent cursor-pointer shrink-0 p-0"
         />
         <input
           value={draft}
+          aria-label={`${label} HEX`}
+          onFocus={() => setFocused(true)}
           onChange={(e) => handleTextChange(e.target.value)}
           onBlur={handleBlur}
           placeholder="#1E1F22"
@@ -1473,7 +1675,7 @@ const ColorField: React.FC<{
           style={{ color: 'var(--fg-primary)' }}
         />
       </div>
-      {invalid && <div className="text-[10px] text-red-400">请输入合法 HEX 色值（如 #1E1F22）</div>}
+      {invalid && <div className="text-[10px] text-red-400">仅支持 # 开头 3 或 6 位 HEX 色值</div>}
     </label>
   );
 };

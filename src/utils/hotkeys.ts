@@ -242,6 +242,20 @@ export function normalizeHotkeyString(spec: string | null | undefined): string {
 }
 
 /**
+ * Recorder-only guard: ignore IME composition keystrokes when capturing a new hotkey binding.
+ * Intentionally NOT applied to matchesHotkey/eventToHotkeyString so physical keys (code) keep
+ * working during Chinese IME (`e.key === 'Process'`).
+ */
+export function shouldIgnoreHotkeyRecordingKey(e: {
+  isComposing?: boolean;
+  key: string;
+  code?: string;
+  keyCode?: number;
+}): boolean {
+  return Boolean(e.isComposing || e.key === 'Process' || e.keyCode === 229);
+}
+
+/**
  * Extract canonical main key from a KeyboardEvent.
  * Prefers physical `e.code` for letters/digits/numpad/F-keys so Chinese IME (`e.key === 'Process'`)
  * and CapsLock never break single-key shortcuts like W / S / F11.

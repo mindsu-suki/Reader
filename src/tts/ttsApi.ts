@@ -21,14 +21,22 @@ export interface TtsParams {
 /** Synthesize text via Rust (Edge TTS, disk-cached). Returns MP3 bytes. */
 export async function ttsSynthesize(text: string, p: TtsParams): Promise<ArrayBuffer> {
   if (!isTauriRuntime()) throw new Error('听书仅在 App 内可用');
-  const data = await invoke<ArrayBuffer>('tts_synthesize', {
+  const data = await invoke<unknown>('tts_synthesize', {
     text,
     voice: p.voice,
     rate: p.rate,
     pitch: p.pitch,
     volume: p.volume,
   });
-  return data;
+  return normalizeTtsAudioData(data);
+}
+
+/** Normalize IPC bytes (ArrayBuffer, Uint8Array or number[] fallback) to a binary ArrayBuffer. */
+export function normalizeTtsAudioData(data: unknown): ArrayBuffer {
+  if (data instanceof ArrayBuffer) return data;
+  if (data instanceof Uint8Array) return data.slice().buffer;
+  if (Array.isArray(data)) return Uint8Array.from(data).buffer;
+  throw new Error('语音合成返回了无效的音频数据');
 }
 
 /** Warm the Rust-side disk cache without moving audio over IPC. */

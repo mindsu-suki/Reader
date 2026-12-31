@@ -63,6 +63,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
   const [managing, setManaging] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [deleting, setDeleting] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [importing, setImporting] = useState(false);
   const [addSheetOpen, setAddSheetOpen] = useState(false);
 
@@ -79,6 +80,10 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
   useEffect(() => {
     if (!backHandlerRef) return;
     backHandlerRef.current = () => {
+      if (confirmDeleteOpen) {
+        setConfirmDeleteOpen(false);
+        return true;
+      }
       if (addSheetOpen) {
         setAddSheetOpen(false);
         return true;
@@ -93,7 +98,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
     return () => {
       backHandlerRef.current = null;
     };
-  }, [backHandlerRef, addSheetOpen, managing]);
+  }, [backHandlerRef, confirmDeleteOpen, addSheetOpen, managing]);
 
   useEffect(() => {
     setSelectedIds((prev) => {
@@ -149,6 +154,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
 
   const toggleManaging = () => {
     if (deleting) return;
+    setConfirmDeleteOpen(false);
     setManaging((prev) => {
       if (prev) {
         setSelectedIds(new Set());
@@ -159,6 +165,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
 
   const toggleSelect = (bookId: string) => {
     if (bookId === DEMO_BOOK_ID || deleting) return;
+    setConfirmDeleteOpen(false);
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(bookId)) {
@@ -172,6 +179,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
 
   const toggleSelectAll = () => {
     if (deleting || deletableBooks.length === 0) return;
+    setConfirmDeleteOpen(false);
     if (allDeletableSelected) {
       setSelectedIds(new Set());
     } else {
@@ -179,9 +187,15 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
     }
   };
 
-  const handleDeleteSelected = async () => {
+  const handleRequestDeleteSelected = () => {
     if (deleting || selectedIds.size === 0) return;
+    setConfirmDeleteOpen(true);
+  };
+
+  const handleConfirmDeleteSelected = async () => {
+    if (deleting) return;
     const ids = Array.from(selectedIds).filter((id) => id !== DEMO_BOOK_ID);
+    setConfirmDeleteOpen(false);
     if (ids.length === 0) return;
     setDeleting(true);
     try {
@@ -557,6 +571,45 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
         )}
       </div>
 
+      {/* Inline Batch Delete Confirmation Banner */}
+      {managing && confirmDeleteOpen && (
+        <div
+          role="alertdialog"
+          aria-label="确认删除所选书籍"
+          className="fixed left-3 right-3 z-40 rounded-2xl border p-3.5 shadow-xl space-y-2.5"
+          style={{
+            bottom: 'calc(7.5rem + env(safe-area-inset-bottom, 0px))',
+            backgroundColor: c.card,
+            borderColor: '#E53935',
+            color: c.text,
+          }}
+        >
+          <p className="text-[13px] font-medium leading-snug">
+            确认删除所选 {selectedIds.size} 本书？将同时清除阅读缓存、书签与进度（无其他引用时本地导入副本也会被移除）。
+          </p>
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteOpen(false)}
+              disabled={deleting}
+              className="min-h-[36px] px-3.5 rounded-full text-[13px] font-medium active:opacity-70"
+              style={{ backgroundColor: c.input, color: c.text }}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleConfirmDeleteSelected()}
+              disabled={deleting || selectedIds.size === 0}
+              className="min-h-[36px] px-4 rounded-full text-[13px] font-semibold text-white active:opacity-85 disabled:opacity-40"
+              style={{ backgroundColor: '#E53935' }}
+            >
+              确认删除
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Manage Mode Sticky Bottom Action Bar */}
       {managing && (
         <div
@@ -582,7 +635,7 @@ export const MobileBookshelfView: React.FC<MobileBookshelfViewProps> = ({
 
           <button
             type="button"
-            onClick={handleDeleteSelected}
+            onClick={handleRequestDeleteSelected}
             disabled={selectedIds.size === 0 || deleting}
             className="min-h-[40px] px-5 rounded-full text-[13px] font-semibold text-white flex items-center gap-1.5 active:scale-[0.98] transition-transform disabled:opacity-40"
             style={{

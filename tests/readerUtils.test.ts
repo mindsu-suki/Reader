@@ -620,10 +620,18 @@ describe('mobile horizontalPagination & themes', () => {
     });
     // 1-chapter book just opened stays 0%
     expect(computeBookProgressPct({ totalChapters: 1, currentChapter: 0, scrollRatio: 0 }).pct).toBe(0);
-    // Multi-chapter book on last single-page chapter (ratio 0) shows 100%
+    // BUG-014: last chapter page 1 (ratio 0) uses monotonic formula instead of jumping to 100%
     expect(computeBookProgressPct({ totalChapters: 3, currentChapter: 2, scrollRatio: 0 })).toEqual({
-      pct: 100,
-      barPct: 100,
+      pct: 67,
+      barPct: 67,
+      started: true,
+      safeChapter: 2,
+    });
+    // Last chapter ratio 0 -> 0.2 is monotonically non-decreasing (67% -> 73%)
+    expect(computeBookProgressPct({ totalChapters: 3, currentChapter: 2, scrollRatio: 0.1 }).pct).toBe(70);
+    expect(computeBookProgressPct({ totalChapters: 3, currentChapter: 2, scrollRatio: 0.2 })).toEqual({
+      pct: 73,
+      barPct: 73,
       started: true,
       safeChapter: 2,
     });

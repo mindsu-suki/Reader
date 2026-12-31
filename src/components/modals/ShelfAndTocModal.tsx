@@ -13,6 +13,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useDialogFocusTrap } from '../../hooks/useDialogFocusTrap';
 import { api, isMobileRuntime } from '../../services/api';
 import { isPanelWindow, useReaderStore } from '../../store/useReaderStore';
 import { TextSearchHit } from '../../types/reader';
@@ -54,6 +55,8 @@ export const ShelfAndTocModal: React.FC<Props> = ({
   const [hasSearched, setHasSearched] = useState(false);
   const [searchErr, setSearchErr] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
+  const [confirmDeleteBookId, setConfirmDeleteBookId] = useState<string | null>(null);
+  const [deletingBookId, setDeletingBookId] = useState<string | null>(null);
 
   const searchSeqRef = useRef(0);
   const activeChapterRef = useRef<HTMLButtonElement | null>(null);
@@ -62,6 +65,9 @@ export const ShelfAndTocModal: React.FC<Props> = ({
   const currentTab = embedded ? embeddedTab : activeModal;
   const isVisible =
     currentTab === 'shelf' || currentTab === 'toc' || currentTab === 'search';
+  const dialogRef = useDialogFocusTrap<HTMLDivElement>(
+    !embedded && isVisible,
+  );
 
   const activeBook = books.find((b) => b.id === activeBookId) ?? null;
 
@@ -108,6 +114,12 @@ export const ShelfAndTocModal: React.FC<Props> = ({
     scrollToCurrentChapter,
   ]);
 
+  useEffect(() => {
+    if (!confirmDeleteBookId) return;
+    const timer = window.setTimeout(() => setConfirmDeleteBookId(null), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [confirmDeleteBookId]);
+
   if (!isVisible) return null;
 
   const closeIfModal = () => {
@@ -116,10 +128,19 @@ export const ShelfAndTocModal: React.FC<Props> = ({
     }
   };
 
+  const handleSearchKwChange = (nextKw: string) => {
+    searchSeqRef.current += 1;
+    setSearchKw(nextKw);
+    setSearching(false);
+    setHits([]);
+    setHasSearched(false);
+    setSearchErr(null);
+  };
+
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
     const kw = searchKw.trim();
-    if (!activeBookId || !kw || searching) return;
+    if (!activeBookId || !kw) return;
     const seq = ++searchSeqRef.current;
     const targetBookId = activeBookId;
     setSearching(true);
@@ -147,12 +168,17 @@ export const ShelfAndTocModal: React.FC<Props> = ({
 
   const content = (
     <div
+      ref={embedded ? undefined : dialogRef}
+      tabIndex={embedded ? undefined : -1}
       onClick={(e) => e.stopPropagation()}
       className={
         embedded
           ? 'w-full h-full flex flex-col overflow-hidden text-xs'
           : 'w-full max-w-xl h-full sm:h-[86vh] sm:max-h-[540px] flex flex-col sm:rounded-lg border shadow-2xl overflow-hidden text-xs'
       }
+      role={embedded ? undefined : 'dialog'}
+      aria-modal={embedded ? undefined : true}
+      aria-label={embedded ? undefined : '书架、目录与全书搜索'}
       style={{
         backgroundColor: 'var(--bg-elevated)',
         borderColor: 'var(--border-strong)',
@@ -186,6 +212,8 @@ export const ShelfAndTocModal: React.FC<Props> = ({
           </div>
           <button
             onClick={() => setActiveModal(null)}
+            aria-label="关闭"
+            title="关闭"
             className="p-1 mb-1 rounded hover:bg-[var(--bg-hover)]"
           >
             <X className="w-4 h-4" />
@@ -257,37 +285,80 @@ export const ShelfAndTocModal: React.FC<Props> = ({
                 book.totalChapters > 0
                   ? Math.min(100, Math.round((safeCh / book.totalChapters) * 100))
                   : 0;
+              const confirmingDelete = confirmDeleteBookId === book.id;
               return (
                 <div
                   key={book.id}
                   onClick={() => {
+                    if (confirmingDelete) return;
                     void openBook(book.id);
                     closeIfModal();
                   }}
-                  className="group p-2.5 rounded border cursor-pointer flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)]"
+                  className="group p-2.5 rounded border cursor-pointer space-y-2 hover:bg-[var(--bg-hover)]"
                   style={{
-                    borderColor: isActive ? 'var(--accent)' : 'var(--border)',
+                    borderColor: confirmingDelete ? '#E06C75' : isActive ? 'var(--accent)' : 'var(--border)',
                     backgroundColor: isActive ? 'var(--accent-soft)' : undefined,
                   }}
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="font-medium truncate">{book.title}</div>
-                    <div className="text-[11px] mt-0.5 truncate" style={{ color: 'var(--fg-muted)' }}>
-                      {book.author || '未知'} · {book.sourceName || book.kind} · 第 {safeCh}/
-                      {book.totalChapters} 章 ({pct}%)
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="font-medium truncate">{book.title}</div>
+                      <div className="text-[11px] mt-0.5 truncate" style={{ color: 'var(--fg-muted)' }}>
+                        {book.author || '未知'} · {book.sourceName || book.kind} · 第 {safeCh}/
+                        {book.totalChapters} 章 ({pct}%)
+                      </div>
                     </div>
+                    {book.id !== 'demo-guide' && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConfirmDeleteBookId(confirmingDelete ? null : book.id);
+                        }}
+                        className={`p-1.5 rounded hover:text-red-400 ${confirmingDelete ? 'text-red-400' : 'opacity-0 group-hover:opacity-100 focus:opacity-100'}`}
+                        title="移除书籍与缓存"
+                        aria-label={`移除书籍 ${book.title}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
-                  {book.id !== 'demo-guide' && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void deleteBook(book.id);
-                      }}
-                      className="opacity-0 group-hover:opacity-100 p-1.5 rounded hover:text-red-400"
-                      title="移除书籍与缓存"
+                  {confirmingDelete && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="p-2 rounded border border-red-500/40 bg-red-500/10 flex flex-wrap items-center justify-between gap-2 text-[11px]"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                      <span className="text-red-200">确认移除？会清除书签与缓存</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={deletingBookId === book.id}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDeletingBookId(book.id);
+                            void Promise.resolve(deleteBook(book.id))
+                              .catch(() => undefined)
+                              .finally(() => {
+                                setDeletingBookId(null);
+                                setConfirmDeleteBookId((cur) => (cur === book.id ? null : cur));
+                              });
+                          }}
+                          className="px-2 py-1 rounded bg-red-500/25 text-red-200 hover:bg-red-500/40 disabled:opacity-50"
+                        >
+                          {deletingBookId === book.id ? '移除中...' : '确认'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeleteBookId(null);
+                          }}
+                          className="px-2 py-1 rounded border hover:bg-[var(--bg-hover)]"
+                          style={{ borderColor: 'var(--border-strong)' }}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
                   )}
                 </div>
               );
@@ -323,6 +394,8 @@ export const ShelfAndTocModal: React.FC<Props> = ({
                       e.stopPropagation();
                       void deleteBookmark(bm.id);
                     }}
+                    aria-label={`删除书签 ${bm.chapterTitle}`}
+                    title="删除书签"
                     className="opacity-0 group-hover:opacity-100 p-1 hover:text-red-400"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -448,7 +521,7 @@ export const ShelfAndTocModal: React.FC<Props> = ({
             <input
               autoFocus
               value={searchKw}
-              onChange={(e) => setSearchKw(e.target.value)}
+              onChange={(e) => handleSearchKwChange(e.target.value)}
               placeholder="输入关键字搜索当前书已缓存章节..."
               className="flex-1 min-w-0 px-2.5 py-1.5 rounded border outline-none"
               style={{
@@ -457,9 +530,19 @@ export const ShelfAndTocModal: React.FC<Props> = ({
                 color: 'var(--fg-primary)',
               }}
             />
+            {searchKw.length > 0 && (
+              <button
+                type="button"
+                onClick={() => handleSearchKwChange('')}
+                className="px-2.5 py-1.5 rounded border hover:bg-[var(--bg-hover)] shrink-0"
+                style={{ borderColor: 'var(--border-strong)' }}
+              >
+                清空
+              </button>
+            )}
             <button
               type="submit"
-              disabled={searching || !activeBookId || !searchKw.trim()}
+              disabled={!activeBookId || !searchKw.trim()}
               className="px-3 py-1.5 rounded font-medium disabled:opacity-50 shrink-0"
               style={{ backgroundColor: 'var(--accent)', color: '#fff' }}
             >
@@ -492,7 +575,11 @@ export const ShelfAndTocModal: React.FC<Props> = ({
             ))}
             {!searchErr && !searching && hits.length === 0 && (
               <div className="p-6 text-center" style={{ color: 'var(--fg-muted)' }}>
-                {hasSearched ? '未找到匹配内容' : '输入关键词后按回车检索'}
+                {hasSearched
+                  ? '未找到匹配内容'
+                  : searchKw.trim()
+                    ? '已输入新关键词，按 Enter 搜索'
+                    : '输入关键词后按回车检索'}
               </div>
             )}
           </div>

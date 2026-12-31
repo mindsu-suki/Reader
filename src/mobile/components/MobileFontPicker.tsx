@@ -87,11 +87,15 @@ export const MobileFontPicker: React.FC<MobileFontPickerProps> = ({
   }, [tauriRuntime, onCustomFontsChange]);
 
   const handleSelectFont = async (fontSetting: string) => {
+    const prevFont = currentFont;
     await updateSettings({ mobileFontFamily: fontSetting });
     if (extractCustomFontId(fontSetting)) {
       const ok = await ensureCustomFontLoaded(fontSetting);
-      if (!ok && mountedRef.current) {
-        notify('自定义字体加载失败，已回退默认字体', 'error');
+      if (!ok) {
+        if (useReaderStore.getState().settings.mobileFontFamily === fontSetting) {
+          await updateSettings({ mobileFontFamily: prevFont });
+        }
+        notify('自定义字体加载失败，已回退原字体', 'error');
       }
     }
   };
@@ -121,7 +125,19 @@ export const MobileFontPicker: React.FC<MobileFontPickerProps> = ({
       setCustomFonts(nextList);
       onCustomFontsChange?.(nextList);
       const settingKey = toCustomFontSetting(meta.id);
-      await ensureCustomFontLoaded(settingKey);
+      const ok = await ensureCustomFontLoaded(settingKey);
+      if (!ok) {
+        evictCustomFontCache(meta.id);
+        await api.deleteCustomFont(meta.id).catch(() => undefined);
+        const revertedList = nextList.filter((f) => f.id !== meta.id);
+        if (mountedRef.current) {
+          setCustomFonts(revertedList);
+          onCustomFontsChange?.(revertedList);
+        }
+        notify('字体文件损坏或格式无法解析，导入失败', 'error');
+        return;
+      }
+      if (!mountedRef.current) return;
       await updateSettings({ mobileFontFamily: settingKey });
       notify(`已导入并启用字体「${meta.name}」`, 'success');
     } catch (err) {

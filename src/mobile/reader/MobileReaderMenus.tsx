@@ -1993,7 +1993,13 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
               <input
                 type="text"
                 value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
+                onChange={(e) => {
+                  searchSeqRef.current += 1;
+                  setSearchInput(e.target.value);
+                  setSearchLoading(false);
+                  setSearchError(null);
+                  setSearchResults([]);
+                }}
                 placeholder="输入关键词搜索全书..."
                 enterKeyHint="search"
                 className="w-full h-10 pl-9 pr-10 rounded-xl text-sm outline-none border"
@@ -2006,7 +2012,13 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
               {searchInput && (
                 <button
                   type="button"
-                  onClick={() => setSearchInput('')}
+                  onClick={() => {
+                    searchSeqRef.current += 1;
+                    setSearchInput('');
+                    setSearchLoading(false);
+                    setSearchError(null);
+                    setSearchResults([]);
+                  }}
                   aria-label="清空关键词"
                   className="absolute right-0 top-1/2 -translate-y-1/2 w-10 h-10 flex items-center justify-center rounded-full opacity-60 active:opacity-100"
                 >
@@ -2016,7 +2028,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
             </div>
             <button
               type="submit"
-              disabled={!activeBookId || !searchInput.trim() || searchLoading}
+              disabled={!activeBookId || !searchInput.trim()}
               className="h-10 px-4 shrink-0 rounded-xl text-xs font-semibold text-white active:opacity-85 disabled:opacity-45 transition-opacity"
               style={{ backgroundColor: theme.accent }}
             >

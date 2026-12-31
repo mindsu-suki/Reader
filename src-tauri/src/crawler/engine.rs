@@ -144,7 +144,20 @@ pub async fn search_all_sources(
             return Err(err);
         }
     }
-    Ok(merged)
+    Ok(dedup_search_results(merged))
+}
+
+/// Deduplicate merged search results by normalized `book_url`, keeping the first item and order.
+pub fn dedup_search_results(items: Vec<SearchResultItem>) -> Vec<SearchResultItem> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let key = item.book_url.trim().trim_end_matches('/').to_string();
+        if seen.insert(key) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 pub async fn check_source_health(source: BookSource, proxy_url: String) -> SourceHealthResult {
@@ -568,6 +581,9 @@ pub async fn test_rule_on_url(
     rule: &str,
     charset: &str,
     proxy_url: &str,
+    enable_builtin: bool,
+    custom_rules: &[CleanRule],
+    extra_source_regex: Option<&str>,
 ) -> RuleTestPreview {
     let client = match build_client(proxy_url, 12) {
         Ok(c) => c,
@@ -654,7 +670,14 @@ pub async fn test_rule_on_url(
             select_values(&doc, rule, true).join("\n")
         };
 
-        let cleaned = clean_novel_text_with_options(&raw, true, &[], None, false);
+        let extra_regex = extra_source_regex.map(str::trim).filter(|s| !s.is_empty());
+        let cleaned = clean_novel_text_with_options(
+            &raw,
+            enable_builtin,
+            custom_rules,
+            extra_regex,
+            false,
+        );
         let preview = cleaned
             .paragraphs
             .iter()
@@ -707,5 +730,25 @@ mod tests {
             "https://site.com/book1/100.html",
             "https://other.com/book2/100_2.html"
         ));
+    }
+
+    #[test]
+    fn dedup_search_results_keeps_first_normalized_url_in_order() {
+        let item = |src: &str, url: &str| SearchResultItem {
+            source_id: src.to_string(),
+            source_name: src.to_string(),
+            title: format!("title-{src}"),
+            author: "author".to_string(),
+            book_url: url.to_string(),
+        };
+        let merged = vec![
+            item("s1", "https://mirror.example.com/novel/777/"),
+            item("s2", " https://mirror.example.com/novel/777 "),
+            item("s3", "https://other.example.com/novel/888"),
+        ];
+        let out = dedup_search_results(merged);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].source_id, "s1");
+        assert_eq!(out[1].source_id, "s3");
     }
 }

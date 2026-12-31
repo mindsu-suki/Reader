@@ -231,6 +231,17 @@ export function isValidHexColor(hex: string): boolean {
   return normalizeHexColor(hex) !== null;
 }
 
+/**
+ * Filter keystroke-level HEX drafts without expanding 3-digit colors mid-typing.
+ * Returns null for disallowed characters or >6 hex digits; otherwise a draft starting
+ * with `#` (empty string stays empty so clearing then typing `#` does not yield `##`).
+ */
+export function normalizeHexDraftInput(raw: string): string | null {
+  if (typeof raw !== 'string' || !/^#?[0-9a-fA-F]{0,6}$/.test(raw)) return null;
+  if (raw === '' || raw === '#') return raw;
+  return `#${raw.replace(/^#/, '')}`;
+}
+
 function parseHexRgb(hex: string): [number, number, number] {
   const raw = (typeof hex === 'string' ? hex : '').trim().replace(/^#/, '');
   let full = '1E1F22';

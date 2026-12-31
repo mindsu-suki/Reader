@@ -5,6 +5,7 @@ import { applyBlendTheme, getPresetById } from '../themes/ideThemes';
 import { describeAutoReadMode } from '../utils/autoRead';
 import { formatHotkeyLabel } from '../utils/hotkeys';
 import { isAiConfigured, shouldTriggerAutoMemory } from '../utils/aiHelpers';
+import { sanitizeAppSettings } from '../utils/settingsSanitize';
 import {
   AiMemorySyncResult,
   AiUsageStats,
@@ -85,6 +86,7 @@ interface ReaderStore {
   refreshingChapters: boolean;
   exportingBook: boolean;
   chapterError: string | null;
+  chapterErrorChapterIndex: number | null;
   streamNextError: string | null;
 
   activeModal: ModalKind;
@@ -102,6 +104,7 @@ interface ReaderStore {
     patch: Partial<AppSettings>,
     options?: { debounce?: boolean },
   ) => Promise<boolean>;
+  flushPendingSettings: () => Promise<void>;
   applyPreset: (presetId: string) => Promise<void>;
 
   // Dual-window silent sync handlers (from Rust events)
@@ -117,6 +120,7 @@ interface ReaderStore {
   openBook: (bookId: string, chapterIndex?: number, scrollRatio?: number) => Promise<void>;
   loadBookChaptersOnly: (bookId: string) => Promise<void>;
   loadChapter: (chapterIndex: number, forceRefresh?: boolean, scrollRatio?: number) => Promise<void>;
+  retryFailedChapter: () => Promise<void>;
   loadNextInStream: () => Promise<boolean>;
   loadPrevInStream: () => Promise<boolean>;
   clearPendingScrollRatio: () => void;
@@ -171,7 +175,7 @@ interface ReaderStore {
       onError?: (message: string) => void;
     },
   ) => Promise<AiMemorySyncResult | null>;
-  clearBookMemory: (bookId: string) => Promise<void>;
+  clearBookMemory: (bookId: string) => Promise<boolean>;
   clearAllAiCache: () => Promise<void>;
   applyRefinedChapter: (chapter: ChapterContent) => void;
   pauseAutoMemoryDwell: () => void;
@@ -199,6 +203,7 @@ let settingsSaveSeq = 0;
 let sourcesSaveSeq = 0;
 
 let settingsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let retryChapterInFlight = false;
 let pendingSettingsSnapshot: AppSettings | null = null;
 let pendingSettingsSeq = 0;
 let pendingSettingsRollback: AppSettings | null = null;
@@ -355,7 +360,30 @@ function flushProgressInternal() {
   if (!pendingProgress) return;
   const p = pendingProgress;
   pendingProgress = null;
-  void api.updateBookProgress(p.bookId, p.chapterIndex, p.scrollRatio, p.chapterTitle);
+  void api.updateBookProgress(p.bookId, p.chapterIndex, p.scrollRatio, p.chapterTitle).catch(() => undefined);
+}
+
+function ensureActiveBookLoadedAfterDelete(get: () => ReaderStore, activeAtStart: string | null): void {
+  const st = get();
+  const curActive = st.activeBookId;
+  if (!curActive || !st.books.some((b) => b.id === curActive)) return;
+  if (isPanelWindow()) {
+    if (st.chaptersBookId !== curActive && st.chapters.length === 0) {
+      void st.loadBookChaptersOnly(curActive).catch(() => undefined);
+    }
+    return;
+  }
+  // If chapters already loaded or an openBook/loadChapter is in-flight, avoid duplicate openBook.
+  if (st.chapters.length > 0 || st.loadingChapter || st.chaptersBookId === curActive) return;
+  const book = st.books.find((b) => b.id === curActive);
+  const keepLocalProgress = activeAtStart !== null && activeAtStart === curActive;
+  void st
+    .openBook(
+      curActive,
+      keepLocalProgress ? st.activeChapterIndex : (book?.currentChapter ?? 0),
+      keepLocalProgress ? undefined : (book?.scrollRatio ?? 0),
+    )
+    .catch(() => undefined);
 }
 
 export const useReaderStore = create<ReaderStore>((set, get) => ({
@@ -379,6 +407,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   refreshingChapters: false,
   exportingBook: false,
   chapterError: null,
+  chapterErrorChapterIndex: null,
   streamNextError: null,
 
   activeModal: null,
@@ -406,7 +435,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const boot = await api.bootstrap();
-          const merged: AppSettings = { ...DEFAULT_SETTINGS, ...boot.settings };
+          const merged: AppSettings = sanitizeAppSettings(boot.settings, DEFAULT_SETTINGS);
           applyBlendTheme(merged);
 
           const firstBook =
@@ -449,12 +478,20 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   syncExternalSettings(incoming) {
-    const merged: AppSettings = { ...DEFAULT_SETTINGS, ...incoming };
+    // External sync supersedes in-flight local saves and pending debounce snapshots.
+    settingsSaveSeq++;
+    if (settingsSaveTimer) {
+      clearTimeout(settingsSaveTimer);
+      settingsSaveTimer = null;
+    }
+    pendingSettingsSnapshot = null;
+    pendingSettingsRollback = null;
+    const merged: AppSettings = sanitizeAppSettings(incoming, get().settings);
     set({ settings: merged });
     applyBlendTheme(merged);
     if (!isPanelWindow()) {
-      void api.windowSetAlwaysOnTop(merged.alwaysOnTop);
-      void api.windowSetSkipTaskbar(merged.skipTaskbar);
+      void api.windowSetAlwaysOnTop(merged.alwaysOnTop).catch(() => undefined);
+      void api.windowSetSkipTaskbar(merged.skipTaskbar).catch(() => undefined);
     }
   },
 
@@ -477,8 +514,18 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         loadingNext: false,
         loadingPrev: false,
         chapterError: null,
+        chapterErrorChapterIndex: null,
         streamNextError: null,
       });
+      if (nextActive) {
+        if (isPanelWindow()) {
+          void get().loadBookChaptersOnly(nextActive).catch(() => undefined);
+        } else {
+          void get()
+            .openBook(nextActive, activeBook?.currentChapter ?? 0, activeBook?.scrollRatio ?? 0)
+            .catch(() => undefined);
+        }
+      }
       return;
     }
 
@@ -521,6 +568,10 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   async updateSettings(patch, options) {
+    if (!options?.debounce) {
+      // Persist any pending debounced slider/input values before applying an immediate save.
+      await get().flushPendingSettings();
+    }
     const prev = get().settings;
     const next = { ...prev, ...patch };
     const mySeq = ++settingsSaveSeq;
@@ -529,10 +580,10 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     applyBlendTheme(next);
     if (!isPanelWindow()) {
       if (patch.alwaysOnTop !== undefined) {
-        void api.windowSetAlwaysOnTop(patch.alwaysOnTop);
+        void api.windowSetAlwaysOnTop(patch.alwaysOnTop).catch(() => undefined);
       }
       if (patch.skipTaskbar !== undefined) {
-        void api.windowSetSkipTaskbar(patch.skipTaskbar);
+        void api.windowSetSkipTaskbar(patch.skipTaskbar).catch(() => undefined);
       }
     }
 
@@ -545,40 +596,10 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       if (settingsSaveTimer) clearTimeout(settingsSaveTimer);
       settingsSaveTimer = setTimeout(() => {
         settingsSaveTimer = null;
-        const snap = pendingSettingsSnapshot;
-        const seq = pendingSettingsSeq;
-        const rb = pendingSettingsRollback ?? prev;
-        pendingSettingsSnapshot = null;
-        if (!snap) return;
-        void (async () => {
-          try {
-            await api.saveSettings(snap);
-            if (seq === settingsSaveSeq) {
-              pendingSettingsRollback = null;
-            }
-          } catch (err) {
-            if (seq === settingsSaveSeq) {
-              pendingSettingsRollback = null;
-              set({ settings: rb });
-              applyBlendTheme(rb);
-              if (!isPanelWindow()) {
-                void api.windowSetAlwaysOnTop(rb.alwaysOnTop);
-                void api.windowSetSkipTaskbar(rb.skipTaskbar);
-              }
-              get().notify(`保存设置失败: ${String(err)}`, 'error');
-            }
-          }
-        })();
+        void get().flushPendingSettings();
       }, 220);
       return true;
     }
-
-    if (settingsSaveTimer) {
-      clearTimeout(settingsSaveTimer);
-      settingsSaveTimer = null;
-    }
-    pendingSettingsSnapshot = null;
-    pendingSettingsRollback = null;
 
     try {
       await api.saveSettings(next);
@@ -589,15 +610,42 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         applyBlendTheme(prev);
         if (!isPanelWindow()) {
           if (patch.alwaysOnTop !== undefined) {
-            void api.windowSetAlwaysOnTop(prev.alwaysOnTop);
+            void api.windowSetAlwaysOnTop(prev.alwaysOnTop).catch(() => undefined);
           }
           if (patch.skipTaskbar !== undefined) {
-            void api.windowSetSkipTaskbar(prev.skipTaskbar);
+            void api.windowSetSkipTaskbar(prev.skipTaskbar).catch(() => undefined);
           }
         }
         get().notify(`保存设置失败: ${String(err)}`, 'error');
       }
       return false;
+    }
+  },
+
+  async flushPendingSettings() {
+    if (settingsSaveTimer) {
+      clearTimeout(settingsSaveTimer);
+      settingsSaveTimer = null;
+    }
+    const snap = pendingSettingsSnapshot;
+    const seq = pendingSettingsSeq;
+    const rb = pendingSettingsRollback;
+    pendingSettingsSnapshot = null;
+    pendingSettingsRollback = null;
+    if (!snap) return;
+    try {
+      await api.saveSettings(snap);
+    } catch (err) {
+      // Only roll back if no newer settings change or external sync happened meanwhile.
+      if (seq === settingsSaveSeq && rb) {
+        set({ settings: rb });
+        applyBlendTheme(rb);
+        if (!isPanelWindow()) {
+          void api.windowSetAlwaysOnTop(rb.alwaysOnTop).catch(() => undefined);
+          void api.windowSetSkipTaskbar(rb.skipTaskbar).catch(() => undefined);
+        }
+        get().notify(`保存设置失败: ${String(err)}`, 'error');
+      }
     }
   },
 
@@ -622,7 +670,9 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
   setActiveModal(modal) {
     if (modal && isTauriRuntime() && !isPanelWindow() && !isMobileRuntime()) {
-      void api.openPanelWindow(modal);
+      void api.openPanelWindow(modal).catch((err) => {
+        get().notify('打开管理面板失败: ' + String(err), 'error');
+      });
       return;
     }
     set({ activeModal: modal });
@@ -650,33 +700,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
   flushPendingProgress() {
     flushProgressInternal();
-    if (settingsSaveTimer && pendingSettingsSnapshot) {
-      clearTimeout(settingsSaveTimer);
-      settingsSaveTimer = null;
-      const snap = pendingSettingsSnapshot;
-      const seq = pendingSettingsSeq;
-      const rb = pendingSettingsRollback ?? get().settings;
-      pendingSettingsSnapshot = null;
-      void (async () => {
-        try {
-          await api.saveSettings(snap);
-          if (seq === settingsSaveSeq) {
-            pendingSettingsRollback = null;
-          }
-        } catch (err) {
-          if (seq === settingsSaveSeq) {
-            pendingSettingsRollback = null;
-            set({ settings: rb });
-            applyBlendTheme(rb);
-            if (!isPanelWindow()) {
-              void api.windowSetAlwaysOnTop(rb.alwaysOnTop);
-              void api.windowSetSkipTaskbar(rb.skipTaskbar);
-            }
-            get().notify(`保存设置失败: ${String(err)}`, 'error');
-          }
-        }
-      })();
-    }
+    void get().flushPendingSettings();
   },
 
   async loadBookChaptersOnly(bookId) {
@@ -699,7 +723,9 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   async openBook(bookId, chapterIndex, scrollRatio) {
     if (isPanelWindow() && isTauriRuntime()) {
       await get().loadBookChaptersOnly(bookId);
-      void api.navigateMainWindow(bookId, chapterIndex, scrollRatio);
+      void api.navigateMainWindow(bookId, chapterIndex, scrollRatio).catch((err) => {
+        get().notify(`主窗口跳转书籍失败: ${String(err)}`, 'error');
+      });
       return;
     }
 
@@ -723,13 +749,14 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       chaptersBookId: null,
       chapters: [],
       chapterError: null,
+      chapterErrorChapterIndex: null,
       streamNextError: null,
       loadingChapter: true,
       loadingNext: false,
       loadingPrev: false,
       loadedChapters: [],
     });
-    void get().updateSettings({ activeBookId: bookId });
+    void get().updateSettings({ activeBookId: bookId }).catch(() => undefined);
     void get().refreshBookMemoryIndex(bookId);
     dwellTracker = {
       bookId,
@@ -762,15 +789,22 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
   async loadChapter(chapterIndex, forceRefresh = false, scrollRatio = 0) {
     const { activeBookId, chapters } = get();
+    if (
+      !Number.isInteger(chapterIndex) ||
+      chapterIndex < 0 ||
+      (chapters.length > 0 && chapterIndex >= chapters.length)
+    ) {
+      return;
+    }
     if (!activeBookId) return;
 
     if (isPanelWindow() && isTauriRuntime()) {
       set({ activeChapterIndex: chapterIndex });
-      void api.navigateMainWindow(activeBookId, chapterIndex, scrollRatio);
+      void api.navigateMainWindow(activeBookId, chapterIndex, scrollRatio).catch((err) => {
+        get().notify(`主窗口切换章节失败: ${String(err)}`, 'error');
+      });
       return;
     }
-
-    if (chapters.length > 0 && (chapterIndex < 0 || chapterIndex >= chapters.length)) return;
 
     // Jumping explicitly supersedes any pending debounced progress save for this book
     cancelPendingProgress(activeBookId);
@@ -810,6 +844,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       loadingNext: false,
       loadingPrev: false,
       chapterError: null,
+      chapterErrorChapterIndex: null,
       streamNextError: null,
     });
 
@@ -840,6 +875,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
           c.index === chapterIndex ? { ...c, cached: true } : c,
         ),
         loadingChapter: false,
+        chapterErrorChapterIndex: null,
       });
       if (!forceRefresh && prevChapter !== chapterIndex) {
         get().recordChapterTransitionForAutoMemory(
@@ -851,11 +887,26 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       } else {
         ensureDwell(activeBookId, chapterIndex);
       }
-      void api.updateBookProgress(activeBookId, chapterIndex, clampedRatio, content.title);
+      void api.updateBookProgress(activeBookId, chapterIndex, clampedRatio, content.title).catch(() => undefined);
     } catch (err) {
       if (seq !== chapterLoadSeq || get().activeBookId !== activeBookId) return;
-      set({ loadingChapter: false, chapterError: String(err) });
+      set({
+        loadingChapter: false,
+        chapterError: String(err),
+        chapterErrorChapterIndex: chapterIndex,
+      });
       get().notify(`加载失败: ${String(err)}`, 'error');
+    }
+  },
+
+  async retryFailedChapter() {
+    if (retryChapterInFlight) return;
+    retryChapterInFlight = true;
+    try {
+      const target = get().chapterErrorChapterIndex ?? get().activeChapterIndex;
+      await get().loadChapter(target, false, 0);
+    } finally {
+      retryChapterInFlight = false;
     }
   },
 
@@ -1108,7 +1159,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       : [book, ...get().books];
     const autoOpen = options?.autoOpen ?? true;
     if (!autoOpen) {
-      set({ books, activeBookId: book.id });
+      set({ books });
       return;
     }
     set({ books });
@@ -1116,6 +1167,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   async deleteBook(bookId) {
+    const activeAtStart = get().activeBookId;
     try {
       cancelPendingProgress(bookId);
       clearPendingAutoQueue(bookId);
@@ -1146,10 +1198,12 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
             loadingNext: false,
             loadingPrev: false,
             chapterError: null,
+            chapterErrorChapterIndex: null,
             streamNextError: null,
           });
         }
       }
+      ensureActiveBookLoadedAfterDelete(get, activeAtStart);
       get().notify('已移除书籍及缓存', 'info');
     } catch (err) {
       get().notify(`移除书籍失败: ${String(err)}`, 'error');
@@ -1160,6 +1214,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
     const targets = Array.from(new Set(bookIds)).filter((id) => id && id !== 'demo-guide');
     if (targets.length === 0) return [];
 
+    const activeAtStart = get().activeBookId;
     const deletedIds: string[] = [];
     const failedIds: string[] = [];
     for (const id of targets) {
@@ -1202,6 +1257,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
               loadingNext: false,
               loadingPrev: false,
               chapterError: null,
+              chapterErrorChapterIndex: null,
               streamNextError: null,
             });
             await get().loadBookChaptersOnly(nextActive);
@@ -1218,10 +1274,12 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
             loadingNext: false,
             loadingPrev: false,
             chapterError: null,
+            chapterErrorChapterIndex: null,
             streamNextError: null,
           });
         }
       }
+      ensureActiveBookLoadedAfterDelete(get, activeAtStart);
     }
 
     if (failedIds.length > 0 && deletedIds.length > 0) {
@@ -1510,7 +1568,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   async clearBookMemory(bookId) {
-    if (!bookId) return;
+    if (!bookId) return false;
     clearPendingAutoQueue(bookId);
     bumpBookClearSeq(bookId);
     try {
@@ -1519,9 +1577,11 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
         memoryCountsByBook: omitRecordKeys(get().memoryCountsByBook, [bookId]),
         memorizedChaptersByBook: omitRecordKeys(get().memorizedChaptersByBook, [bookId]),
       });
-      get().notify('已清空本书 AI 记忆', 'info');
+      get().notify('已清空本书 AI 记忆', 'success');
+      return true;
     } catch (err) {
       get().notify(`清空记忆失败: ${String(err)}`, 'error');
+      return false;
     }
   },
 
