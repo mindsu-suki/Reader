@@ -6,6 +6,9 @@ export interface MobileSheetProps {
   onClose: () => void;
   title?: string;
   maxHeightClass?: string;
+  centered?: boolean;
+  dialogClassName?: string;
+  dialogStyle?: React.CSSProperties;
   surfaceBg: string;
   textColor: string;
   borderColor: string;
@@ -27,6 +30,9 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
   onClose,
   title,
   maxHeightClass = 'max-h-[82dvh]',
+  centered = false,
+  dialogClassName,
+  dialogStyle,
   surfaceBg,
   textColor,
   borderColor,
@@ -35,6 +41,8 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
   const backdropPointerDownRef = useRef(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
@@ -57,8 +65,10 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
+        e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -71,7 +81,7 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
         prev.focus();
       }
     };
-  }, [open, onClose]);
+  }, [open]);
 
   const handleDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key !== 'Tab') return;
@@ -102,7 +112,13 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col justify-end">
+    <div
+      className={
+        centered
+          ? 'fixed inset-0 z-50 flex items-center justify-center p-3'
+          : 'fixed inset-0 z-50 flex flex-col justify-end'
+      }
+    >
       <div
         className="absolute inset-0 bg-black/45 transition-opacity touch-none"
         onPointerDown={() => {
@@ -125,25 +141,33 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
         onPointerDown={() => {
           backdropPointerDownRef.current = false;
         }}
-        className={`relative w-full rounded-t-2xl border-t shadow-2xl flex flex-col overflow-hidden safe-pb outline-none ${maxHeightClass}`}
+        className={`relative w-full flex flex-col overflow-hidden outline-none ${
+          centered
+            ? `rounded-xl border shadow-2xl ${maxHeightClass}`
+            : `rounded-t-2xl border-t shadow-2xl safe-pb ${maxHeightClass}`
+        } ${dialogClassName ?? ''}`}
         style={{
           backgroundColor: surfaceBg,
           color: textColor,
           borderColor,
-          animation: 'slideUpSheet 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+          animation: centered ? undefined : 'slideUpSheet 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+          ...dialogStyle,
         }}
       >
-        {/* Drag handle indicator */}
-        <div className="flex justify-center pt-2.5 pb-1 shrink-0">
-          <div
-            className="w-9 h-1 rounded-full opacity-35"
-            style={{ backgroundColor: textColor }}
-          />
-        </div>
+        {!centered && (
+          <div className="flex justify-center pt-2.5 pb-1 shrink-0">
+            <div
+              className="w-9 h-1 rounded-full opacity-35"
+              style={{ backgroundColor: textColor }}
+            />
+          </div>
+        )}
 
         {title && (
           <div
-            className="px-4 pb-2.5 pt-1 border-b flex items-center justify-between shrink-0"
+            className={`px-4 border-b flex items-center justify-between shrink-0 ${
+              centered ? 'py-2.5' : 'pb-2.5 pt-1'
+            }`}
             style={{ borderColor }}
           >
             <span className="font-semibold text-sm">{title}</span>

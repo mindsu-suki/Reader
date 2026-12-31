@@ -943,8 +943,9 @@ pub fn select_candidate_context(
     chapter_text: &str,
     chapter_index: usize,
 ) -> Vec<String> {
+    const MAX_CANDIDATES: usize = 30;
     let mut out: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
 
     // Spoiler map from AI memory for chapters after chapter_index.
     let mut redacted_names: HashMap<String, bool> = HashMap::new();
@@ -957,10 +958,28 @@ pub fn select_candidate_context(
         }
     }
 
-    let push_candidate = |s: String, out: &mut Vec<String>, seen: &mut HashSet<String>| {
-        if out.len() < 30 && seen.insert(s.clone()) {
+    let push_candidate = |s: String, id: &str, out: &mut Vec<String>, seen_ids: &mut HashSet<String>| {
+        if out.len() < MAX_CANDIDATES && seen_ids.insert(id.to_string()) {
             out.push(s);
         }
+    };
+    let format_character = |c: &RoleCharacter, suffix: &str, redact_aliases: bool| {
+        let gender_cn = if c.gender == "female" {
+            "女"
+        } else if c.gender == "male" {
+            "男"
+        } else {
+            "未知"
+        };
+        let alias_str = if redact_aliases {
+            String::new()
+        } else {
+            c.aliases.join("/")
+        };
+        format!(
+            "{}（ID:{}，{}，性别:{}，别名:{}{}）",
+            c.name, c.id, c.tier, gender_cn, alias_str, suffix
+        )
     };
 
     // 1) Direct name/alias matches in chapter text (up to 15).
@@ -974,55 +993,73 @@ pub fn select_candidate_context(
         .collect();
     direct.sort_by(|a, b| b.last_chapter.cmp(&a.last_chapter));
     for c in direct.into_iter().take(15) {
-        let gender_cn = if c.gender == "female" { "女" } else if c.gender == "male" { "男" } else { "未知" };
-        push_candidate(
-            format!("{}（ID:{}，{}，性别:{}，别名:{}）", c.name, c.id, c.tier, gender_cn, c.aliases.join("/")),
-            &mut out,
-            &mut seen,
-        );
+        let s = format_character(c, "，本章出场", false);
+        push_candidate(s, &c.id, &mut out, &mut seen_ids);
     }
 
-    // 2) Recently active characters within 5 chapters (up to 8).
+    // 2) Other known characters sorted by nearest real appearance (up to 10).
     let mut recent: Vec<&RoleCharacter> = characters
         .iter()
-        .filter(|c| !c.archived && c.first_chapter <= chapter_index)
-        .filter(|c| chapter_index.saturating_sub(c.last_chapter) <= 5)
+        .filter(|c| c.first_chapter <= chapter_index && !seen_ids.contains(&c.id))
         .collect();
-    recent.sort_by(|a, b| b.last_chapter.cmp(&a.last_chapter));
-    for c in recent.into_iter().take(8) {
-        let gender_cn = if c.gender == "female" { "女" } else if c.gender == "male" { "男" } else { "未知" };
-        push_candidate(
-            format!("{}（ID:{}，{}，性别:{}，别名:{}）", c.name, c.id, c.tier, gender_cn, c.aliases.join("/")),
-            &mut out,
-            &mut seen,
-        );
+    recent.sort_by(|a, b| {
+        let last_a = a.last_chapter.min(chapter_index);
+        let last_b = b.last_chapter.min(chapter_index);
+        (chapter_index - last_a)
+            .cmp(&(chapter_index - last_b))
+            .then_with(|| b.last_chapter.cmp(&a.last_chapter))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    for c in recent.into_iter().take(10) {
+        let last = c.last_chapter.min(chapter_index);
+        let gap = chapter_index - last;
+        let suffix = format!("，最近出场:第{last}章(距本章{gap}章)");
+        let s = format_character(c, &suffix, false);
+        push_candidate(s, &c.id, &mut out, &mut seen_ids);
     }
 
-    // 3) Core/important characters (up to 5, filtered for spoilers).
+    // 3) S-tier core characters to fill up to 5 slots (filtered for spoilers).
     let mut core: Vec<&RoleCharacter> = characters
         .iter()
-        .filter(|c| c.first_chapter <= chapter_index && matches!(c.tier.as_str(), "S" | "A"))
+        .filter(|c| {
+            c.first_chapter <= chapter_index
+                && c.tier == "S"
+                && !seen_ids.contains(&c.id)
+        })
         .collect();
     core.sort_by(|a, b| b.dialogue_chapter_count.cmp(&a.dialogue_chapter_count));
-    for c in core.into_iter().take(5) {
+    let mut core_added = 0usize;
+    for c in core {
+        if core_added >= 5 {
+            break;
+        }
+        let before_len = out.len();
         let redacted = redacted_names.get(&c.name).copied().unwrap_or(false);
-        let alias_str = if redacted { String::new() } else { c.aliases.join("/") };
-        let gender_cn = if c.gender == "female" { "女" } else if c.gender == "male" { "男" } else { "未知" };
-        push_candidate(
-            format!("{}（ID:{}，{}，性别:{}，别名:{}）", c.name, c.id, c.tier, gender_cn, alias_str),
-            &mut out,
-            &mut seen,
-        );
+        let s = format_character(c, "", redacted);
+        push_candidate(s, &c.id, &mut out, &mut seen_ids);
+        if out.len() > before_len {
+            core_added += 1;
+        }
     }
 
-    // 4) Fill remaining budget (up to 2 extra) from recent index entries not yet covered.
+    // 4) Up to 2 temporary characters from character-index.json appearing in this chapter.
     let mut idx_recent: Vec<&CharacterIndexEntry> = index
         .iter()
-        .filter(|e| chapter_text.contains(&e.name))
+        .filter(|e| {
+            e.first_chapter <= chapter_index
+                && (chapter_text.contains(&e.name)
+                    || e.aliases.iter().any(|a| !a.is_empty() && chapter_text.contains(a)))
+                && !seen_ids.contains(&e.key)
+        })
         .collect();
     idx_recent.sort_by(|a, b| b.last_chapter.cmp(&a.last_chapter));
     for e in idx_recent.into_iter().take(2) {
-        push_candidate(format!("{}（临时角色，性别:{}）", e.name, e.gender), &mut out, &mut seen);
+        push_candidate(
+            format!("{}（临时角色，性别:{}）", e.name, e.gender),
+            &e.key,
+            &mut out,
+            &mut seen_ids,
+        );
     }
 
     out

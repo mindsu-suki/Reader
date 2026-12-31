@@ -737,3 +737,536 @@ fn preexisting_locked_and_index_narrator_conflicts_rebind_in_preview_and_commit(
     }
 }
 
+#[test]
+fn speaker_rules_prefer_preposition_subject_over_object() {
+    let known = vec!["林凡".to_string(), "柳如烟".to_string()];
+
+    let hit_a = extract_speaker_from_narration("林凡对柳如烟说：", &known, true).unwrap();
+    assert_eq!(hit_a.0, "林凡");
+    assert!((hit_a.1 - 0.96).abs() < f32::EPSILON);
+
+    let known_chars = vec![
+        RoleCharacter {
+            id: "c-lf".into(),
+            name: "林凡".into(),
+            tier: "S".into(),
+            first_chapter: 0,
+            last_chapter: 0,
+            ..Default::default()
+        },
+        RoleCharacter {
+            id: "c-lry".into(),
+            name: "柳如烟".into(),
+            tier: "S".into(),
+            gender: "female".into(),
+            first_chapter: 0,
+            last_chapter: 0,
+            ..Default::default()
+        },
+    ];
+    let pieces_a = vec![
+        piece(1, "narration", "林凡对柳如烟说："),
+        piece(2, "dialogue", "“你先走。”"),
+    ];
+    let anns_a = heuristic_assignments(&pieces_a, &known_chars, 0);
+    assert_eq!(anns_a[1].speaker, "林凡");
+    assert!((anns_a[1].confidence - 0.96).abs() < f32::EPSILON);
+
+    let hit_b = extract_speaker_from_narration("柳如烟向林凡问道：“你要去哪？”", &known, true).unwrap();
+    assert_eq!(hit_b.0, "柳如烟");
+    assert!(hit_b.1 >= 0.85);
+
+    let pieces_b = vec![piece(1, "dialogue", "柳如烟向林凡问道：“你要去哪？”")];
+    let anns_b = heuristic_assignments(&pieces_b, &known_chars, 0);
+    assert_eq!(anns_b[0].speaker, "柳如烟");
+    assert!(anns_b[0].confidence >= 0.85);
+
+    let unknown_prep = extract_speaker_from_narration(
+        "王管事向赵掌柜低声说道：“……”",
+        &[],
+        true,
+    )
+    .unwrap();
+    assert_eq!(unknown_prep.0, "王管事", "got {}", unknown_prep.0);
+    assert!(unknown_prep.1 < 0.85);
+
+    // End-to-end: with 林凡、柳如烟 known in memory, 用例 A must resolve locally without AI.
+    let root = temp_dir("case_a_no_ai");
+    let storage = Storage::new_for_test(root.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let runner: AiRunner = Arc::new(move |_m, _model, _mt, _t, _lim, _count, _to| {
+        let c = calls_c.clone();
+        Box::pin(async move {
+            c.fetch_add(1, Ordering::SeqCst);
+            Ok("{}".to_string())
+        })
+    });
+    let ctx = AnalyzeContext {
+        storage,
+        settings: settings_with_ai(),
+        book_id: "book-case-a".into(),
+        chapter_index: 0,
+        title: "第一章".into(),
+        paragraphs: vec!["林凡对柳如烟说：“你先走。”".into()],
+        pieces: pieces_a,
+        narrator_voice: "zh-CN-YunjianNeural".into(),
+        preview_only: false,
+        force: false,
+        request_id: None,
+        memory: BookAiMemory {
+            characters: vec![
+                crate::models::MemoryCharacter {
+                    name: "林凡".into(),
+                    first_chapter: 0,
+                    last_chapter: 0,
+                    ..Default::default()
+                },
+                crate::models::MemoryCharacter {
+                    name: "柳如烟".into(),
+                    first_chapter: 0,
+                    last_chapter: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let res = rt.block_on(run_analysis_with_runner(ctx, runner)).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "高置信度已知人物不应送 AI");
+    assert!(res.segments.iter().any(|s| s.id == 2 && s.speaker_name == "林凡"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn dialogue_narration_dialogue_does_not_reuse_consumed_narration() {
+    let known_chars = vec![RoleCharacter {
+        id: "c-linfan".into(),
+        name: "林凡".into(),
+        tier: "S".into(),
+        first_chapter: 0,
+        last_chapter: 0,
+        ..Default::default()
+    }];
+    let pieces = vec![
+        piece(1, "dialogue", "“你先走。”"),
+        piece(2, "narration", "林凡说道。"),
+        piece(3, "dialogue", "“那你呢？”"),
+    ];
+    let anns = heuristic_assignments(&pieces, &known_chars, 0);
+    assert_eq!(anns[0].speaker, "林凡");
+    assert!(anns[0].confidence >= 0.85);
+    assert!(
+        anns[2].confidence < 0.85 || anns[2].is_generic || anns[2].speaker != "林凡",
+        "D3 must not inherit speaker from consumed middle narration: {:?}",
+        anns[2]
+    );
+
+    let root = temp_dir("dnd_ai_handoff");
+    let storage = Storage::new_for_test(root.clone());
+    let dir = storage.book_tts_roles_dir("book-dnd").unwrap();
+    save_characters(&dir, &known_chars).unwrap();
+
+    let seen_prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_c = seen_prompts.clone();
+    let runner: AiRunner = Arc::new(move |messages, _m, _mt, _t, _lim, _count, _to| {
+        let prompt = messages
+            .iter()
+            .find(|t| t.role == "user")
+            .map(|t| t.content.clone())
+            .unwrap_or_default();
+        seen_c.lock().unwrap().push(prompt.clone());
+        Box::pin(async move {
+            assert!(prompt.contains("[id=3] D*"), "D3 should be marked as AI target:\n{prompt}");
+            assert!(!prompt.contains("[id=1] D*"), "D1 is locally resolved and should not be D*");
+            Ok("{\"assignments\":[{\"id\":3,\"speaker\":\"柳如烟\",\"isGeneric\":false,\"emotion\":\"surprised\",\"confidence\":0.93,\"gender\":\"female\",\"ageGroup\":\"young_adult\",\"personality\":[],\"importance\":\"A\",\"isNarration\":false}]}".to_string())
+        })
+    });
+    let ctx = AnalyzeContext {
+        storage,
+        settings: settings_with_ai(),
+        book_id: "book-dnd".to_string(),
+        chapter_index: 0,
+        title: "第一章".to_string(),
+        paragraphs: vec!["“你先走。”林凡说道。“那你呢？”".to_string()],
+        pieces,
+        narrator_voice: "zh-CN-YunjianNeural".into(),
+        preview_only: false,
+        force: false,
+        request_id: None,
+        memory: BookAiMemory {
+            characters: vec![
+                crate::models::MemoryCharacter {
+                    name: "林凡".into(),
+                    first_chapter: 0,
+                    last_chapter: 0,
+                    ..Default::default()
+                },
+                crate::models::MemoryCharacter {
+                    name: "柳如烟".into(),
+                    first_chapter: 0,
+                    last_chapter: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let res = rt.block_on(run_analysis_with_runner(ctx, runner)).unwrap();
+    assert_eq!(seen_prompts.lock().unwrap().len(), 1);
+    let s1 = res.segments.iter().find(|s| s.id == 1).unwrap();
+    let s3 = res.segments.iter().find(|s| s.id == 3).unwrap();
+    assert_eq!(s1.speaker_name, "林凡");
+    assert!(!s3.is_narration);
+    assert_eq!(s3.speaker_name, "柳如烟");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn candidate_context_orders_recently_seen_over_distant_high_tier() {
+    let chars = vec![
+        RoleCharacter {
+            id: "char-b".into(),
+            name: "乙配".into(),
+            tier: "B".into(),
+            gender: "male".into(),
+            first_chapter: 0,
+            last_chapter: 59,
+            dialogue_chapter_count: 3,
+            ..Default::default()
+        },
+        RoleCharacter {
+            id: "char-a".into(),
+            name: "甲尊".into(),
+            tier: "A".into(),
+            gender: "male".into(),
+            first_chapter: 0,
+            last_chapter: 20,
+            dialogue_chapter_count: 20,
+            ..Default::default()
+        },
+        RoleCharacter {
+            id: "char-here".into(),
+            name: "本章人".into(),
+            tier: "C".into(),
+            gender: "female".into(),
+            first_chapter: 0,
+            last_chapter: 60,
+            ..Default::default()
+        },
+    ];
+    let out = select_candidate_context(
+        &chars,
+        &[],
+        &BookAiMemory::default(),
+        "本章人出现在这里。",
+        60,
+    );
+    let pos_here = out.iter().position(|s| s.starts_with("本章人（ID:char-here")).unwrap();
+    let pos_b = out.iter().position(|s| s.starts_with("乙配（ID:char-b")).unwrap();
+    let pos_a = out.iter().position(|s| s.starts_with("甲尊（ID:char-a")).unwrap();
+    assert!(pos_here < pos_b && pos_b < pos_a, "unexpected order: {out:?}");
+    assert!(out[pos_here].contains("本章出场"));
+    assert!(out[pos_b].contains("最近出场:第59章(距本章1章)"), "{}", out[pos_b]);
+    assert!(out[pos_a].contains("最近出场:第20章(距本章40章)"), "{}", out[pos_a]);
+}
+
+#[test]
+fn unresolved_cache_retries_failed_ai_then_hits_complete_cache() {
+    let root = temp_dir("unresolved_retry");
+    let storage = Storage::new_for_test(root.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let runner: AiRunner = Arc::new(move |_m, _model, _mt, _t, _lim, _count, _to| {
+        let n = calls_c.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if n == 0 {
+                Err("模拟 AI 首次超时".to_string())
+            } else {
+                Ok("{\"assignments\":[{\"id\":2,\"speaker\":\"柳如烟\",\"isGeneric\":false,\"emotion\":\"cold\",\"confidence\":0.95,\"gender\":\"female\",\"ageGroup\":\"young_adult\",\"personality\":[\"清冷\"],\"importance\":\"S\",\"isNarration\":false}]}".to_string())
+            }
+        })
+    });
+    let pieces = vec![
+        piece(1, "narration", "夜风掠过庭院。"),
+        piece(2, "dialogue", "“谁在那里？”"),
+    ];
+    let make_ctx = || AnalyzeContext {
+        storage: storage.clone(),
+        settings: settings_with_ai(),
+        book_id: "book-unresolved".to_string(),
+        chapter_index: 0,
+        title: "第一章".to_string(),
+        paragraphs: vec!["夜风掠过庭院。“谁在那里？”".to_string()],
+        pieces: pieces.clone(),
+        narrator_voice: "zh-CN-YunjianNeural".into(),
+        preview_only: false,
+        force: false,
+        request_id: None,
+        memory: BookAiMemory::default(),
+    };
+    let dir = storage.book_tts_roles_dir("book-unresolved").unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let first = run_analysis_with_runner(make_ctx(), runner.clone()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(first.segments.iter().any(|s| s.id == 2 && !s.is_narration));
+        let cache1 = load_chapter_cache(&dir, 0).unwrap();
+        assert_eq!(cache1.unresolved_ids, vec![2]);
+
+        let second = run_analysis_with_runner(make_ctx(), runner.clone()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "unresolved cache must trigger AI retry");
+        assert!(second.segments.iter().any(|s| s.id == 2 && s.speaker_name == "柳如烟"));
+        let cache2 = load_chapter_cache(&dir, 0).unwrap();
+        assert!(cache2.unresolved_ids.is_empty());
+
+        let third = run_analysis_with_runner(make_ctx(), runner.clone()).await.unwrap();
+        assert!(third.from_cache);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "complete cache must skip AI");
+    });
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn local_high_confidence_and_narration_are_not_recorded_in_unresolved_ids() {
+    let root = temp_dir("no_unresolved_on_local");
+    let storage = Storage::new_for_test(root.clone());
+    let dir = storage.book_tts_roles_dir("book-local-only").unwrap();
+    save_characters(
+        &dir,
+        &[RoleCharacter {
+            id: "c-lf".into(),
+            name: "林凡".into(),
+            tier: "S".into(),
+            first_chapter: 0,
+            last_chapter: 0,
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    let runner: AiRunner = Arc::new(|_m, _model, _mt, _t, _lim, _count, _to| {
+        Box::pin(async move { Err("network down".to_string()) })
+    });
+    let ctx = AnalyzeContext {
+        storage,
+        settings: settings_with_ai(),
+        book_id: "book-local-only".into(),
+        chapter_index: 0,
+        title: "第一章".into(),
+        paragraphs: vec!["林凡说道：“我没事。”".into()],
+        pieces: vec![
+            piece(1, "narration", "林凡说道："),
+            piece(2, "dialogue", "“我没事。”"),
+        ],
+        narrator_voice: "zh-CN-YunjianNeural".into(),
+        preview_only: false,
+        force: false,
+        request_id: None,
+        memory: BookAiMemory::default(),
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_analysis_with_runner(ctx, runner)).unwrap();
+    let cache = load_chapter_cache(&dir, 0).unwrap();
+    assert!(cache.unresolved_ids.is_empty(), "{:?}", cache.unresolved_ids);
+    let legacy: super::types::ChapterAnalysisCache = serde_json::from_str(
+        "{\"bookId\":\"b\",\"chapterIndex\":0,\"contentHash\":\"h\",\"committed\":true,\"rawAssignments\":[],\"analyzedAt\":\"\"}",
+    )
+    .unwrap();
+    assert!(legacy.unresolved_ids.is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn garbage_ai_reply_is_marked_unresolved_and_retried_until_resolved() {
+    let root = temp_dir("garbage_retry");
+    let storage = Storage::new_for_test(root.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let runner: AiRunner = Arc::new(move |_m, _model, _mt, _t, _lim, _count, _to| {
+        let n = calls_c.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if n == 0 {
+                Ok("抱歉，我无法分析这段文字。".to_string())
+            } else {
+                Ok("{\"assignments\":[{\"id\":2,\"speaker\":\"林凡\",\"isGeneric\":false,\"emotion\":\"neutral\",\"confidence\":0.92,\"gender\":\"male\",\"ageGroup\":\"young_adult\",\"personality\":[],\"importance\":\"S\",\"isNarration\":false}]}".to_string())
+            }
+        })
+    });
+    let make_ctx = || AnalyzeContext {
+        storage: storage.clone(),
+        settings: settings_with_ai(),
+        book_id: "book-garbage".to_string(),
+        chapter_index: 0,
+        title: "第一章".to_string(),
+        paragraphs: vec!["风停了。“你听见了吗？”".to_string()],
+        pieces: vec![
+            piece(1, "narration", "风停了。"),
+            piece(2, "dialogue", "“你听见了吗？”"),
+        ],
+        narrator_voice: "zh-CN-YunjianNeural".into(),
+        preview_only: false,
+        force: false,
+        request_id: None,
+        memory: BookAiMemory::default(),
+    };
+    let dir = storage.book_tts_roles_dir("book-garbage").unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let first = run_analysis_with_runner(make_ctx(), runner.clone()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(load_chapter_cache(&dir, 0).unwrap().unresolved_ids, vec![2]);
+        let _ = first;
+
+        let second = run_analysis_with_runner(make_ctx(), runner.clone()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(second.segments.iter().any(|s| s.id == 2 && s.speaker_name == "林凡"));
+        assert!(load_chapter_cache(&dir, 0).unwrap().unresolved_ids.is_empty());
+
+        let third = run_analysis_with_runner(make_ctx(), runner.clone()).await.unwrap();
+        assert!(third.from_cache);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    });
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn scene_memory_and_knowledge_context_flow_into_next_batch_prompt() {
+    let root = temp_dir("scene_memory");
+    let storage = Storage::new_for_test(root.clone());
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let prompts_c = prompts.clone();
+    let runner: AiRunner = Arc::new(move |messages, _m, _mt, _t, _lim, _count, _to| {
+        let prompt = messages
+            .iter()
+            .find(|t| t.role == "user")
+            .map(|t| t.content.clone())
+            .unwrap_or_default();
+        prompts_c.lock().unwrap().push(prompt.clone());
+        Box::pin(async move {
+            Ok("{\"assignments\":[{\"id\":1,\"speaker\":\"林凡\",\"confidence\":0.95,\"isNarration\":false},{\"id\":100,\"speaker\":\"柳如烟\",\"confidence\":0.95,\"isNarration\":false}]}".to_string())
+        })
+    });
+    let mut settings = settings_with_ai();
+    settings.ai_max_context_chars = 2000;
+    let mut pieces = Vec::new();
+    for i in 0..40usize {
+        pieces.push(piece(i + 1, "dialogue", &format!("“第{}句无署名对白，用来撑大上下文预算测试跨批次场景记忆传递效果。”", i + 1)));
+    }
+    let paragraphs = vec![pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("")];
+    let ctx = AnalyzeContext {
+        storage,
+        settings,
+        book_id: "book-scene".into(),
+        chapter_index: 0,
+        title: "第一章".into(),
+        paragraphs,
+        pieces,
+        narrator_voice: "zh-CN-YunjianNeural".into(),
+        preview_only: true,
+        force: false,
+        request_id: None,
+        memory: BookAiMemory::default(),
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_analysis_with_runner(ctx, runner)).unwrap();
+    let captured = prompts.lock().unwrap();
+    assert!(captured.len() >= 2, "expected multiple batches, got {}", captured.len());
+    assert!(captured[0].contains("【任务】"));
+    assert!(captured[1].contains("上一批说话顺序："), "{}", captured[1]);
+    assert!(captured[1].contains("林凡"), "{}", captured[1]);
+    assert!(captured[1].contains("同一场景连续对话中若未指明说话人"), "{}", captured[1]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn knowledge_tier_alignment_and_voice_write_back_roundtrip() {
+    use super::{get_characters_with_storage, update_character_voice_with_storage};
+
+    let root = temp_dir("kb_sync");
+    let storage = Storage::new_for_test(root.clone());
+    let book_id = "book-sync";
+    let dir = storage.book_tts_roles_dir(book_id).unwrap();
+    save_characters(
+        &dir,
+        &[
+            RoleCharacter {
+                id: "shared-1".into(),
+                name: "林凡".into(),
+                tier: "B".into(),
+                gender: "male".into(),
+                first_chapter: 0,
+                last_chapter: 0,
+                ..Default::default()
+            },
+            RoleCharacter {
+                id: "shared-2".into(),
+                name: "柳如烟".into(),
+                tier: "B".into(),
+                gender: "female".into(),
+                first_chapter: 0,
+                last_chapter: 0,
+                ..Default::default()
+            },
+        ],
+    )
+    .unwrap();
+    let kb_path = storage.book_knowledge_path(book_id).unwrap();
+    std::fs::create_dir_all(kb_path.parent().unwrap()).unwrap();
+    write_text_atomic(
+        &kb_path,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "version": 2,
+            "bookId": book_id,
+            "revision": 7,
+            "updatedAt": "2026-01-01T00:00:00+08:00",
+            "characters": [
+                { "id": "shared-1", "tier": "A", "tierLocked": false, "manualOverride": false, "voiceId": "shared-1" },
+                { "id": "shared-2", "tier": "S", "tierLocked": true, "manualOverride": false, "voiceId": "shared-2" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let listed = get_characters_with_storage(&storage, book_id.into(), None, None, None, None, None).unwrap();
+    let c1 = listed.characters.iter().find(|c| c.id == "shared-1").unwrap();
+    let c2 = listed.characters.iter().find(|c| c.id == "shared-2").unwrap();
+    assert_eq!(c1.tier, "B", "unlocked knowledge tier must not override voices.json");
+    assert_eq!(c2.tier, "S", "tierLocked knowledge tier must override voices.json");
+
+    let updated = update_character_voice_with_storage(
+        &storage,
+        book_id.to_string(),
+        Some("shared-1".to_string()),
+        None,
+        "zh-CN-XiaoyiNeural".to_string(),
+        4,
+        6,
+        Some("male_youth_calm".to_string()),
+        Some(true),
+        Some("A".to_string()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(updated.voice, "zh-CN-XiaoyiNeural");
+    assert_eq!(updated.tier, "A");
+
+    let kb_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&kb_path).unwrap()).unwrap();
+    assert_eq!(kb_after["revision"].as_u64(), Some(8));
+    assert_ne!(kb_after["updatedAt"].as_str(), Some("2026-01-01T00:00:00+08:00"));
+    let ch1 = &kb_after["characters"][0];
+    assert_eq!(ch1["voiceId"].as_str(), Some("shared-1"));
+    assert_eq!(ch1["tier"].as_str(), Some("A"));
+    assert_eq!(ch1["tierLocked"].as_bool(), Some(true));
+
+    let listed_after = get_characters_with_storage(&storage, book_id.into(), None, None, None, None, None).unwrap();
+    assert_eq!(
+        listed_after.characters.iter().find(|c| c.id == "shared-1").unwrap().tier,
+        "A"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+

@@ -338,6 +338,11 @@ export interface AiAskResponse {
   citations: RagCitation[];
   usedMemoryChapters: number;
   usage: AiUsageStats;
+  mode?: string;
+  toolTrace?: AgentToolTrace[];
+  rounds?: number;
+  appliedChangeIds?: string[];
+  conflictCount?: number;
 }
 
 export interface AiChapterSummaryResult {
@@ -406,6 +411,7 @@ export interface CharacterStateSnapshot {
 export interface CharacterHistoryItem {
   id: string;
   chapterIndex: number;
+  effectiveChapter?: number | null;
   kind: string;
   title: string;
   detail: string;
@@ -566,6 +572,7 @@ export interface KnowledgeBase {
   clues: ClueRecord[];
   changes: MemoryChange[];
   conflicts: MemoryConflict[];
+  histories?: Record<string, CharacterHistoryItem[]>;
 }
 
 export interface CharacterTierCounts {
@@ -660,6 +667,7 @@ export interface RelationshipGraphResponse {
 export interface UpdateCharacterRequest {
   bookId: string;
   characterId: string;
+  currentChapter?: number | null;
   name?: string | null;
   aliases?: string[] | null;
   tier?: string | null;

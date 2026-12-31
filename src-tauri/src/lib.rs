@@ -2,6 +2,7 @@ pub mod ai;
 pub mod books;
 pub mod cleaner;
 pub mod commands;
+pub mod commands_ai_v2;
 pub mod crawler;
 pub mod legado;
 pub mod models;
@@ -197,6 +198,23 @@ pub fn run() {
             commands::ai_refine_chapter,
             commands::ai_generate_source_rules,
             commands::ai_recommend_books,
+            commands_ai_v2::ai_recap_recent_v2,
+            commands_ai_v2::ai_ask_book_v2,
+            commands_ai_v2::ai_cancel_deep_agent,
+            commands_ai_v2::ai_list_characters,
+            commands_ai_v2::ai_get_character_detail,
+            commands_ai_v2::ai_update_character,
+            commands_ai_v2::ai_merge_characters,
+            commands_ai_v2::ai_list_events,
+            commands_ai_v2::ai_get_relationship_graph,
+            commands_ai_v2::ai_get_memory_changes,
+            commands_ai_v2::ai_revert_memory_change,
+            commands_ai_v2::ai_resolve_memory_conflict,
+            commands_ai_v2::ai_get_knowledge_overview,
+            commands_ai_v2::ai_estimate_rebuild,
+            commands_ai_v2::ai_start_rebuild,
+            commands_ai_v2::ai_control_rebuild,
+            commands_ai_v2::ai_get_rebuild_status,
             tts::tts_synthesize,
             tts::tts_prefetch,
             tts::tts_list_voices,
@@ -212,3 +230,5 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running Reader v4");
 }
+
+

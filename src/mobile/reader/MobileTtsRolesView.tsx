@@ -9,8 +9,12 @@ import {
   Square,
   Unlock,
   Users,
+  BookUser,
+  ArchiveRestore,
 } from 'lucide-react';
 import type { MobileReadingTheme } from '../mobileThemes';
+import { api } from '../../services/api';
+import { useReaderStore } from '../../store/useReaderStore';
 import { ttsController } from '../../tts/ttsController';
 import { ttsListVoices, type TtsVoice } from '../../tts/ttsApi';
 import {
@@ -35,13 +39,24 @@ import {
   ttsUpdateCharacterVoice,
 } from '../../tts/ttsRolesApi';
 import { useTtsStore } from '../../tts/useTtsStore';
+import {
+  VOICE_PROFILES_CHANGED_EVENT,
+  notifyVoiceProfilesChanged,
+  type OpenCharacterVoiceEditorDetail,
+  type VoiceProfilesChangedDetail,
+} from './ai-companion/companionNav';
 
 interface Props {
   bookId: string | null;
   theme: MobileReadingTheme;
   onBack: () => void;
+  backLabel?: string;
   isAiConfigured?: boolean;
   onOpenAiSettings?: () => void;
+  focusRole?: OpenCharacterVoiceEditorDetail | null;
+  onOpenCharacterBook?: (characterId?: string, characterName?: string) => void;
+  onInnerBackRef?: React.MutableRefObject<(() => boolean) | null>;
+  onDetailOpenChange?: (open: boolean) => void;
 }
 
 const AGE_LABELS: Record<string, string> = {
@@ -86,10 +101,16 @@ export const MobileTtsRolesView: React.FC<Props> = ({
   bookId,
   theme,
   onBack,
+  backLabel = '听书设置',
   isAiConfigured,
   onOpenAiSettings,
+  focusRole,
+  onOpenCharacterBook,
+  onInnerBackRef,
+  onDetailOpenChange,
 }) => {
   const roleVersion = useTtsStore((s) => s.roleVersion);
+  const currentChapter = useReaderStore((s) => s.activeChapterIndex);
   const globalSettings = useTtsStore((s) => s.settings);
   const currentSpeaker = useTtsStore((s) => s.currentSpeaker);
   const currentSpeakerTier = useTtsStore((s) => s.currentSpeakerTier);
@@ -166,23 +187,34 @@ export const MobileTtsRolesView: React.FC<Props> = ({
       const seq = ++listSeqRef.current;
       if (!opts?.silent) setLoading(true);
       try {
+        const trimmedQuery = query.trim();
+        const isSearching = Boolean(trimmedQuery);
         const res = await ttsGetCharacters({
           bookId,
           tier:
             filter === 'archived'
               ? 'archived'
-              : filter === 'locked' || filter === 'active'
+              : isSearching
                 ? null
-                : filter,
-          includeArchived: filter === 'archived',
-          query: query.trim() || null,
-          limit: filter === 'active' && !query.trim() ? 100 : 150,
+                : filter === 'locked' || filter === 'active'
+                  ? null
+                  : filter,
+          includeArchived: filter === 'archived' || isSearching,
+          query: trimmedQuery || null,
+          limit: filter === 'active' && !isSearching ? 100 : 200,
           narratorVoice: effectiveNarratorVoice,
         });
         if (seq !== listSeqRef.current) return;
         let list = res.characters;
-        if (filter === 'locked') list = list.filter((c) => c.locked);
-        if (filter === 'active') list = list.filter((c) => !c.archived);
+        if (filter === 'locked' && !isSearching) {
+          list = list.filter((c) => c.locked);
+        }
+        if (filter === 'active' && !isSearching) {
+          list = list.filter((c) => !c.archived);
+        }
+        if (isSearching) {
+          list = [...list].sort((a, b) => Number(a.archived) - Number(b.archived));
+        }
         setCharacters(list);
         setStats(res.stats);
         // Keep full template pool in state and derive non-narrator templates when rendering / picking.
@@ -223,6 +255,51 @@ export const MobileTtsRolesView: React.FC<Props> = ({
     inDetailRef.current = selected !== null;
     if (!selected) stopPreview();
   }, [selected, stopPreview]);
+
+  const syncSnapshotRef = useRef({ selected, isDraft, saving, draftVoice, draftTemplate, draftPitch, draftRate, draftLocked });
+  syncSnapshotRef.current = { selected, isDraft, saving, draftVoice, draftTemplate, draftPitch, draftRate, draftLocked };
+
+  useEffect(() => {
+    if (!bookId || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    const onVoiceProfilesChanged = (ev: Event) => {
+      const snap = syncSnapshotRef.current;
+      if (!snap.selected || snap.isDraft || snap.saving) return;
+      const detail = (ev as CustomEvent<VoiceProfilesChangedDetail>).detail;
+      if (detail?.bookId && detail.bookId !== bookId) return;
+      const roleId = snap.selected.id;
+      const roleName = snap.selected.name;
+      void ttsGetCharacters({
+        bookId,
+        query: null,
+        includeArchived: true,
+        limit: 300,
+        narratorVoice: effectiveNarratorVoice,
+      })
+        .then((res) => {
+          const latest = syncSnapshotRef.current;
+          if (!latest.selected || latest.selected.id !== roleId || latest.saving) return;
+          const fresh =
+            res.characters.find((c) => c.id === roleId) ??
+            res.characters.find((c) => c.name === roleName || c.aliases.includes(roleName));
+          if (!fresh) return;
+          const prev = latest.selected;
+          if (latest.draftVoice === prev.voice) {
+            setDraftVoice(fresh.voice === effectiveNarratorVoice ? prev.voice : fresh.voice);
+          }
+          if (latest.draftTemplate === (prev.voiceTemplate || '')) {
+            setDraftTemplate(fresh.voiceTemplate || '');
+          }
+          if (latest.draftPitch === prev.pitch) setDraftPitch(fresh.pitch);
+          if (latest.draftRate === prev.rate) setDraftRate(fresh.rate);
+          if (latest.draftLocked === prev.locked) setDraftLocked(fresh.locked);
+          lockTouchedRef.current = false;
+          setSelected(fresh);
+        })
+        .catch(() => undefined);
+    };
+    window.addEventListener(VOICE_PROFILES_CHANGED_EVENT, onVoiceProfilesChanged);
+    return () => window.removeEventListener(VOICE_PROFILES_CHANGED_EVENT, onVoiceProfilesChanged);
+  }, [bookId, effectiveNarratorVoice]);
 
   useEffect(() => {
     return () => {
@@ -271,7 +348,56 @@ export const MobileTtsRolesView: React.FC<Props> = ({
     lockTouchedRef.current = false;
   };
 
-  const voiceName = useMemo(() => {
+  useEffect(() => {
+    if (!onInnerBackRef) return;
+    onInnerBackRef.current = () => {
+      if (!selected) return false;
+      closeDetail();
+      return true;
+    };
+    return () => {
+      onInnerBackRef.current = null;
+    };
+  });
+
+  useEffect(() => {
+    onDetailOpenChange?.(selected !== null);
+  }, [selected, onDetailOpenChange]);
+
+
+  useEffect(() => {
+    if (!bookId || !focusRole || (!focusRole.characterId && !focusRole.characterName)) return;
+    const seq = ++listSeqRef.current;
+    const targetName = (focusRole.characterName ?? '').trim();
+    const targetId = (focusRole.characterId ?? '').trim();
+    void ttsGetCharacters({
+      bookId,
+      query: targetName || null,
+      includeArchived: true,
+      limit: 200,
+      narratorVoice: effectiveNarratorVoice,
+    })
+      .then((res) => {
+        if (seq !== listSeqRef.current) return;
+        const found =
+          (targetId ? res.characters.find((c) => c.id === targetId) : undefined) ??
+          (targetName
+            ? res.characters.find((c) => c.name === targetName || c.aliases.includes(targetName))
+            : undefined);
+        if (found) {
+          applyProfileToDraft(found, false);
+        } else if (targetName) {
+          const draft = createDraftRoleCharacter(
+            targetName,
+            filterVoiceTemplatesExcludingVoice(templatesRef.current, effectiveNarratorVoice),
+            { tier: 'B', locked: true },
+          );
+          applyProfileToDraft(draft, true, null);
+        }
+      })
+      .catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bookId, focusRole?.seq, effectiveNarratorVoice]);  const voiceName = useMemo(() => {
     const map = new Map<string, string>();
     for (const v of voices) map.set(v.id, v.name);
     return (id: string) => {
@@ -402,6 +528,11 @@ export const MobileTtsRolesView: React.FC<Props> = ({
       lockTouchedRef.current = false;
       useTtsStore.getState().bumpRoleVersion();
       void ttsController.refreshRoleVoices();
+      notifyVoiceProfilesChanged({
+        bookId,
+        characterId: updated.id,
+        characterName: updated.name || target.characterName,
+      });
       setNotice(draftLocked ? '已保存并锁定该角色音色' : '已保存角色音色（未锁定，后续分析可能调整）');
     } catch (err) {
       setDetailError(`保存失败：${formatError(err)}`);
@@ -483,9 +614,77 @@ export const MobileTtsRolesView: React.FC<Props> = ({
       lockTouchedRef.current = false;
       useTtsStore.getState().bumpRoleVersion();
       void ttsController.refreshRoleVoices();
+      notifyVoiceProfilesChanged({
+        bookId,
+        characterId: updated.id,
+        characterName: updated.name || target.characterName,
+      });
       setNotice('已恢复自动分配音色（已解除锁定）');
     } catch (err) {
       setDetailError(`恢复失败：${formatError(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRestoreFromArchive = async () => {
+    if (!bookId || !selected || saving || isDraft) return;
+    stopPreview();
+    setSaving(true);
+    setDetailError(null);
+    const nextTier = selected.tier === 'C' ? 'B' : selected.tier;
+    const voice =
+      draftVoice && draftVoice !== effectiveNarratorVoice
+        ? draftVoice
+        : selected.voice !== effectiveNarratorVoice
+          ? selected.voice
+          : pickAutoVoiceTemplate(
+              templatesRef.current,
+              {
+                gender: selected.gender,
+                ageGroup: selected.ageGroup,
+                personality: selected.personality,
+                name: selected.name,
+              },
+              effectiveNarratorVoice,
+            ).voice;
+    try {
+      const updated = await ttsUpdateCharacterVoice({
+        bookId,
+        characterId: buildRoleSaveTarget(selected, false).characterId,
+        characterName: selected.name,
+        voice,
+        pitch: draftPitch,
+        rate: draftRate,
+        voiceTemplate: draftTemplate || null,
+        locked: true,
+        tier: nextTier,
+        narratorVoice: effectiveNarratorVoice,
+      });
+      await api
+        .aiUpdateCharacter({
+          bookId,
+          characterId: updated.id || selected.id,
+          archived: false,
+          tier: nextTier,
+          tierLocked: true,
+          currentChapter,
+        })
+        .catch(() => undefined);
+      setSelected(updated);
+      setDraftVoice(updated.voice);
+      setDraftLocked(true);
+      lockTouchedRef.current = true;
+      useTtsStore.getState().bumpRoleVersion();
+      void ttsController.refreshRoleVoices();
+      notifyVoiceProfilesChanged({
+        bookId,
+        characterId: updated.id,
+        characterName: updated.name || selected.name,
+      });
+      setNotice(`已调出来（恢复为 ${nextTier} 级活跃角色并锁定），已听章节配音档案已同步`);
+    } catch (err) {
+      setDetailError(`调出来失败：${formatError(err)}`);
     } finally {
       setSaving(false);
     }
@@ -571,7 +770,20 @@ export const MobileTtsRolesView: React.FC<Props> = ({
           >
             <ArrowLeft className="w-4 h-4" /> 角色列表
           </button>
-          <div className="text-sm font-semibold truncate">{selected.name || '未命名角色'}</div>
+          <div className="text-sm font-semibold truncate flex-1">{selected.name || '未命名角色'}</div>
+          {onOpenCharacterBook ? (
+            <button
+              type="button"
+              onClick={() => {
+                stopPreview();
+                onOpenCharacterBook(isDraft ? undefined : selected.id, selected.name || undefined);
+              }}
+              className="h-9 px-2.5 rounded-xl flex items-center gap-1 text-[12px] shrink-0 active:opacity-70"
+              style={cardStyle}
+            >
+              <BookUser className="w-3.5 h-3.5" style={{ color: theme.accent }} /> 人物志
+            </button>
+          ) : null}
         </div>
 
         {isDraft && (
@@ -639,6 +851,30 @@ export const MobileTtsRolesView: React.FC<Props> = ({
             </div>
           )}
         </div>
+
+        {selected.archived && !isDraft && (
+          <div
+            className="rounded-2xl p-3 border space-y-2"
+            style={{ backgroundColor: theme.isDark ? 'rgba(250,132,60,0.12)' : 'rgba(234,88,12,0.08)', borderColor: theme.accent }}
+          >
+            <div className="text-[12px] leading-relaxed" style={{ color: theme.text }}>
+              该角色当前已归档，默认配音不会使用专属音色档案。调出来后将提升/保留等级、锁定等级与音色，避免再次被自动归档。
+            </div>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleRestoreFromArchive()}
+              className="w-full h-10 rounded-xl flex items-center justify-center gap-1.5 text-[13px] font-semibold text-white active:opacity-85 disabled:opacity-50"
+              style={{ backgroundColor: theme.accent }}
+            >
+              <ArchiveRestore className="w-4 h-4" />
+              <span>{saving ? '正在调出来…' : '调出来（恢复活跃）'}</span>
+            </button>
+            <p className="m-0 text-[11px]" style={{ color: theme.secondary }}>
+              恢复后锁定当前等级，已听章节将同步更新角色配音
+            </p>
+          </div>
+        )}
 
         <div className="space-y-3">
           <div>
@@ -831,11 +1067,23 @@ export const MobileTtsRolesView: React.FC<Props> = ({
           className="h-9 px-2.5 rounded-xl flex items-center gap-1 text-[13px] active:opacity-70"
           style={cardStyle}
         >
-          <ArrowLeft className="w-4 h-4" /> 听书设置
+          <ArrowLeft className="w-4 h-4" /> {backLabel}
         </button>
-        <span className="text-[12px]" style={{ color: theme.secondary }}>
-          已收录 {stats.totalCharacters} 个角色
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="text-[12px]" style={{ color: theme.secondary }}>
+            已收录 {stats.totalCharacters} 个角色
+          </span>
+          {onOpenCharacterBook ? (
+            <button
+              type="button"
+              onClick={() => onOpenCharacterBook()}
+              className="h-8 px-2.5 rounded-xl flex items-center gap-1 text-[12px] active:opacity-70"
+              style={cardStyle}
+            >
+              <BookUser className="w-3.5 h-3.5" style={{ color: theme.accent }} /> 人物志
+            </button>
+          ) : null}
+        </div>
       </div>
 
       <div className="flex items-center gap-2">
@@ -880,6 +1128,12 @@ export const MobileTtsRolesView: React.FC<Props> = ({
           );
         })}
       </div>
+
+      {activeQuery && (
+        <div className="text-[11px] flex items-center justify-between gap-2" style={{ color: theme.secondary }}>
+          <span>搜索已包含已归档角色（结果展示含归档匹配，可进入详情调出来）</span>
+        </div>
+      )}
 
       {unlistedSpeaker && (
         <button
@@ -1013,6 +1267,19 @@ export const MobileTtsRolesView: React.FC<Props> = ({
                     aria-label="已锁定"
                     style={{ color: theme.accent }}
                   />
+                )}
+                {c.archived && (
+                  <span
+                    className="text-[10px] px-1.5 py-0.5 rounded shrink-0 font-medium"
+                    style={{
+                      backgroundColor: theme.isDark
+                        ? 'rgba(250, 132, 60, 0.22)'
+                        : 'rgba(234, 88, 12, 0.14)',
+                      color: theme.accent,
+                    }}
+                  >
+                    已归档
+                  </span>
                 )}
               </div>
               <span className="text-[12px] shrink-0 truncate max-w-[45%]" style={{ color: theme.accent }}>

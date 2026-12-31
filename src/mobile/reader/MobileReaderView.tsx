@@ -44,6 +44,14 @@ import {
 import { MobileReaderMenus, type ReaderOverlayKind } from './MobileReaderMenus';
 import { MobileTocDrawer } from './MobileTocDrawer';
 import { MobileAiSheet, type AiSheetTab } from './MobileAiSheet';
+import {
+  OPEN_AI_COMPANION_EVENT,
+  OPEN_CHARACTER_BOOK_EVENT,
+  OPEN_CHARACTER_VOICE_EDITOR_EVENT,
+  type OpenAiCompanionDetail,
+  type OpenCharacterBookDetail,
+  type OpenCharacterVoiceEditorDetail,
+} from './ai-companion/companionNav';
 
 export interface MobileReaderViewProps {
   onBackToShelf: () => void;
@@ -156,9 +164,17 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   const [menuVisible, setMenuVisible] = useState(false);
   const [activeOverlay, setActiveOverlay] = useState<ReaderOverlayKind>(null);
   const [aiInitialTab, setAiInitialTab] = useState<AiSheetTab>('ask');
+  const [aiInitialCharacterId, setAiInitialCharacterId] = useState<string | null>(null);
+  const [aiNavNonce, setAiNavNonce] = useState(0);
+  const [ttsFocusRole, setTtsFocusRole] = useState<OpenCharacterVoiceEditorDetail | null>(null);
+  const [aiReturnToTts, setAiReturnToTts] = useState(false);
   const [tocOpen, setTocOpen] = useState(false);
   const [pixelRefreshOpen, setPixelRefreshOpen] = useState(false);
   const aiBackDismissRef = useRef<(() => boolean) | null>(null);
+  const ttsBackDismissRef = useRef<(() => boolean) | null>(null);
+  const voicesBackDismissRef = useRef<(() => boolean) | null>(null);
+  const [aiReturnCharacterId, setAiReturnCharacterId] = useState<string | null>(null);
+  const handleCrossPanelBackRef = useRef<() => boolean>(() => false);
   const bumpShiftRef = useRef<(() => void) | null>(null);
 
   // Viewport & pagination state
@@ -299,11 +315,16 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         burnIn.recordActivity();
         return true;
       }
-      if (activeOverlay === 'ai' && aiBackDismissRef.current?.()) {
+      if ((activeOverlay === 'ai' || activeOverlay === 'tts') && handleCrossPanelBackRef.current()) {
         return true;
       }
       if (activeOverlay === 'fonts' || activeOverlay === 'oled') {
         setActiveOverlay('settings');
+        return true;
+      }
+      if (activeOverlay === 'voices') {
+        if (voicesBackDismissRef.current?.()) return true;
+        setActiveOverlay(null);
         return true;
       }
       if (activeOverlay !== null) {
@@ -990,9 +1011,12 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
 
   const handleSetOverlay = useCallback(
     (overlay: ReaderOverlayKind) => {
+      setAiReturnCharacterId(null);
+      setAiReturnToTts(false);
       if (overlay === 'autoread') {
         setCurrentPageMetrics(measureMetricsNow());
       } else if (overlay === 'ai') {
+        setAiInitialCharacterId(null);
         setAiInitialTab('ask');
       }
       setActiveOverlay(overlay);
@@ -1001,9 +1025,86 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
   );
 
   const handleOpenAiMemory = useCallback(() => {
+    setAiReturnCharacterId(null);
+    setAiReturnToTts(false);
+    setAiInitialCharacterId(null);
     setAiInitialTab('memory');
     setActiveOverlay('ai');
   }, []);
+
+  useEffect(() => {
+    const onOpenBook = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenCharacterBookDetail>).detail;
+      const fromTts = activeOverlay === 'tts';
+      setAiReturnCharacterId(null);
+      setAiReturnToTts(fromTts);
+      setAiInitialCharacterId(detail?.characterId ?? null);
+      setAiInitialTab('characters');
+      setMenuVisible(fromTts);
+      setActiveOverlay('ai');
+    };
+    const onOpenVoiceEditor = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenCharacterVoiceEditorDetail>).detail;
+      setAiReturnCharacterId(
+        activeOverlay === 'ai'
+          ? detail?.characterId ?? aiInitialCharacterId
+          : null,
+      );
+      setAiReturnToTts(false);
+      setTtsFocusRole(detail ?? null);
+      setMenuVisible(true);
+      setActiveOverlay('tts');
+    };
+    const onOpenAiCompanion = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenAiCompanionDetail>).detail;
+      const nextTab: AiSheetTab = detail?.tab ?? 'ask';
+      setAiReturnCharacterId(null);
+      setAiReturnToTts(false);
+      setAiInitialCharacterId(detail?.characterId ?? null);
+      setAiInitialTab(nextTab);
+      setAiNavNonce((n) => n + 1);
+      setMenuVisible(nextTab !== 'voices');
+      setActiveOverlay('ai');
+    };
+    window.addEventListener(OPEN_CHARACTER_BOOK_EVENT, onOpenBook);
+    window.addEventListener(OPEN_CHARACTER_VOICE_EDITOR_EVENT, onOpenVoiceEditor);
+    window.addEventListener(OPEN_AI_COMPANION_EVENT, onOpenAiCompanion);
+    return () => {
+      window.removeEventListener(OPEN_CHARACTER_BOOK_EVENT, onOpenBook);
+      window.removeEventListener(OPEN_CHARACTER_VOICE_EDITOR_EVENT, onOpenVoiceEditor);
+      window.removeEventListener(OPEN_AI_COMPANION_EVENT, onOpenAiCompanion);
+    };
+  }, [activeOverlay, aiInitialCharacterId]);
+
+  const handleCrossPanelBack = useCallback((): boolean => {
+    if (activeOverlay === 'ai') {
+      if (aiReturnToTts) {
+        setAiReturnToTts(false);
+        setAiInitialCharacterId(null);
+        setActiveOverlay('tts');
+        setMenuVisible(true);
+        return true;
+      }
+      if (aiBackDismissRef.current?.()) return true;
+      return false;
+    }
+    if (activeOverlay === 'tts') {
+      if (ttsBackDismissRef.current?.()) return true;
+      if (aiReturnCharacterId) {
+        setAiReturnCharacterId(null);
+        setAiInitialCharacterId(aiReturnCharacterId);
+        setAiInitialTab('characters');
+        setActiveOverlay('ai');
+        setMenuVisible(false);
+        return true;
+      }
+      setActiveOverlay(null);
+      setMenuVisible(true);
+      return true;
+    }
+    return false;
+  }, [activeOverlay, aiReturnCharacterId, aiReturnToTts]);
+  handleCrossPanelBackRef.current = handleCrossPanelBack;
 
   const handleOpenAiSettingsFromSheet = useCallback(() => {
     setActiveOverlay(null);
@@ -2509,6 +2610,9 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         onOpenToc={handleOpenToc}
         onOpenSources={onOpenSources}
         onOpenAiMemory={handleOpenAiMemory}
+        ttsFocusRole={ttsFocusRole}
+        ttsInnerBackRef={ttsBackDismissRef}
+        voicesInnerBackRef={voicesBackDismissRef}
         theme={theme}
         currentPageMetrics={currentPageMetrics}
         burnInShift={burnIn.contentShift}
@@ -2531,12 +2635,15 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
       <MobileAiSheet
         open={activeOverlay === 'ai'}
         initialTab={aiInitialTab}
+        initialCharacterId={aiInitialCharacterId}
+        navigationNonce={aiNavNonce}
         onClose={() => setActiveOverlay(null)}
         onJumpToChapter={(idx) => {
           void loadChapter(idx, false, 0);
           handleCloseAllMenus();
         }}
         onOpenAiSettings={handleOpenAiSettingsFromSheet}
+
         backDismissRef={aiBackDismissRef}
         theme={theme}
       />

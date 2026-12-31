@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::models::{ChapterContent, RagCitation};
 use crate::storage::{demo_chapter_content, Storage};
+use once_cell::sync::Lazy;
 
 const CHUNK_TARGET_CHARS: usize = 700;
 const CHUNK_STRIDE_CHARS: usize = 560;
@@ -17,6 +20,23 @@ struct TextChunk {
     chunk_idx: usize,
     text: String,
 }
+
+#[derive(Debug)]
+struct IndexedChunk {
+    chunk: TextChunk,
+    tokens: Arc<Vec<String>>,
+}
+
+type CachedTokenList = Arc<Vec<String>>;
+
+#[derive(Debug)]
+struct CachedChapterChunks {
+    fingerprint: String,
+    chunks: Vec<IndexedChunk>,
+}
+
+static BM25_CHUNK_CACHE: Lazy<Mutex<HashMap<String, HashMap<usize, CachedChapterChunks>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 
 pub fn load_local_chapter(
     storage: &Storage,
@@ -242,6 +262,150 @@ fn build_snippet(text: &str, query_terms: &[String], max_chars: usize) -> String
     out
 }
 
+fn chapter_cache_path_in_dir(
+    cache_root: &Path,
+    book_id: &str,
+    chapter_index: usize,
+) -> Option<PathBuf> {
+    if crate::storage::validate_book_id(book_id).is_err() {
+        return None;
+    }
+    Some(cache_root.join(book_id).join(format!("ch_{chapter_index:05}.json")))
+}
+
+fn file_stamp(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    let modified_ns = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!("file:{len}:{modified_ns}"))
+}
+
+fn chapter_cache_fingerprint(
+    cache_root: &Path,
+    book_id: &str,
+    is_demo: bool,
+    chapter_index: usize,
+) -> Option<String> {
+    if is_demo || book_id == "demo-guide" {
+        if chapter_index >= 3 {
+            return None;
+        }
+        let chapter = demo_chapter_content(chapter_index);
+        let joined = format!("{}:{}", chapter.title, chapter.paragraphs.join("\n"));
+        return Some(format!("demo:{}", crate::storage::stable_id(&joined)));
+    }
+    let path = chapter_cache_path_in_dir(cache_root, book_id, chapter_index)?;
+    file_stamp(&path)
+}
+
+fn build_indexed_chunks(chapter: &ChapterContent) -> Vec<IndexedChunk> {
+    chunk_chapter(chapter)
+        .into_iter()
+        .map(|chunk| {
+            let (base_tokens, _) = tokenize_text(&chunk.text, false);
+            IndexedChunk {
+                chunk,
+                tokens: Arc::new(base_tokens),
+            }
+        })
+        .collect()
+}
+
+fn collect_indexed_chunks(
+    storage: &Storage,
+    book_id: &str,
+    is_demo: bool,
+    min_chapter_index: usize,
+    max_chapter_index: usize,
+) -> Vec<(TextChunk, CachedTokenList)> {
+    let cache_root = PathBuf::from(storage.data_dir_string()).join("cache");
+    let cache_key = format!("{}:{}", storage.data_dir_string(), book_id);
+    let mut cache_guard = BM25_CHUNK_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let book_cache = cache_guard.entry(cache_key).or_default();
+    let is_demo_chapter_set = is_demo || book_id == "demo-guide";
+
+    let mut range_fingerprints: Vec<(usize, String)> = Vec::new();
+    for ch_idx in min_chapter_index..=max_chapter_index {
+        let exists = if is_demo_chapter_set {
+            ch_idx < 3
+        } else {
+            chapter_cache_path_in_dir(&cache_root, book_id, ch_idx)
+                .is_some_and(|p| p.exists())
+        };
+        if !exists {
+            continue;
+        }
+        if let Some(fp) = chapter_cache_fingerprint(&cache_root, book_id, is_demo, ch_idx) {
+            range_fingerprints.push((ch_idx, fp));
+        }
+    }
+
+    let expected_fingerprints: HashMap<usize, String> = range_fingerprints
+        .iter()
+        .cloned()
+        .collect();
+    book_cache.retain(|idx, entry| {
+        let still_exists = if is_demo_chapter_set {
+            *idx < 3
+        } else {
+            chapter_cache_path_in_dir(&cache_root, book_id, *idx).is_some_and(|p| p.exists())
+        };
+        if !still_exists {
+            return false;
+        }
+        if *idx < min_chapter_index || *idx > max_chapter_index {
+            return true;
+        }
+        expected_fingerprints
+            .get(idx)
+            .is_some_and(|fp| fp == &entry.fingerprint)
+    });
+
+    for (ch_idx, fp) in &range_fingerprints {
+        let current_fp = if is_demo_chapter_set {
+            fp.clone()
+        } else {
+            chapter_cache_fingerprint(&cache_root, book_id, false, *ch_idx)
+                .unwrap_or_else(|| fp.clone())
+        };
+        let needs_rebuild = match book_cache.get(ch_idx) {
+            Some(entry) => entry.fingerprint != current_fp,
+            None => true,
+        };
+        if needs_rebuild {
+            let Some(chapter) = load_local_chapter(storage, book_id, is_demo, *ch_idx) else {
+                book_cache.remove(ch_idx);
+                continue;
+            };
+            let built = build_indexed_chunks(&chapter);
+            book_cache.insert(
+                *ch_idx,
+                CachedChapterChunks {
+                    fingerprint: current_fp,
+                    chunks: built,
+                },
+            );
+        }
+    }
+
+    let mut out = Vec::new();
+    for ch_idx in min_chapter_index..=max_chapter_index {
+        if let Some(entry) = book_cache.get(&ch_idx) {
+            for indexed in &entry.chunks {
+                out.push((indexed.chunk.clone(), Arc::clone(&indexed.tokens)));
+            }
+        }
+    }
+    out
+}
+
 /// Local 0-Token Okapi BM25 retriever strictly restricted to chapters `0..=max_chapter_index`.
 /// Never performs network requests; reads only locally cached chapters (or built-in demo chapters).
 pub fn search_book_bm25(
@@ -252,8 +416,24 @@ pub fn search_book_bm25(
     query: &str,
     top_k: usize,
 ) -> Vec<RagCitation> {
+    search_book_bm25_scoped(storage, book_id, is_demo, 0, max_chapter_index, query, top_k)
+}
+
+/// Local Okapi BM25 restricted to chapters in `[min_chapter_index, max_chapter_index]`.
+pub fn search_book_bm25_scoped(
+    storage: &Storage,
+    book_id: &str,
+    is_demo: bool,
+    min_chapter_index: usize,
+    max_chapter_index: usize,
+    query: &str,
+    top_k: usize,
+) -> Vec<RagCitation> {
+    if min_chapter_index > max_chapter_index || top_k == 0 {
+        return Vec::new();
+    }
     let trimmed_query = query.trim();
-    if trimmed_query.is_empty() || top_k == 0 {
+    if trimmed_query.is_empty() {
         return Vec::new();
     }
 
@@ -271,36 +451,55 @@ pub fn search_book_bm25(
         }
         out
     };
-    let query_set: HashSet<&str> = query_unique.iter().map(|s| s.as_str()).collect();
-
-    let mut chunks: Vec<TextChunk> = Vec::new();
-    for ch_idx in 0..=max_chapter_index {
-        if let Some(chapter) = load_local_chapter(storage, book_id, is_demo, ch_idx) {
-            chunks.extend(chunk_chapter(&chapter));
+    let mut query_unigrams: Vec<String> = Vec::new();
+    if needs_cjk_unigrams {
+        for c in trimmed_query.chars().filter(|&c| is_cjk(c)) {
+            let s = c.to_string();
+            if !query_unigrams.contains(&s) {
+                query_unigrams.push(s);
+            }
         }
     }
-    if chunks.is_empty() {
+    let mut scoring_terms = query_unique.clone();
+    for u in &query_unigrams {
+        if !scoring_terms.contains(u) {
+            scoring_terms.push(u.clone());
+        }
+    }
+    let query_set: HashSet<&str> = scoring_terms.iter().map(|s| s.as_str()).collect();
+
+    let raw_chunks = collect_indexed_chunks(
+        storage,
+        book_id,
+        is_demo,
+        min_chapter_index,
+        max_chapter_index,
+    );
+    if raw_chunks.is_empty() {
         return Vec::new();
     }
 
-    let n_docs = chunks.len() as f32;
-    let mut doc_lens: Vec<usize> = Vec::with_capacity(chunks.len());
-    let mut doc_tfs: Vec<HashMap<String, usize>> = Vec::with_capacity(chunks.len());
+    let n_docs = raw_chunks.len() as f32;
+    let mut doc_lens: Vec<usize> = Vec::with_capacity(raw_chunks.len());
+    let mut doc_tfs: Vec<HashMap<String, usize>> = Vec::with_capacity(raw_chunks.len());
     let mut df_map: HashMap<String, usize> = HashMap::new();
     let mut total_len = 0usize;
 
-    for chunk in &chunks {
-        let (toks, _) = tokenize_text(&chunk.text, needs_cjk_unigrams);
-        let dl = toks.len();
-        total_len += dl;
-        doc_lens.push(dl);
-
+    for (chunk, tokens) in &raw_chunks {
         let mut tf: HashMap<String, usize> = HashMap::new();
-        for tok in toks {
+        for tok in tokens.iter() {
             if query_set.contains(tok.as_str()) {
-                *tf.entry(tok).or_insert(0) += 1;
+                *tf.entry(tok.clone()).or_insert(0) += 1;
             }
         }
+        for u in &query_unigrams {
+            let count = chunk.text.matches(u.as_str()).count();
+            if count > 0 {
+                tf.insert(u.clone(), count);
+            }
+        }
+        total_len += tokens.len();
+        doc_lens.push(tokens.len());
         for term in tf.keys() {
             *df_map.entry(term.clone()).or_insert(0) += 1;
         }
@@ -318,7 +517,7 @@ pub fn search_book_bm25(
         let len_norm = BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avgdl);
         let mut score = 0.0_f32;
 
-        for term in &query_unique {
+        for term in &scoring_terms {
             let Some(&tf_raw) = tf_map.get(term) else {
                 continue;
             };
@@ -335,15 +534,15 @@ pub fn search_book_bm25(
 
     scored.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
-            .then_with(|| chunks[b.1].chapter_index.cmp(&chunks[a.1].chapter_index))
-            .then_with(|| chunks[a.1].chunk_idx.cmp(&chunks[b.1].chunk_idx))
+            .then_with(|| raw_chunks[b.1].0.chapter_index.cmp(&raw_chunks[a.1].0.chapter_index))
+            .then_with(|| raw_chunks[b.1].0.chunk_idx.cmp(&raw_chunks[a.1].0.chunk_idx))
     });
 
     let mut results: Vec<RagCitation> = Vec::new();
     let mut chosen_regions: Vec<(usize, usize)> = Vec::new();
 
     for (score, idx) in scored {
-        let ch = &chunks[idx];
+        let ch = &raw_chunks[idx].0;
         let overlaps_chosen = chosen_regions
             .iter()
             .any(|&(c_idx, chunk_idx)| c_idx == ch.chapter_index && chunk_idx.abs_diff(ch.chunk_idx) <= 1);
@@ -468,6 +667,67 @@ mod tests {
 
         // Empty query returns empty
         assert!(search_book_bm25(&storage, "book2", false, 1, "   ", 4).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn chapter_fixture(book_id: &str, chapter_index: usize, title: &str, text: &str) -> ChapterContent {
+        ChapterContent {
+            book_id: book_id.to_string(),
+            chapter_index,
+            title: title.to_string(),
+            paragraphs: vec![text.to_string()],
+            raw_char_count: text.chars().count(),
+            cleaned_ads_count: 0,
+            from_cache: true,
+        }
+    }
+
+    #[test]
+    fn search_book_bm25_scoped_enforces_both_bounds_and_ignores_outside_matches() {
+        let (root, storage) = make_temp_storage("scoped_bounds");
+        let book_id = "book-scoped-bounds";
+        for (idx, text) in [
+            (0usize, "紫霄雷符只在第一章出现，威力惊人。"),
+            (1, " ordinary 普通集市买卖丹药与符纸，没有特殊暗号。"),
+            (2, "第二章再次出现紫霄雷符的线索与碎片。"),
+            (3, "第三章隐藏紫霄雷符的终极炼制秘方剧透。"),
+        ] {
+            storage
+                .save_cached_chapter(&chapter_fixture(book_id, idx, &format!("第{}章", idx + 1), text))
+                .unwrap();
+        }
+
+        let scoped = search_book_bm25_scoped(&storage, book_id, false, 1, 2, "紫霄雷符", 10);
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].chapter_index, 2);
+        assert!(scoped.iter().all(|c| c.chapter_index >= 1 && c.chapter_index <= 2));
+        assert!(!scoped[0].snippet.contains("秘方剧透"));
+
+        let no_match_in_range =
+            search_book_bm25_scoped(&storage, book_id, false, 1, 1, "秘方剧透", 4);
+        assert!(no_match_in_range.is_empty());
+
+        assert!(search_book_bm25_scoped(&storage, book_id, false, 3, 2, "紫霄雷符", 4).is_empty());
+        assert!(search_book_bm25_scoped(&storage, book_id, false, 1, 2, "紫霄雷符", 0).is_empty());
+
+        let first = search_book_bm25_scoped(&storage, book_id, false, 0, 3, "紫霄雷符", 4);
+        let second = search_book_bm25_scoped(&storage, book_id, false, 0, 3, "紫霄雷符", 4);
+        assert_eq!(first.len(), second.len());
+        assert_eq!(first[0].chapter_index, second[0].chapter_index);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        storage
+            .save_cached_chapter(&chapter_fixture(
+                book_id,
+                1,
+                "第2章",
+                "此处出现了独一无二的幽冥紫霄雷符真传口诀。",
+            ))
+            .unwrap();
+        let refreshed = search_book_bm25_scoped(&storage, book_id, false, 1, 1, "幽冥口诀", 4);
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(refreshed[0].chapter_index, 1);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -11,12 +11,15 @@ import {
   Palette,
   Pin,
   Settings,
+  Sparkles,
+  Volume2,
   X,
 } from 'lucide-react';
 import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { IDE_BLEND_PRESETS, getPresetById } from '../../themes/ideThemes';
 import { formatHotkeyLabel } from '../../utils/hotkeys';
+import { openAiCompanion, openVoiceLibrary } from '../../mobile/reader/ai-companion/companionNav';
 
 /**
  * Persistent top menu bar toggled explicitly by hotkey (default F11 while focused).
@@ -177,6 +180,26 @@ export const HoverToolbar: React.FC<{ onHideToolbar: () => void }> = ({ onHideTo
 
           {!compact && (
             <>
+              <button
+                type="button"
+                onClick={() => openAiCompanion({ tab: 'ask' })}
+                disabled={!activeBookId}
+                className="p-1 rounded hover:bg-[var(--bg-hover)] disabled:opacity-30 shrink-0"
+                title="AI 伴读"
+                aria-label="AI 伴读"
+              >
+                <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+              </button>
+              <button
+                type="button"
+                onClick={() => openVoiceLibrary()}
+                disabled={!activeBookId}
+                className="p-1 rounded hover:bg-[var(--bg-hover)] disabled:opacity-30 shrink-0"
+                title="音色库"
+                aria-label="音色库"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+              </button>
               <button
                 onClick={() => setActiveModal('online')}
                 className="p-1 rounded hover:bg-[var(--bg-hover)] shrink-0"

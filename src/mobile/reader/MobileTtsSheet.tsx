@@ -11,6 +11,8 @@ import {
   Trash2,
   Users,
   ChevronRight,
+  BookUser,
+  Volume2,
 } from 'lucide-react';
 import { MobileSheet } from '../components/MobileSheet';
 import type { MobileReadingTheme } from '../mobileThemes';
@@ -23,6 +25,8 @@ import { isTtsActive, useTtsStore } from '../../tts/useTtsStore';
 import { isAiConfigured } from '../../utils/aiHelpers';
 import { ttsClearAnalysisCache } from '../../tts/ttsRolesApi';
 import { MobileTtsRolesView } from './MobileTtsRolesView';
+import { openCharacterBook, openVoiceLibrary } from './ai-companion/companionNav';
+import type { OpenCharacterVoiceEditorDetail } from './ai-companion/companionNav';
 
 interface Props {
   open: boolean;
@@ -32,6 +36,9 @@ interface Props {
   theme: MobileReadingTheme;
   /** Navigate to the existing AI settings sheet when AI gateway is not configured. */
   onOpenAiSettings?: () => void;
+  focusRole?: OpenCharacterVoiceEditorDetail | null;
+  onOpenCharacterBook?: (characterId?: string, characterName?: string) => void;
+  onInnerBackRef?: React.MutableRefObject<(() => boolean) | null>;
 }
 
 const SLEEP_OPTIONS: Array<{ label: string; value: number }> = [
@@ -70,6 +77,9 @@ export const MobileTtsSheet: React.FC<Props> = ({
   onCloseAll,
   theme,
   onOpenAiSettings,
+  focusRole,
+  onOpenCharacterBook,
+  onInnerBackRef,
 }) => {
   const status = useTtsStore((s) => s.status);
   const settings = useTtsStore((s) => s.settings);
@@ -108,7 +118,6 @@ export const MobileTtsSheet: React.FC<Props> = ({
 
   useEffect(() => {
     if (!open) return;
-    setSubView('main');
     setNowMs(Date.now());
     let cancelled = false;
     void ttsListVoices()
@@ -136,9 +145,49 @@ export const MobileTtsSheet: React.FC<Props> = ({
   useEffect(() => {
     if (!open) {
       ttsController.stopPreviewVoice();
-      setSubView('main');
     }
   }, [open]);
+
+  useEffect(() => {
+    if (open && focusRole && (focusRole.characterId || focusRole.characterName)) {
+      setSubView('roles');
+    }
+  }, [open, focusRole]);
+
+  const rolesInnerBackRef = useRef<(() => boolean) | null>(null);
+  const handleInnerBack = useCallback((): boolean => {
+    if (subView !== 'roles') return false;
+    if (rolesInnerBackRef.current?.()) return true;
+    ttsController.stopPreviewVoice();
+    setSubView('main');
+    return true;
+  }, [subView]);
+
+  useEffect(() => {
+    if (!onInnerBackRef) return;
+    onInnerBackRef.current = open ? handleInnerBack : null;
+    return () => {
+      onInnerBackRef.current = null;
+    };
+  }, [onInnerBackRef, open, handleInnerBack]);
+
+  useEffect(() => {
+    if (!open || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (handleInnerBack()) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [open, handleInnerBack]);
+
+  const handleSheetClose = useCallback(() => {
+    setSubView('main');
+    onClose();
+  }, [onClose]);
 
   const handleModeChange = useCallback(
     (nextMode: 'normal' | 'multi') => {
@@ -287,8 +336,8 @@ export const MobileTtsSheet: React.FC<Props> = ({
   return (
     <MobileSheet
       open={open}
-      onClose={onClose}
-      title={subView === 'roles' ? '本书角色配音' : '听书'}
+      onClose={handleSheetClose}
+      title={subView === 'roles' ? '音色 · 角色配音' : '听书'}
       surfaceBg={theme.surface}
       textColor={theme.text}
       borderColor={theme.border}
@@ -300,6 +349,12 @@ export const MobileTtsSheet: React.FC<Props> = ({
           onBack={() => setSubView('main')}
           isAiConfigured={aiConfigured}
           onOpenAiSettings={onOpenAiSettings}
+          focusRole={focusRole ?? null}
+          onOpenCharacterBook={(characterId, characterName) => {
+            if (onOpenCharacterBook) onOpenCharacterBook(characterId, characterName);
+            else openCharacterBook({ characterId, characterName });
+          }}
+          onInnerBackRef={rolesInnerBackRef}
         />
       ) : (
       <div className="px-4 py-3 space-y-5">
@@ -569,20 +624,50 @@ export const MobileTtsSheet: React.FC<Props> = ({
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setSubView('roles')}
-              className="w-full flex items-center justify-between rounded-xl px-3 h-11 text-[13px] active:opacity-75"
-              style={cardRowStyle(theme)}
-            >
-              <span className="flex items-center gap-1.5">
-                <Users className="w-4 h-4" style={{ color: theme.accent }} />
-                本书角色配音
-              </span>
-              <span className="flex items-center text-[12px]" style={{ color: theme.secondary }}>
-                试听 / 锁定 / 管理 <ChevronRight className="w-3.5 h-3.5" />
-              </span>
-            </button>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setSubView('roles')}
+                className="flex items-center justify-between rounded-xl px-3 h-11 text-[13px] active:opacity-75"
+                style={cardRowStyle(theme)}
+              >
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <Users className="w-4 h-4 shrink-0" style={{ color: theme.accent }} />
+                  <span className="truncate">角色音色</span>
+                </span>
+                <ChevronRight className="w-3.5 h-3.5 shrink-0" style={{ color: theme.secondary }} />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (onOpenCharacterBook) onOpenCharacterBook();
+                  else openCharacterBook();
+                }}
+                className="flex items-center justify-between rounded-xl px-3 h-11 text-[13px] active:opacity-75"
+                style={cardRowStyle(theme)}
+              >
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <BookUser className="w-4 h-4 shrink-0" style={{ color: theme.accent }} />
+                  <span className="truncate">人物志</span>
+                </span>
+                <ChevronRight className="w-3.5 h-3.5 shrink-0" style={{ color: theme.secondary }} />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleSheetClose();
+                  openVoiceLibrary();
+                }}
+                className="col-span-2 flex items-center justify-between rounded-xl px-3 h-10 text-[12px] active:opacity-75"
+                style={cardRowStyle(theme)}
+              >
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <Volume2 className="w-4 h-4 shrink-0" style={{ color: theme.accent }} />
+                  <span className="truncate">打开独立音色库</span>
+                </span>
+                <ChevronRight className="w-3.5 h-3.5 shrink-0" style={{ color: theme.secondary }} />
+              </button>
+            </div>
 
             {active && (
               <div className="grid grid-cols-2 gap-2">

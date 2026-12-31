@@ -128,6 +128,12 @@ pub struct ChapterAnalysisCache {
     pub committed: bool,
     pub raw_assignments: Vec<RawAssignment>,
     pub analyzed_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_ids: Vec<usize>,
+    /// Roles that were manually promoted / edited after this chapter was analyzed.
+    /// Non-empty means next listen (or commit) must re-run AI analysis for related dialogue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_role_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

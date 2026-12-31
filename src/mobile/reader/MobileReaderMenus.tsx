@@ -22,7 +22,9 @@ import {
   Type,
   Unlink2,
   X,
+  Users,
   Headphones,
+  Volume2,
 } from 'lucide-react';
 import { useReaderStore } from '../../store/useReaderStore';
 import { api, isTauriRuntime } from '../../services/api';
@@ -30,6 +32,16 @@ import { AutoPageMode, CustomFontMeta, MobilePageTurnMode, TextSearchHit } from 
 import { isAiConfigured } from '../../utils/aiHelpers';
 import { computeAutoPageSchedule, describeAutoReadMode } from '../../utils/autoRead';
 import { MobileTtsSheet } from './MobileTtsSheet';
+import { VoiceLibrarySheet } from './VoiceLibrarySheet';
+import {
+  OPEN_VOICE_LIBRARY_EVENT,
+  openAiCompanion,
+  openCharacterBook,
+} from './ai-companion/companionNav';
+import type {
+  OpenCharacterVoiceEditorDetail,
+  OpenVoiceLibraryDetail,
+} from './ai-companion/companionNav';
 import { isTtsActive, useTtsStore } from '../../tts/useTtsStore';
 import {
   BURN_IN_PRESETS,
@@ -46,7 +58,16 @@ import {
 import { MobileFontPicker } from '../components/MobileFontPicker';
 import { MobileSheet } from '../components/MobileSheet';
 
-export type ReaderOverlayKind = null | 'settings' | 'autoread' | 'search' | 'ai' | 'oled' | 'tts' | 'fonts';
+export type ReaderOverlayKind =
+  | null
+  | 'settings'
+  | 'autoread'
+  | 'search'
+  | 'ai'
+  | 'oled'
+  | 'tts'
+  | 'fonts'
+  | 'voices';
 
 export interface MobileReaderMenusProps {
   visible: boolean;
@@ -57,6 +78,9 @@ export interface MobileReaderMenusProps {
   onOpenToc: () => void;
   onOpenSources: () => void;
   onOpenAiMemory?: () => void;
+  ttsFocusRole?: OpenCharacterVoiceEditorDetail | null;
+  ttsInnerBackRef?: React.MutableRefObject<(() => boolean) | null>;
+  voicesInnerBackRef?: React.MutableRefObject<(() => boolean) | null>;
   theme: MobileReadingTheme;
   currentPageMetrics: { visibleChars: number; visibleLines: number };
   burnInShift?: { x: number; y: number };
@@ -185,6 +209,9 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
   onOpenToc,
   onOpenSources,
   onOpenAiMemory,
+  ttsFocusRole,
+  ttsInnerBackRef,
+  voicesInnerBackRef: voicesInnerBackProp,
   theme,
   currentPageMetrics,
   burnInShift,
@@ -247,7 +274,42 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
   const scrubberRef = useRef<number | null>(null);
   const isPointerDraggingRef = useRef(false);
   const [pendingScrubTarget, setPendingScrubTarget] = useState<number | null>(null);
+  const [voiceFocusRole, setVoiceFocusRole] = useState<OpenCharacterVoiceEditorDetail | null>(null);
+  const localVoicesInnerBackRef = useRef<(() => boolean) | null>(null);
+  const voicesInnerBackRef = voicesInnerBackProp ?? localVoicesInnerBackRef;
   const pendingScrubTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  useEffect(() => {
+    const onOpenVoiceLibrary = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenVoiceLibraryDetail>).detail;
+      const hasTarget = Boolean(detail?.characterId || detail?.characterName);
+      setVoiceFocusRole(
+        hasTarget
+          ? {
+              characterId: detail?.characterId,
+              characterName: detail?.characterName,
+              seq: detail?.seq ?? Date.now() + Math.random(),
+            }
+          : null,
+      );
+      onSetOverlay('voices');
+    };
+    window.addEventListener(OPEN_VOICE_LIBRARY_EVENT, onOpenVoiceLibrary);
+    return () => window.removeEventListener(OPEN_VOICE_LIBRARY_EVENT, onOpenVoiceLibrary);
+  }, [onSetOverlay]);
+
+  useEffect(() => {
+    if (activeOverlay !== 'voices' || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (voicesInnerBackRef.current?.()) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [activeOverlay]);
 
   const maxChapterIdx = Math.max(0, chapters.length - 1);
   const displayIdx = Math.max(
@@ -608,6 +670,30 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
                   }}
                 />
               ) : null}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openCharacterBook()}
+              disabled={!activeBookId}
+              aria-label="人物志"
+              title="人物志"
+              className="relative w-9 h-10 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-40 transition-opacity"
+            >
+              <Users className="w-[18px] h-[18px]" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setVoiceFocusRole(null);
+                onSetOverlay('voices');
+              }}
+              disabled={!activeBookId}
+              aria-label="音色"
+              title="音色库"
+              className="relative w-9 h-10 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-40 transition-opacity"
+            >
+              <Volume2 className="w-[18px] h-[18px]" />
             </button>
             <button
               type="button"
@@ -1616,6 +1702,25 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
         onCloseAll={onCloseAll}
         onOpenAiSettings={() => onSetOverlay('ai')}
         theme={theme}
+        focusRole={ttsFocusRole ?? null}
+        onInnerBackRef={ttsInnerBackRef}
+        onOpenCharacterBook={(characterId, characterName) => openCharacterBook({ characterId, characterName })}
+      />
+
+      <VoiceLibrarySheet
+        open={activeOverlay === 'voices'}
+        onClose={() => onSetOverlay(null)}
+        theme={theme}
+        focusRole={voiceFocusRole}
+        innerBackRef={voicesInnerBackRef}
+        onOpenCharacterBook={(characterId, characterName) => {
+          onSetOverlay(null);
+          openCharacterBook({ characterId, characterName });
+        }}
+        onOpenAiCompanion={(tab) => {
+          setVoiceFocusRole(null);
+          openAiCompanion({ tab: tab ?? 'ask' });
+        }}
       />
 
       {/* Reading Font & Weight Bottom Sheet */}

@@ -668,6 +668,19 @@ pub struct AiTextResult {
     pub usage: AiUsageStats,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AiRecapResult {
+    pub content: String,
+    pub from_cache: bool,
+    pub usage: AiUsageStats,
+    pub covered_chapters: Vec<usize>,
+    pub requested_count: usize,
+    pub from_full_text: bool,
+    pub missing_chapters: Vec<usize>,
+    pub recap_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiRefineResult {
@@ -908,6 +921,8 @@ pub struct CharacterStateSnapshot {
 pub struct CharacterHistoryItem {
     pub id: String,
     pub chapter_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_chapter: Option<usize>,
     pub kind: String,
     pub title: String,
     pub detail: String,
@@ -1090,6 +1105,20 @@ pub struct KnowledgeBase {
     pub clues: Vec<ClueRecord>,
     pub changes: Vec<MemoryChange>,
     pub conflicts: Vec<MemoryConflict>,
+    #[serde(default)]
+    pub histories: std::collections::BTreeMap<String, Vec<CharacterHistoryItem>>,
+    #[serde(default)]
+    pub main_quest_history: Vec<MainQuestUpdate>,
+    /// Fingerprint of legacy TTS chapter analysis caches last scanned for missing roles.
+    #[serde(default)]
+    pub legacy_cache_sync_stamp: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MainQuestUpdate {
+    pub chapter_index: usize,
+    pub main_quest: String,
 }
 
 impl KnowledgeBase {
@@ -1225,6 +1254,8 @@ pub struct RelationshipGraphResponse {
 pub struct UpdateCharacterRequest {
     pub book_id: String,
     pub character_id: String,
+    #[serde(default)]
+    pub current_chapter: Option<usize>,
     pub name: Option<String>,
     pub aliases: Option<Vec<String>>,
     pub tier: Option<String>,
@@ -1372,6 +1403,8 @@ pub struct ExtractedClue {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChapterExtraction {
+    #[serde(default)]
+    pub book_id: String,
     pub chapter_index: usize,
     pub chapter_title: String,
     pub summary: String,

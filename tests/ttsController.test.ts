@@ -25,6 +25,14 @@ Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable
 const mockWindow: Record<string, any> = { location: { search: '' }, localStorage: mockStorage };
 Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: mockWindow });
 
+function ensureTtsMockWindow(): void {
+  Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: mockWindow });
+  if (typeof mockWindow.__READER_TTS_COMMAND__ !== 'function') {
+    mockWindow.__READER_TTS_COMMAND__ = (cmd: string, seq?: number) =>
+      ttsController.handleCommand(cmd as Parameters<typeof ttsController.handleCommand>[0], seq);
+  }
+}
+
 class MockMediaMetadata {
   title: string;
   artist: string;
@@ -362,6 +370,7 @@ describe('ttsController regression suite', () => {
   }
 
   beforeEach(() => {
+    ensureTtsMockWindow();
     ttsController.stop();
     const ctrl = ttsController as any;
     ctrl.audio = null;
@@ -595,6 +604,7 @@ describe('TTS state machine fixes', () => {
   }
 
   beforeEach(() => {
+    ensureTtsMockWindow();
     ttsController.stop();
     const ctrl = ttsController as any;
     ctrl.audio = null;
@@ -927,6 +937,7 @@ describe('ttsController multi-role playback', () => {
   });
 
   beforeEach(() => {
+    ensureTtsMockWindow();
     ttsController.stop();
     const ctrl = ttsController as any;
     ctrl.audio = null;

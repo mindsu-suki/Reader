@@ -1,5 +1,6 @@
 mod analyze;
 pub(crate) mod store;
+pub(crate) mod sync;
 mod templates;
 pub(crate) mod types;
 
@@ -174,17 +175,74 @@ pub fn tts_get_characters(
     narrator_voice: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<RoleCharacterListResponse, String> {
+    get_characters_with_storage(
+        &state.storage,
+        book_id,
+        tier,
+        include_archived,
+        query,
+        limit,
+        narrator_voice,
+    )
+}
+
+pub(crate) fn get_characters_with_storage(
+    storage: &Storage,
+    book_id: String,
+    tier: Option<String>,
+    include_archived: Option<bool>,
+    query: Option<String>,
+    limit: Option<usize>,
+    narrator_voice: Option<String>,
+) -> Result<RoleCharacterListResponse, String> {
     validate_book_id(&book_id)?;
-    let dir = roles_dir(&state.storage, &book_id)?;
+    // Ensure legacy voices/index/historical chapter cache roles are reflected into unified knowledge
+    // and voices.json before reading so nothing parsed in old versions disappears.
+    let kb = crate::ai::knowledge::load_knowledge(storage, &book_id);
+    let dir = roles_dir(storage, &book_id)?;
     let narrator = effective_narrator_voice(narrator_voice.as_deref().unwrap_or(""));
     let mut characters = load_characters(&dir);
+    align_character_tiers_with_knowledge(storage, &book_id, &mut characters);
+    // Also surface archived knowledge characters that do not yet have a voices.json entry (fallback)
+    for p in &kb.characters {
+        let found = find_character_by_name_or_alias(&characters, &p.name, None).is_some()
+            || characters.iter().any(|c| c.id == p.id);
+        if !found {
+            // Add lightweight entry from knowledge so searching/filtering archived finds it.
+
+            characters.push(RoleCharacter {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                aliases: p.aliases.clone(),
+                tier: p.tier.clone(),
+                gender: if p.gender.is_empty() { "unknown".into() } else { p.gender.clone() },
+                age_group: if p.age_group.is_empty() { "unknown".into() } else { p.age_group.clone() },
+                personality: p.personality.clone(),
+                voice_template: String::new(),
+                voice: narrator.clone(),
+                pitch: 0,
+                rate: 0,
+                locked: false,
+                archived: p.archived,
+                first_chapter: p.first_chapter,
+                last_chapter: p.last_chapter,
+                dialogue_chapter_count: p.dialogue_chapters.len(),
+                total_lines: p.total_lines,
+                last_seen_chapter: p.last_seen_chapter,
+                dialogue_chapters: p.dialogue_chapters.clone(),
+            });
+        }
+    }
     let stats = compute_role_stats(&characters);
     let tier_filter = tier.as_deref().map(str::trim).unwrap_or("");
     let q = query.as_deref().map(str::trim).unwrap_or("").to_lowercase();
-    let include_archived_flag = include_archived.unwrap_or(false);
+    let include_archived_flag = include_archived.unwrap_or(false) || !q.is_empty();
 
     if tier_filter == "C" {
         for e in load_index(&dir) {
+            if characters.iter().any(|c| c.name == e.name || c.aliases.contains(&e.name)) {
+                continue;
+            }
             characters.push(role_from_index_entry(&e, "C"));
         }
     }
@@ -250,6 +308,64 @@ pub fn tts_get_characters(
         stats,
         templates: filter_templates_excluding_voice(&narrator),
     })
+}
+
+fn align_character_tiers_with_knowledge(
+    storage: &Storage,
+    book_id: &str,
+    characters: &mut [RoleCharacter],
+) {
+    let Ok(knowledge_path) = storage.book_knowledge_path(book_id) else {
+        return;
+    };
+    if !knowledge_path.exists() {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(&knowledge_path) else {
+        return;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let Some(entries) = value.get("characters").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for c in characters.iter_mut() {
+        let found_entry = entries.iter().find(|item| {
+            item.get("id").and_then(|v| v.as_str()) == Some(c.id.as_str())
+        }).or_else(|| {
+            entries.iter().find(|item| {
+                let ename = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                ename == c.name || c.aliases.iter().any(|a| a == ename)
+            })
+        });
+        let Some(entry) = found_entry else {
+            continue;
+        };
+        let tier_locked = entry
+            .get("tierLocked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let manual_override = entry
+            .get("manualOverride")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if tier_locked || manual_override {
+            if let Some(tier) = entry
+                .get("tier")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| matches!(*s, "S" | "A" | "B" | "C"))
+            {
+                c.tier = tier.to_string();
+            }
+            if manual_override {
+                if let Some(arch) = entry.get("archived").and_then(|v| v.as_bool()) {
+                    c.archived = arch;
+                }
+            }
+        }
+    }
 }
 
 fn locate_character_mut(
@@ -327,6 +443,34 @@ pub fn tts_update_character_voice(
     narrator_voice: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<RoleCharacter, String> {
+    update_character_voice_with_storage(
+        &state.storage,
+        book_id,
+        character_id,
+        character_name,
+        voice,
+        pitch,
+        rate,
+        voice_template,
+        locked,
+        tier,
+        narrator_voice,
+    )
+}
+
+pub(crate) fn update_character_voice_with_storage(
+    storage: &Storage,
+    book_id: String,
+    character_id: Option<String>,
+    character_name: Option<String>,
+    voice: String,
+    pitch: i32,
+    rate: i32,
+    voice_template: Option<String>,
+    locked: Option<bool>,
+    tier: Option<String>,
+    narrator_voice: Option<String>,
+) -> Result<RoleCharacter, String> {
     validate_book_id(&book_id)?;
     let v = voice.trim().to_string();
     if v.is_empty() {
@@ -336,7 +480,7 @@ pub fn tts_update_character_voice(
     if v == narrator {
         return Err("该音色已设为旁白音色，不能分配给角色".to_string());
     }
-    let dir = roles_dir(&state.storage, &book_id)?;
+    let dir = roles_dir(storage, &book_id)?;
     let mut chars = load_characters(&dir);
     let pos = match locate_character_mut(
         &mut chars,
@@ -414,8 +558,13 @@ pub fn tts_update_character_voice(
             c.archived = false;
         }
     }
+    // A brought-out / re-tiered character should also be un-archived in voices.json & knowledge.
+    if tier.as_deref().map(|t| matches!(t, "S" | "A" | "B")).unwrap_or(false) {
+        chars[pos].archived = false;
+    }
     let out = chars[pos].clone();
     save_characters(&dir, &chars)?;
+    sync_tts_voice_change_to_knowledge_and_caches(storage, &book_id, &out, &tier, narrator.as_str());
     // Voice settings live outside chapter caches, but drop uncommitted previews so the
     // next listen refreshes every annotation with the newly saved voice.
     let ch_dir = dir.join("chapters");
@@ -439,6 +588,76 @@ pub fn tts_update_character_voice(
     Ok(out)
 }
 
+fn sync_tts_voice_change_to_knowledge_and_caches(
+    storage: &Storage,
+    book_id: &str,
+    role: &RoleCharacter,
+    requested_tier: &Option<String>,
+    narrator_voice: &str,
+) {
+    let requested_tier = requested_tier.clone();
+    let role_clone = role.clone();
+    // Single atomic knowledge update so revision increments exactly once per save.
+    let mut kb_tier_changed = false;
+    let updated_profile = crate::ai::knowledge::update_knowledge(storage, book_id, |kb| {
+        let pos = kb.characters.iter().position(|p| {
+            p.id == role_clone.id
+                || p.voice_id.as_deref() == Some(role_clone.id.as_str())
+                || p.name == role_clone.name
+                || p.aliases.contains(&role_clone.name)
+        });
+        if let Some(i) = pos {
+            let p = &mut kb.characters[i];
+            let before_tier = p.tier.clone();
+            let before_archived = p.archived;
+            if let Some(t) = requested_tier.as_deref().filter(|t| matches!(*t, "S" | "A" | "B" | "C")) {
+                p.tier = t.to_string();
+                p.tier_locked = true;
+                p.manual_override = true;
+            }
+            if !role_clone.archived && p.archived && requested_tier.as_deref().map(|t| t != "C").unwrap_or(false) {
+                p.archived = false;
+                p.archived_reason.clear();
+                p.manual_override = true;
+            }
+            kb_tier_changed = p.tier != before_tier || p.archived != before_archived;
+            p.voice_id = Some(role_clone.id.clone());
+            p.updated_at = chrono::Local::now().to_rfc3339();
+            Ok(p.clone())
+        } else {
+            let id = role_clone.id.clone();
+            let tier = requested_tier.clone().unwrap_or_else(|| role_clone.tier.clone());
+            let p = crate::models::CharacterProfile {
+                id: id.clone(),
+                name: role_clone.name.clone(),
+                aliases: role_clone.aliases.clone(),
+                tier: tier.clone(),
+                tier_locked: tier != "C",
+                gender: role_clone.gender.clone(),
+                age_group: role_clone.age_group.clone(),
+                personality: role_clone.personality.clone(),
+                first_chapter: role_clone.first_chapter,
+                last_chapter: role_clone.last_chapter,
+                last_seen_chapter: role_clone.last_seen_chapter,
+                appearance_chapters: role_clone.dialogue_chapters.clone(),
+                dialogue_chapters: role_clone.dialogue_chapters.clone(),
+                total_lines: role_clone.total_lines,
+                archived: role_clone.archived || tier == "C",
+                voice_id: Some(id.clone()),
+                updated_at: chrono::Local::now().to_rfc3339(),
+                ..crate::models::CharacterProfile::default()
+            };
+            kb.characters.push(p.clone());
+            Ok(p)
+        }
+    });
+    if let Ok(p) = updated_profile {
+        let _ = sync::upsert_profile_in_voices_json(storage, book_id, &p, narrator_voice);
+        // Re-run AI speaker attribution on next listen only when tier/archive changed;
+        // plain voice changes already apply via live voice lookup with 0 AI calls.
+        let _ = sync::sync_character_to_chapter_caches(storage, book_id, &p, None, kb_tier_changed);
+    }
+}
 fn chapter_like_hash(s: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -483,6 +702,34 @@ pub fn tts_reset_character_voice(
     }
     let out = chars[pos].clone();
     save_characters(&dir, &chars)?;
+    // Update knowledge voice_id & drop uncommitted preview caches so replay reflects reset voice immediately.
+    if let Ok(kpath) = state.storage.book_knowledge_path(&book_id) {
+        if kpath.exists() {
+            let mut kb = crate::ai::knowledge::load_knowledge(&state.storage, &book_id);
+            if let Some(p) = kb.characters.iter_mut().find(|p| p.id == out.id || p.name == out.name || p.aliases.contains(&out.name)) {
+                p.voice_id = Some(out.id.clone());
+            }
+            let _ = crate::ai::knowledge::save_knowledge(&state.storage, &kb);
+        }
+    }
+    let ch_dir = dir.join("chapters");
+    if ch_dir.exists() {
+        if let Ok(rd) = std::fs::read_dir(&ch_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    let is_uncommitted = std::fs::read_to_string(&p)
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                        .map(|v| !v.get("committed").and_then(|b| b.as_bool()).unwrap_or(false))
+                        .unwrap_or(true);
+                    if is_uncommitted {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+        }
+    }
     Ok(out)
 }
 

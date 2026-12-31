@@ -200,41 +200,37 @@ pub fn extract_speaker_from_narration(
         return None;
     }
 
-    let mut best_known: Option<(String, f32)> = None;
-    for name in known_names {
-        if name.chars().count() < 2 || is_generic_role_name(name) {
-            continue;
-        }
-        for (byte_idx, _) in cleaned.match_indices(name.as_str()) {
-            let after = &cleaned[byte_idx + name.len()..];
-            let after_dist = after.len();
-            let window: String = after
-                .split(|c: char| "，,。！？!?；;\n".contains(c))
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(24)
-                .collect();
-            let has_verb = SPEECH_VERBS.iter().any(|v| window.contains(v))
-                || window.chars().take(10).any(|c| c == '道' || c == '说');
-            if !has_verb {
-                continue;
+    const CLAUSE_SEPARATORS: &[char] =
+        &['，', ',', '。', '！', '？', '!', '?', '；', ';', '：', '“', '”', '"', '\n'];
+    let clauses: Vec<&str> = cleaned
+        .split(|c: char| CLAUSE_SEPARATORS.contains(&c))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let verb_clause_indices: Vec<usize> = clauses
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| find_speech_verb(c, false).is_some())
+        .map(|(idx, _)| idx)
+        .collect();
+
+    if let Some(&anchor) = if prefer_end {
+        verb_clause_indices.last()
+    } else {
+        verb_clause_indices.first()
+    } {
+        let (start_clause, end_clause) = if prefer_end {
+            (anchor.saturating_sub(1), anchor)
+        } else {
+            (anchor, (anchor + 1).min(clauses.len().saturating_sub(1)))
+        };
+        let window = clauses[start_clause..=end_clause].join("，");
+        if let Some((v_start, _)) = find_speech_verb(&window, false) {
+            if let Some(name) = find_known_speaker_in_window(&window, v_start, known_names) {
+                return Some((name, 0.96));
             }
-            if prefer_end {
-                let score = 1000usize.saturating_sub(after_dist.min(900));
-                if best_known.as_ref().map(|b| score > b.1 as usize).unwrap_or(true) {
-                    best_known = Some((name.clone(), score as f32));
-                }
-            } else {
-                let score = byte_idx.min(900);
-                if best_known.as_ref().map(|b| score < b.1 as usize).unwrap_or(true) {
-                    best_known = Some((name.clone(), score as f32));
-                }
-            }
         }
-    }
-    if let Some((name, _)) = best_known {
-        return Some((name, 0.98));
     }
 
     let search_zone: String = if prefer_end {
@@ -243,40 +239,7 @@ pub fn extract_speaker_from_narration(
         cleaned.chars().take(50).collect()
     };
 
-    let mut verb_hit: Option<(usize, usize)> = None;
-    for v in SPEECH_VERBS {
-        if v.is_empty() {
-            continue;
-        }
-        let matches: Vec<usize> = search_zone.match_indices(v).map(|(i, _)| i).collect();
-        let mut chosen = matches.into_iter().filter(|idx| {
-            let prefix = search_zone[..*idx].trim_end_matches(|c: char| c.is_whitespace() || c == '地');
-            // Avoid treating "没有开口" / "不敢说话" as a dialogue cue.
-            !(v.starts_with("开口")
-                && (prefix.ends_with('没')
-                    || prefix.ends_with("没有")
-                    || prefix.ends_with("未")
-                    || prefix.ends_with("不曾")
-                    || prefix.ends_with("不再")))
-        });
-        let chosen = if prefer_end { chosen.last() } else { chosen.next() };
-        if let Some(idx) = chosen {
-            let end = idx + v.len();
-            let trailing = search_zone[end..].trim_matches(|c: char| {
-                c.is_whitespace() || "，,。！？!?：:；;“”\"'’）)".contains(c) || c == '了' || c == '着'
-            });
-            if prefer_end && trailing.chars().count() > 6 {
-                continue;
-            }
-            // Choose the earliest verb position among matches so adverbial modifiers stay inside `before`
-            // instead of inside the verb span (e.g. "缓缓说道" rather than bare "说道").
-            if verb_hit.map(|(cur_idx, _)| idx < cur_idx).unwrap_or(true) {
-                verb_hit = Some((idx, end));
-            }
-        }
-    }
-
-    if let Some((v_start, _)) = verb_hit {
+    if let Some((v_start, _)) = find_speech_verb(&search_zone, prefer_end) {
         let before = &search_zone[..v_start];
         if let Some(name) = extract_name_before_verb(before) {
             return Some((name, 0.82));
@@ -285,12 +248,151 @@ pub fn extract_speaker_from_narration(
     None
 }
 
+fn find_speech_verb(text: &str, reject_far_trailing: bool) -> Option<(usize, usize)> {
+    let mut verb_hit: Option<(usize, usize)> = None;
+    for v in SPEECH_VERBS {
+        if v.is_empty() {
+            continue;
+        }
+        for (idx, _) in text.match_indices(v) {
+            let prefix = text[..idx].trim_end_matches(|c: char| c.is_whitespace() || c == '地');
+            let negated = if v.starts_with("开口") {
+                prefix.ends_with('没')
+                    || prefix.ends_with("没有")
+                    || prefix.ends_with("未")
+                    || prefix.ends_with("不曾")
+                    || prefix.ends_with("不再")
+            } else {
+                prefix.ends_with("没有") || prefix.ends_with("不曾")
+            };
+            if negated {
+                continue;
+            }
+            let end = idx + v.len();
+            if reject_far_trailing {
+                let trailing = text[end..].trim_matches(|c: char| {
+                    c.is_whitespace()
+                        || "，,。！？!?：:；;“”\"'’）)".contains(c)
+                        || c == '了'
+                        || c == '着'
+                });
+                if trailing.chars().count() > 6 {
+                    continue;
+                }
+            }
+            if verb_hit
+                .map(|(cur_idx, cur_end)| idx < cur_idx || (idx == cur_idx && end > cur_end))
+                .unwrap_or(true)
+            {
+                verb_hit = Some((idx, end));
+            }
+        }
+    }
+    verb_hit
+}
+
+fn is_speech_preposition(c: char) -> bool {
+    matches!(c, '对' | '向' | '跟' | '和' | '与' | '冲' | '朝')
+}
+
+fn find_known_speaker_in_window(
+    window: &str,
+    verb_start: usize,
+    known_names: &[String],
+) -> Option<String> {
+    let mut ordered_names: Vec<&str> = known_names
+        .iter()
+        .map(String::as_str)
+        .filter(|n| n.chars().count() >= 2 && !is_generic_role_name(n))
+        .collect();
+    ordered_names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    ordered_names.dedup();
+
+    // Claim non-overlapping spans so a short alias never splits a longer full name.
+    let mut claimed: Vec<(usize, usize)> = Vec::new();
+    let mut occurrences: Vec<(usize, usize, &str)> = Vec::new();
+    for name in ordered_names {
+        for (start, _) in window.match_indices(name) {
+            let end = start + name.len();
+            if claimed.iter().any(|(s, e)| start < *e && end > *s) {
+                continue;
+            }
+            claimed.push((start, end));
+            occurrences.push((start, end, name));
+        }
+    }
+    occurrences.sort_by_key(|(start, _, _)| *start);
+
+    // Prepositional structure `X 对/向/... Y 说`: the leftmost name followed by a
+    // preposition before the verb is the subject X, never the object Y.
+    for &(start, end, name) in &occurrences {
+        if start >= verb_start {
+            continue;
+        }
+        if window[end..]
+            .trim_start()
+            .chars()
+            .next()
+            .map(is_speech_preposition)
+            .unwrap_or(false)
+        {
+            return Some(name.to_string());
+        }
+    }
+
+    // No preposition subject: pick the known name closest to the verb, excluding
+    // objects immediately preceded by a preposition (`对柳如烟说` must not pick 柳如烟).
+    let mut best: Option<(usize, &str)> = None;
+    for &(start, end, name) in &occurrences {
+        if end > verb_start {
+            continue;
+        }
+        let next_is_prep = window[end..]
+            .trim_start()
+            .chars()
+            .next()
+            .map(is_speech_preposition)
+            .unwrap_or(false);
+        let prev_is_prep = window[..start]
+            .trim_end()
+            .chars()
+            .next_back()
+            .map(is_speech_preposition)
+            .unwrap_or(false);
+        if next_is_prep || prev_is_prep {
+            continue;
+        }
+        let dist = verb_start - end;
+        if best.map(|(d, _)| dist < d).unwrap_or(true) {
+            best = Some((dist, name));
+        }
+    }
+    best.map(|(_, name)| name.to_string())
+}
+
 fn extract_name_before_verb(before: &str) -> Option<String> {
     // Drop trailing clause before the last comma/colon so "心中一凛，林凡" yields "林凡".
     let clause = before
         .split(|c: char| "，,：:；;".contains(c))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .last()
         .unwrap_or(before);
+    // In `X 向/对/跟/和/与 Y <verb>`, `before` ends with `X 向 Y`; if a name-like
+    // object follows the preposition, the subject candidate precedes the preposition.
+    for (idx, ch) in clause.char_indices().rev() {
+        if matches!(ch, '向' | '对' | '跟' | '和' | '与' | '冲' | '朝') {
+            let after = clause[idx + ch.len_utf8()..].trim();
+            let before_part = clause[..idx].trim();
+            if !before_part.is_empty() && clean_name_candidate(after).is_some() {
+                return extract_name_before_verb(before_part);
+            }
+        }
+    }
+    clean_name_candidate(clause)
+}
+
+fn clean_name_candidate(clause: &str) -> Option<String> {
     let trimmed = strip_trailing_modifier_words(clause);
     if trimmed.is_empty() {
         return None;
@@ -566,9 +668,15 @@ pub fn heuristic_assignments(
         }
 
         // Only inherit from *immediately* adjacent narration (no other dialogue in between);
-        // otherwise back-to-back multi-speaker lines would all inherit the same distant cue.
+        // and never reuse a narration cue that already followed an earlier dialogue (D N D).
         let prev_adjacent_narration: Option<&str> = if i > 0 && pieces[i - 1].kind == "narration" {
-            Some(pieces[i - 1].text.as_str())
+            let already_attributed =
+                i >= 2 && pieces[i - 2].kind == "dialogue";
+            if already_attributed {
+                None
+            } else {
+                Some(pieces[i - 1].text.as_str())
+            }
         } else {
             None
         };
@@ -591,7 +699,8 @@ pub fn heuristic_assignments(
         if found.is_none() {
             if let Some(next) = next_narration {
                 if let Some((name, _)) = extract_speaker_from_narration(next, &known_names, false) {
-                    found = Some((name, 0.85));
+                    let known = known_names.iter().any(|n| n == &name);
+                    found = Some((name, if known { 0.88 } else { 0.82 }));
                 }
             }
         }
@@ -730,6 +839,8 @@ fn build_ai_prompt(
     local: &[RawAssignment],
     candidates: &[String],
     target_dialogue_ids: &HashSet<usize>,
+    knowledge_context: &str,
+    scene_memory: Option<&str>,
 ) -> String {
     let cand_block = if candidates.is_empty() {
         "（暂无已知人物档案）".to_string()
@@ -764,10 +875,75 @@ fn build_ai_prompt(
             ));
         }
     }
+    let kb_trimmed = knowledge_context.trim();
+    if !kb_trimmed.is_empty() {
+        lines.push(format!("【相关背景】\n{}", truncate_chars(kb_trimmed, 1500)));
+    }
+    if let Some(hint) = scene_memory.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(hint.to_string());
+    }
     lines.push(
         "【任务】判断所有 D 和 D* 片段的说话人。N 片段为旁白无需输出。优先沿用正确的本地推测，重点纠正 D* 疑难对白。只输出合法 JSON。".to_string(),
     );
     lines.join("\n")
+}
+
+#[derive(Debug, Default)]
+struct SceneMemory {
+    recent_speakers: Vec<String>,
+}
+
+impl SceneMemory {
+    const MAX_SPEAKERS: usize = 5;
+
+    fn observe_batch(&mut self, pieces: &[TtsAnalyzeInputPiece], items: &[RawAssignment]) {
+        let by_id: HashMap<usize, &RawAssignment> =
+            items.iter().map(|a| (a.id, a)).collect();
+        for p in pieces {
+            if p.kind == "narration" {
+                continue;
+            }
+            let Some(item) = by_id.get(&p.id) else {
+                continue;
+            };
+            if item.is_narration {
+                continue;
+            }
+            let clean = item.speaker.trim();
+            if clean.is_empty() || clean == "旁白" {
+                continue;
+            }
+            self.recent_speakers.push(clean.to_string());
+            if self.recent_speakers.len() > Self::MAX_SPEAKERS {
+                let drop_n = self.recent_speakers.len() - Self::MAX_SPEAKERS;
+                self.recent_speakers.drain(0..drop_n);
+            }
+        }
+    }
+
+    fn prompt_hint(&self) -> Option<String> {
+        if self.recent_speakers.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "【场景记忆】上一批说话顺序：{}\n提示：同一场景连续对话中若未指明说话人，参考在场人物对话轮替规律判断。",
+            self.recent_speakers.join(" -> ")
+        ))
+    }
+}
+
+fn unconsumed_prev_narration(
+    pieces: &[TtsAnalyzeInputPiece],
+    i: usize,
+) -> Option<&TtsAnalyzeInputPiece> {
+    if i > 0
+        && pieces[i - 1].kind == "narration"
+        && !(i >= 2 && pieces[i - 2].kind == "dialogue")
+    {
+        Some(&pieces[i - 1])
+    } else {
+        None
+    }
 }
 
 const SYSTEM_PROMPT: &str = "你是小说有声书配音导演。你的任务是根据小说上下文识别对白片段的说话人和情绪，并初步评估出场人物的重要程度与声音特征。严格只输出一个 JSON 对象，不要 Markdown 代码块，不要任何额外解释。JSON 格式：{\"assignments\":[{\"id\":数字,\"speaker\":\"人物姓名或旁白\",\"isGeneric\":false,\"emotion\":\"neutral|happy|angry|sad|fear|cold|surprised|weak|whisper\",\"confidence\":0.0到1.0,\"gender\":\"male|female|unknown\",\"ageGroup\":\"child|youth|young_adult|middle_aged|elder|unknown\",\"personality\":[\"简短性格词\"],\"importance\":\"S|A|B|C\",\"isNarration\":false}]}。规则：1. speaker 用人物本名（优先使用候选已知人物的名字，不要带「说道」等后缀）；2. 店小二、守卫、路人、黑衣人等一次性无名角色将 isGeneric 设为 true；3. importance：S=核心主角团，A=重要配角/长期反派，B=阶段性配角，C=路人或一次性角色；4. 实在无法确定说话人时将 confidence 设为低于 0.5 或设为「旁白」，不要瞎编人名。";
@@ -833,6 +1009,12 @@ pub async fn run_analysis_with_runner(
     let content_hash = chapter_content_hash(&ctx.title, &ctx.paragraphs);
     let book_mutex = book_lock(&ctx.book_id);
     let narrator = effective_narrator_voice(&ctx.narrator_voice);
+    let ai_model = if !ctx.settings.ai_memory_model.trim().is_empty() {
+        ctx.settings.ai_memory_model.trim().to_string()
+    } else {
+        ctx.settings.ai_model.trim().to_string()
+    };
+    let ai_available = !ctx.settings.ai_base_url.trim().is_empty() && !ai_model.is_empty();
 
     // ---- Fast path: chapter cache hit (no AI call) ----
     {
@@ -850,7 +1032,10 @@ pub async fn run_analysis_with_runner(
                         .filter(|p| !cached_ids.contains(&p.id))
                         .map(|p| p.id)
                         .collect();
-                    if missing_ids.is_empty() {
+                    if missing_ids.is_empty()
+                        && cached.dirty_role_names.is_empty()
+                        && (!ai_available || cached.unresolved_ids.is_empty())
+                    {
                         let mut characters = load_characters(&dir);
                         let mut committed_now = cached.committed;
                         if !ctx.preview_only && !cached.committed {
@@ -949,11 +1134,7 @@ pub async fn run_analysis_with_runner(
         if already_confident {
             continue;
         }
-        let prev = if i > 0 && pieces[i - 1].kind == "narration" {
-            Some(&pieces[i - 1])
-        } else {
-            None
-        };
+        let prev = unconsumed_prev_narration(&pieces, i);
         let next = if i + 1 < pieces.len() && pieces[i + 1].kind == "narration" {
             Some(&pieces[i + 1])
         } else {
@@ -962,7 +1143,12 @@ pub async fn run_analysis_with_runner(
         let hit = prev
             .and_then(|q| extract_speaker_from_narration(&q.text, &known_names, true))
             .or_else(|| {
-                next.and_then(|q| extract_speaker_from_narration(&q.text, &known_names, false))
+                next.and_then(|q| {
+                    extract_speaker_from_narration(&q.text, &known_names, false).map(|(name, _)| {
+                        let known = known_names.iter().any(|n| n == &name);
+                        (name, if known { 0.88 } else { 0.82 })
+                    })
+                })
             });
         if let Some((name, conf)) = hit {
             local_all[i].speaker = name.clone();
@@ -971,14 +1157,33 @@ pub async fn run_analysis_with_runner(
         }
     }
 
+    let dirty_role_names: Vec<String> = existing_cache
+        .as_ref()
+        .map(|c| c.dirty_role_names.clone())
+        .unwrap_or_default();
+    let has_dirty_roles = !dirty_role_names.is_empty();
+    // A dirty chapter was affected by a manual role promotion / tier / archive edit.
+    // When actually listening (commit), re-run AI over dialogue so newly surfaced characters
+    // can claim previously misassigned or unassigned lines. Preview never spends AI quota and
+    // never clears dirty flags.
+    let dirty_reanalyze_all = has_dirty_roles && !ctx.force;
+
     let cached_by_id: HashMap<usize, &RawAssignment> = existing_cache
         .as_ref()
         .map(|c| c.raw_assignments.iter().map(|a| (a.id, a)).collect())
         .unwrap_or_default();
 
     let mut target_dialogue_ids: HashSet<usize> = HashSet::new();
+    let retry_unresolved_ids: HashSet<usize> = existing_cache
+        .as_ref()
+        .map(|c| c.unresolved_ids.iter().copied().collect())
+        .unwrap_or_default();
     for (i, p) in pieces.iter().enumerate() {
         if p.kind != "dialogue" {
+            continue;
+        }
+        if dirty_reanalyze_all || retry_unresolved_ids.contains(&p.id) {
+            target_dialogue_ids.insert(p.id);
             continue;
         }
         let already_cached = cached_by_id
@@ -1001,29 +1206,40 @@ pub async fn run_analysis_with_runner(
             target_dialogue_ids.insert(p.id);
         }
     }
-
-    let model = if !ctx.settings.ai_memory_model.trim().is_empty() {
-        ctx.settings.ai_memory_model.trim().to_string()
-    } else {
-        ctx.settings.ai_model.trim().to_string()
-    };
-    let ai_ready = !ctx.settings.ai_base_url.trim().is_empty()
-        && !model.is_empty()
-        && !target_dialogue_ids.is_empty();
+    let model = ai_model;
+    let ai_ready = ai_available && !target_dialogue_ids.is_empty();
 
     let mut merged_by_id: HashMap<usize, RawAssignment> = cached_by_id
         .iter()
         .map(|(id, a)| (*id, (*a).clone()))
         .collect();
     for (i, item) in local_all.iter().enumerate() {
-        if !target_dialogue_ids.contains(&pieces[i].id) {
-            merged_by_id.entry(item.id).or_insert_with(|| item.clone());
-        } else {
+        if target_dialogue_ids.contains(&pieces[i].id) {
+            if has_dirty_roles && (ctx.preview_only || !ai_available) {
+                // Keep cached AI speaker ownership unless the local heuristic has a confident
+                // match for a named character (which may include the newly promoted role).
+                let keep_cached = cached_by_id.get(&item.id).map(|old| {
+                    !old.is_narration && (item.confidence < 0.88 || item.is_generic)
+                }).unwrap_or(false);
+                if keep_cached {
+                    continue;
+                }
+            }
             merged_by_id.insert(item.id, item.clone());
+        } else {
+            merged_by_id.entry(item.id).or_insert_with(|| item.clone());
         }
     }
 
     let mut ai_returned_ids: HashSet<usize> = HashSet::new();
+    let mut unresolved_set: HashSet<usize> = if ctx.force {
+        HashSet::new()
+    } else {
+        existing_cache
+            .as_ref()
+            .map(|c| c.unresolved_ids.iter().copied().collect())
+            .unwrap_or_default()
+    };
     if ai_ready {
         // Cancel-aware wrapper over the AI batch loop.
         let candidates = {
@@ -1036,6 +1252,14 @@ pub async fn run_analysis_with_runner(
                 ctx.chapter_index,
             )
         };
+        let chapter_text = ctx.paragraphs.join("\n");
+        let knowledge_context = crate::ai::knowledge::build_prompt_context(
+            &ctx.storage,
+            &ctx.book_id,
+            ctx.chapter_index,
+            &chapter_text,
+            1500,
+        );
         let max_ctx = (ctx.settings.ai_max_context_chars as usize).clamp(2000, 50000);
         let batch_char_budget = ((max_ctx as f32) * 0.6) as usize;
 
@@ -1075,6 +1299,7 @@ pub async fn run_analysis_with_runner(
         let cancel_guard = CancelGuard::register(ctx.request_id.as_deref(), &ctx.book_id);
         let mut cancel_rx = cancel_guard.as_ref().map(|g| g.rx.clone());
         let mut was_cancelled = false;
+        let mut scene_memory = SceneMemory::default();
 
         for batch_indices in batches {
             if let Some(rx) = cancel_rx.as_ref() {
@@ -1087,8 +1312,23 @@ pub async fn run_analysis_with_runner(
                 batch_indices.iter().map(|&j| pieces[j].clone()).collect();
             let batch_local: Vec<RawAssignment> =
                 batch_indices.iter().map(|&j| local_all[j].clone()).collect();
-            let prompt =
-                build_ai_prompt(&ctx.title, &batch_pieces, &batch_local, &candidates, &target_dialogue_ids);
+            let batch_target_ids: HashSet<usize> = batch_indices
+                .iter()
+                .filter(|&&j| {
+                    pieces[j].kind == "dialogue" && target_dialogue_ids.contains(&pieces[j].id)
+                })
+                .map(|&j| pieces[j].id)
+                .collect();
+            let scene_hint = scene_memory.prompt_hint();
+            let prompt = build_ai_prompt(
+                &ctx.title,
+                &batch_pieces,
+                &batch_local,
+                &candidates,
+                &target_dialogue_ids,
+                &knowledge_context,
+                scene_hint.as_deref(),
+            );
             let messages = vec![
                 AiChatTurn {
                     role: "system".to_string(),
@@ -1126,8 +1366,13 @@ pub async fn run_analysis_with_runner(
                 None => chat_fut.await,
             };
 
+            let mut batch_items: Vec<RawAssignment> = Vec::new();
+            let mut batch_valid_target_ids: HashSet<usize> = HashSet::new();
+            let mut batch_invalid_ids: HashSet<usize> = HashSet::new();
+            let mut batch_parse_ok = false;
             if let Ok(reply) = reply_result {
                 if let Ok(ai_items) = parse_ai_assignments(&reply) {
+                    batch_parse_ok = true;
                     let valid_ids: HashSet<usize> =
                         batch_indices.iter().map(|&j| pieces[j].id).collect();
                     for mut item in ai_items {
@@ -1146,16 +1391,34 @@ pub async fn run_analysis_with_runner(
                             continue;
                         }
                         if item.speaker.trim().is_empty() || item.confidence < 0.5 {
+                            batch_invalid_ids.insert(item.id);
                             continue;
                         }
                         if item.speaker == "旁白" && item.confidence < 0.7 {
+                            batch_invalid_ids.insert(item.id);
                             continue;
                         }
                         ai_returned_ids.insert(item.id);
-                        merged_by_id.insert(item.id, item);
+                        if batch_target_ids.contains(&item.id) {
+                            batch_valid_target_ids.insert(item.id);
+                        }
+                        merged_by_id.insert(item.id, item.clone());
+                        batch_items.push(item);
                     }
                 }
             }
+            let batch_had_valid_output = batch_parse_ok && !batch_items.is_empty();
+            for id in &batch_target_ids {
+                if batch_valid_target_ids.contains(id) {
+                    unresolved_set.remove(id);
+                } else if !batch_had_valid_output
+                    || batch_invalid_ids.contains(id)
+                    || retry_unresolved_ids.contains(id)
+                {
+                    unresolved_set.insert(*id);
+                }
+            }
+            scene_memory.observe_batch(&batch_pieces, &batch_items);
         }
         drop(cancel_guard);
         if was_cancelled {
@@ -1204,17 +1467,50 @@ pub async fn run_analysis_with_runner(
     // Re-read cache under the book mutex in case another request committed meanwhile.
     let disk_cache = load_chapter_cache(&dir, ctx.chapter_index)
         .filter(|c| c.content_hash == content_hash);
+    let authoritative_reanalysis = ctx.force || (dirty_reanalyze_all && ai_available && !target_dialogue_ids.is_empty());
     let final_raw = match &disk_cache {
-        Some(existing) => {
+        Some(existing) if !dirty_reanalyze_all && !ctx.force => {
             merge_raw_assignments(
                 fresh_for_pieces.clone(),
                 &existing.raw_assignments,
                 &ai_returned_ids,
             )
         }
-        None => fresh_for_pieces.clone(),
+        _ => {
+            if authoritative_reanalysis {
+                // Merge cached non-dialogue / extra pieces that aren't in fresh_for_pieces, with fresh winning.
+                merge_raw_assignments(
+                    fresh_for_pieces.clone(),
+                    &existing_cache.as_ref().map(|e| e.raw_assignments.clone()).unwrap_or_default(),
+                    &pieces.iter().map(|p| p.id).collect::<HashSet<usize>>(),
+                )
+            } else {
+                // Preview or offline dirty reanalysis: keep our merged_by_id which already incorporated synced cache + local heuristics.
+                merge_raw_assignments(
+                    fresh_for_pieces.clone(),
+                    &existing_cache.as_ref().map(|e| e.raw_assignments.clone()).unwrap_or_default(),
+                    &target_dialogue_ids,
+                )
+            }
+        }
     };
+    if !ai_available {
+        for id in &target_dialogue_ids {
+            unresolved_set.insert(*id);
+        }
+    }
+    let mut unresolved_ids: Vec<usize> = unresolved_set.into_iter().collect();
+    unresolved_ids.retain(|id| {
+        pieces.iter().any(|p| p.id == *id && p.kind == "dialogue")
+    });
+    unresolved_ids.sort_unstable();
+    unresolved_ids.dedup();
 
+    // Reaching here means analysis ran for this chapter. Clear dirty flags so preview and formal
+    // commit share this refreshed cache (commit reuses preview without a 2nd AI call).
+    // If AI was unavailable or failed for some target pieces, unresolved_ids records them and will
+    // retry AI on subsequent listens via the unresolved_ids branch.
+    let remaining_dirty_roles: Vec<String> = Vec::new();
     let mut committed_flag = !ctx.preview_only;
     let mut characters = load_characters(&dir);
     if ctx.preview_only && !(disk_cache.as_ref().map(|c| c.committed).unwrap_or(false)) {
@@ -1225,6 +1521,8 @@ pub async fn run_analysis_with_runner(
             committed: false,
             raw_assignments: final_raw.clone(),
             analyzed_at: chrono::Local::now().to_rfc3339(),
+            unresolved_ids: unresolved_ids.clone(),
+            dirty_role_names: remaining_dirty_roles.clone(),
         };
         save_chapter_cache(&dir, &cache)?;
     } else {
@@ -1254,12 +1552,26 @@ pub async fn run_analysis_with_runner(
                     }
                 }
             } else {
-                characters = commit_chapter_assignments(
-                    &dir,
-                    ctx.chapter_index,
-                    &final_raw,
-                    &narrator,
-                )?;
+                let committed_baseline = disk_cache.as_ref().filter(|c| c.committed);
+                match committed_baseline {
+                    Some(prev) if !prev.raw_assignments.is_empty() => {
+                        characters = commit_chapter_assignments_reconciled(
+                            &dir,
+                            ctx.chapter_index,
+                            &final_raw,
+                            &prev.raw_assignments,
+                            &narrator,
+                        )?;
+                    }
+                    _ => {
+                        characters = commit_chapter_assignments(
+                            &dir,
+                            ctx.chapter_index,
+                            &final_raw,
+                            &narrator,
+                        )?;
+                    }
+                }
             }
         }
         let already_committed_on_disk = load_chapter_cache(&dir, ctx.chapter_index)
@@ -1272,6 +1584,8 @@ pub async fn run_analysis_with_runner(
             committed: !ctx.preview_only || already_committed_on_disk,
             raw_assignments: final_raw.clone(),
             analyzed_at: chrono::Local::now().to_rfc3339(),
+            unresolved_ids,
+            dirty_role_names: remaining_dirty_roles.clone(),
         };
         save_chapter_cache(&dir, &cache)?;
         committed_flag = !ctx.preview_only;

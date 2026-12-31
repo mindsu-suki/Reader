@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
   BookOpen,
@@ -24,6 +24,21 @@ import { SettingsModal } from './components/modals/SettingsModal';
 import { ShelfAndTocModal } from './components/modals/ShelfAndTocModal';
 import { api, isMobileRuntime, isTauriRuntime } from './services/api';
 import { useReaderStore } from './store/useReaderStore';
+import { getPresetById } from './themes/ideThemes';
+import { MobileAiSheet, type AiSheetTab } from './mobile/reader/MobileAiSheet';
+import { VoiceLibrarySheet } from './mobile/reader/VoiceLibrarySheet';
+import type { MobileReadingTheme } from './mobile/mobileThemes';
+import {
+  OPEN_AI_COMPANION_EVENT,
+  OPEN_CHARACTER_BOOK_EVENT,
+  OPEN_CHARACTER_VOICE_EDITOR_EVENT,
+  OPEN_VOICE_LIBRARY_EVENT,
+  openCharacterBook,
+  type OpenAiCompanionDetail,
+  type OpenCharacterBookDetail,
+  type OpenCharacterVoiceEditorDetail,
+  type OpenVoiceLibraryDetail,
+} from './mobile/reader/ai-companion/companionNav';
 import { AppSettings, BookMeta, BookSource } from './types/reader';
 import { matchesHotkey } from './utils/hotkeys';
 
@@ -87,10 +102,120 @@ export const App: React.FC = () => {
   const [ctxPos, setCtxPos] = useState<{ x: number; y: number } | null>(null);
   const [toolbarVisible, setToolbarVisible] = useState(false);
   const [mobileHudVisible, setMobileHudVisible] = useState(false);
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [aiInitialTab, setAiInitialTab] = useState<AiSheetTab>('ask');
+  const [aiInitialCharacterId, setAiInitialCharacterId] = useState<string | null>(null);
+  const [aiFocusRole, setAiFocusRole] = useState<OpenCharacterVoiceEditorDetail | null>(null);
+  const [aiNavNonce, setAiNavNonce] = useState(0);
+  const [voicePanelOpen, setVoicePanelOpen] = useState(false);
+  const [voiceFocusRole, setVoiceFocusRole] = useState<OpenCharacterVoiceEditorDetail | null>(null);
+  const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
+  const [aiBaseUrlDraft, setAiBaseUrlDraft] = useState('');
+  const [aiApiKeyDraft, setAiApiKeyDraft] = useState('');
+  const [aiModelDraft, setAiModelDraft] = useState('');
   const readerActionsRef = useRef<FloatingReaderHandle | null>(null);
   const mobileFileInputRef = useRef<HTMLInputElement | null>(null);
   const isMobile = isMobileRuntime();
   const activeBook = books.find((b) => b.id === activeBookId) ?? null;
+
+  const desktopTheme = useMemo<MobileReadingTheme>(() => {
+    const preset = getPresetById(settings.themeId);
+    const hex = (settings.bgColor || preset.bgColor || '#1E1F22').replace('#', '');
+    const full = hex.length === 3 ? hex.split('').map((c) => c + c).join('') : hex.padEnd(6, '0');
+    const r = parseInt(full.slice(0, 2), 16) || 0;
+    const g = parseInt(full.slice(2, 4), 16) || 0;
+    const b = parseInt(full.slice(4, 6), 16) || 0;
+    const dark = (0.299 * r + 0.587 * g + 0.114 * b) / 255 < 0.55;
+    return {
+      id: settings.themeId || preset.id,
+      name: preset.name,
+      shortName: preset.shortName,
+      isDark: dark,
+      bg: dark ? '#1E1F22' : '#FFFFFF',
+      surface: dark ? '#25272B' : '#F8F9FA',
+      text: dark ? '#D4D6DC' : '#1E2025',
+      secondary: dark ? '#9A9EA8' : '#555A64',
+      border: dark ? '#34373D' : '#DEE2E6',
+      accent: preset.accent || '#3574F0',
+    };
+  }, [settings.themeId, settings.bgColor]);
+
+  useEffect(() => {
+    if (isMobile) return;
+    const onOpenAiCompanion = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenAiCompanionDetail>).detail;
+      const tab: AiSheetTab = detail?.tab ?? 'ask';
+      setVoicePanelOpen(false);
+      setAiInitialTab(tab);
+      setAiInitialCharacterId(detail?.characterId ?? null);
+      setAiFocusRole(
+        tab === 'voices' && (detail?.characterId || detail?.characterName)
+          ? {
+              characterId: detail.characterId,
+              characterName: detail.characterName,
+              seq: detail.seq ?? Date.now() + Math.random(),
+            }
+          : null,
+      );
+      setAiNavNonce((n) => n + 1);
+      setCtxPos(null);
+      setAiPanelOpen(true);
+    };
+    const onOpenCharacterBook = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenCharacterBookDetail>).detail;
+      setVoicePanelOpen(false);
+      setAiInitialTab('characters');
+      setAiInitialCharacterId(detail?.characterId ?? null);
+      setAiFocusRole(null);
+      setAiNavNonce((n) => n + 1);
+      setCtxPos(null);
+      setAiPanelOpen(true);
+    };
+    const onOpenVoiceLibrary = (ev: Event) => {
+      const detail = (ev as CustomEvent<OpenVoiceLibraryDetail>).detail;
+      setVoiceFocusRole(
+        detail?.characterId || detail?.characterName
+          ? {
+              characterId: detail.characterId,
+              characterName: detail.characterName,
+              seq: detail.seq ?? Date.now() + Math.random(),
+            }
+          : null,
+      );
+      setCtxPos(null);
+      setVoicePanelOpen(true);
+      setAiPanelOpen(false);
+    };
+    window.addEventListener(OPEN_AI_COMPANION_EVENT, onOpenAiCompanion);
+    window.addEventListener(OPEN_CHARACTER_BOOK_EVENT, onOpenCharacterBook);
+    window.addEventListener(OPEN_VOICE_LIBRARY_EVENT, onOpenVoiceLibrary);
+    window.addEventListener(OPEN_CHARACTER_VOICE_EDITOR_EVENT, onOpenVoiceLibrary);
+    return () => {
+      window.removeEventListener(OPEN_AI_COMPANION_EVENT, onOpenAiCompanion);
+      window.removeEventListener(OPEN_CHARACTER_BOOK_EVENT, onOpenCharacterBook);
+      window.removeEventListener(OPEN_VOICE_LIBRARY_EVENT, onOpenVoiceLibrary);
+      window.removeEventListener(OPEN_CHARACTER_VOICE_EDITOR_EVENT, onOpenVoiceLibrary);
+    };
+  }, [isMobile]);
+
+  const openDesktopAiSettings = useCallback(() => {
+    const cur = useReaderStore.getState().settings;
+    setAiBaseUrlDraft(cur.aiBaseUrl);
+    setAiApiKeyDraft(cur.aiApiKey);
+    setAiModelDraft(cur.aiModel);
+    setAiPanelOpen(false);
+    setVoicePanelOpen(false);
+    setAiSettingsOpen(true);
+  }, []);
+
+  const saveDesktopAiSettings = useCallback(async () => {
+    const ok = await updateSettings({
+      aiBaseUrl: aiBaseUrlDraft.trim(),
+      aiApiKey: aiApiKeyDraft.trim(),
+      aiModel: aiModelDraft.trim(),
+    });
+    if (ok) setAiSettingsOpen(false);
+  }, [aiBaseUrlDraft, aiApiKeyDraft, aiModelDraft, updateSettings]);
 
   useEffect(() => {
     void init();
@@ -186,6 +311,16 @@ export const App: React.FC = () => {
       if (e.isComposing) return;
 
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
+        if (aiSettingsOpen) {
+          setAiSettingsOpen(false);
+          return;
+        }
+        if (voicePanelOpen || aiPanelOpen) {
+          if (voicePanelOpen) setVoicePanelOpen(false);
+          if (aiPanelOpen) setAiPanelOpen(false);
+          return;
+        }
         if (ctxPos) {
           setCtxPos(null);
           return;
@@ -322,6 +457,9 @@ export const App: React.FC = () => {
     };
   }, [
     ctxPos,
+    aiPanelOpen,
+    voicePanelOpen,
+    aiSettingsOpen,
     setActiveModal,
     updateSettings,
     importLocalFile,
@@ -334,7 +472,7 @@ export const App: React.FC = () => {
   const handleMouseLeave = (e: React.MouseEvent) => {
     if (isMobile) return;
     if ((e.buttons & 3) !== 0) return;
-    if (settings.hideOnMouseLeave && !activeModal && !ctxPos) {
+    if (settings.hideOnMouseLeave && !activeModal && !ctxPos && !aiPanelOpen && !voicePanelOpen && !aiSettingsOpen) {
       useReaderStore.getState().flushPendingProgress();
       useReaderStore.getState().setAutoScroll(false);
       void api.windowHide();
@@ -536,6 +674,127 @@ export const App: React.FC = () => {
       <BookSourceModal />
       <SettingsModal />
       <LegadoModal />
+
+      {!isMobile && (
+        <>
+          <MobileAiSheet
+            open={aiPanelOpen}
+            desktop={true}
+            initialTab={aiInitialTab}
+            initialCharacterId={aiInitialCharacterId}
+            initialFocusRole={aiFocusRole}
+            navigationNonce={aiNavNonce}
+            onClose={() => setAiPanelOpen(false)}
+            onJumpToChapter={(idx) => {
+              void loadChapter(idx, false, 0);
+              setAiPanelOpen(false);
+            }}
+            onOpenAiSettings={openDesktopAiSettings}
+            theme={desktopTheme}
+          />
+          <VoiceLibrarySheet
+            open={voicePanelOpen}
+            desktop={true}
+            theme={desktopTheme}
+            focusRole={voiceFocusRole}
+            onClose={() => setVoicePanelOpen(false)}
+            onOpenCharacterBook={(characterId, characterName) => {
+              setVoicePanelOpen(false);
+              openCharacterBook({ characterId, characterName });
+            }}
+            onOpenAiCompanion={(tab, characterId) => {
+              setVoicePanelOpen(false);
+              setAiInitialTab(tab ?? 'ask');
+              setAiInitialCharacterId(characterId ?? null);
+              setAiFocusRole(null);
+              setAiNavNonce((n) => n + 1);
+              setAiPanelOpen(true);
+            }}
+            onOpenAiSettings={openDesktopAiSettings}
+          />
+          {aiSettingsOpen && (
+            <div
+              className="fixed inset-0 z-[90] flex items-center justify-center p-3 bg-black/45"
+              onClick={() => setAiSettingsOpen(false)}
+            >
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="AI 网关设置"
+                className="w-full max-w-md rounded-xl border shadow-2xl p-4 space-y-3 text-xs"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--fg-primary)',
+                }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-sm">AI 网关设置</span>
+                  <button
+                    type="button"
+                    onClick={() => setAiSettingsOpen(false)}
+                    className="px-2 py-1 rounded hover:bg-[var(--bg-hover)]"
+                  >
+                    关闭
+                  </button>
+                </div>
+                <label className="block space-y-1">
+                  <span style={{ color: 'var(--fg-secondary)' }}>API 地址（Base URL）</span>
+                  <input
+                    type="text"
+                    value={aiBaseUrlDraft}
+                    onChange={(e) => setAiBaseUrlDraft(e.target.value)}
+                    placeholder="https://api.deepseek.com/v1"
+                    className="w-full h-9 px-2.5 rounded-lg border bg-transparent outline-none"
+                    style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-input)' }}
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span style={{ color: 'var(--fg-secondary)' }}>API Key</span>
+                  <input
+                    type="password"
+                    value={aiApiKeyDraft}
+                    onChange={(e) => setAiApiKeyDraft(e.target.value)}
+                    placeholder="sk-..."
+                    className="w-full h-9 px-2.5 rounded-lg border bg-transparent outline-none"
+                    style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-input)' }}
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span style={{ color: 'var(--fg-secondary)' }}>模型名称</span>
+                  <input
+                    type="text"
+                    value={aiModelDraft}
+                    onChange={(e) => setAiModelDraft(e.target.value)}
+                    placeholder="deepseek-chat"
+                    className="w-full h-9 px-2.5 rounded-lg border bg-transparent outline-none"
+                    style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-input)' }}
+                  />
+                </label>
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setAiSettingsOpen(false)}
+                    className="h-9 px-3 rounded-lg hover:bg-[var(--bg-hover)]"
+                    style={{ color: 'var(--fg-secondary)' }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void saveDesktopAiSettings()}
+                    className="h-9 px-4 rounded-lg text-white font-semibold"
+                    style={{ backgroundColor: 'var(--accent)' }}
+                  >
+                    保存
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </>
+      )}
 
       {toast && (
         <div

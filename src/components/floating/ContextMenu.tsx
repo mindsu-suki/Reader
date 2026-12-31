@@ -17,6 +17,9 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Sparkles,
+  Users,
+  Volume2,
   Wifi,
   X,
 } from 'lucide-react';
@@ -24,6 +27,11 @@ import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { IDE_BLEND_PRESETS } from '../../themes/ideThemes';
 import { formatHotkeyLabel } from '../../utils/hotkeys';
+import {
+  openAiCompanion,
+  openCharacterBook,
+  openVoiceLibrary,
+} from '../../mobile/reader/ai-companion/companionNav';
 
 export const CONTEXT_MENU_WIDTH = 220;
 
@@ -211,6 +219,27 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           label="全书搜索"
           shortcut="Ctrl+F"
           onClick={() => run(() => setActiveModal('search'))}
+        />
+
+        <Divider />
+
+        <MenuItem
+          icon={<Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />}
+          label="AI 伴读"
+          disabled={!activeBook}
+          onClick={() => run(() => openAiCompanion({ tab: 'ask' }))}
+        />
+        <MenuItem
+          icon={<Users className="w-3.5 h-3.5" />}
+          label="人物志"
+          disabled={!activeBook}
+          onClick={() => run(() => openCharacterBook())}
+        />
+        <MenuItem
+          icon={<Volume2 className="w-3.5 h-3.5" />}
+          label="音色库"
+          disabled={!activeBook}
+          onClick={() => run(() => openVoiceLibrary())}
         />
 
         <Divider />

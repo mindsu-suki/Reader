@@ -164,14 +164,14 @@ impl AppState {
         }
     }
 
-    fn book_clear_seq(&self, book_id: &str) -> Arc<AtomicU64> {
+    pub(crate) fn book_clear_seq(&self, book_id: &str) -> Arc<AtomicU64> {
         let mut map = lock_unpoisoned(&self.ai_book_clear_seqs);
         map.entry(book_id.to_string())
             .or_insert_with(|| Arc::new(AtomicU64::new(0)))
             .clone()
     }
 
-    fn book_sync_lock(&self, book_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn book_sync_lock(&self, book_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = lock_unpoisoned(&self.ai_book_sync_locks);
         map.entry(book_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -1267,7 +1267,7 @@ pub async fn refresh_book_chapters(
     Ok(chapters)
 }
 
-async fn fetch_and_cache_single_chapter(
+pub(crate) async fn fetch_and_cache_single_chapter(
     state: &State<'_, AppState>,
     book: &BookMeta,
     chapter: &ChapterMeta,
@@ -1276,13 +1276,21 @@ async fn fetch_and_cache_single_chapter(
         let s = lock_unpoisoned(&state.settings);
         s.clone()
     };
+    let sources = { lock_unpoisoned(&state.sources).clone() };
+    fetch_and_cache_chapter_inner(&state.storage, &settings, &sources, book, chapter).await
+}
+
+pub(crate) async fn fetch_and_cache_chapter_inner(
+    storage: &Storage,
+    settings: &AppSettings,
+    sources: &[BookSource],
+    book: &BookMeta,
+    chapter: &ChapterMeta,
+) -> Result<ChapterContent, String> {
     let content = match book.kind {
         BookKind::Online => {
             let sid = book.source_id.clone().unwrap_or_default();
-            let src = {
-                let sources = lock_unpoisoned(&state.sources);
-                sources.iter().find(|s| s.id == sid).cloned()
-            };
+            let src = sources.iter().find(|s| s.id == sid).cloned();
             fetch_online_chapter_content(
                 &book.id,
                 chapter,
@@ -1326,7 +1334,7 @@ async fn fetch_and_cache_single_chapter(
         }
     };
 
-    let _ = state.storage.save_cached_chapter(&content);
+    let _ = storage.save_cached_chapter(&content);
     Ok(content)
 }
 
@@ -2013,7 +2021,7 @@ struct RawRecommendPayload {
     recommendations: Vec<AiBookRecommendation>,
 }
 
-fn resolve_book_info(state: &State<'_, AppState>, book_id: &str) -> (String, String, bool) {
+pub(crate) fn resolve_book_info(state: &State<'_, AppState>, book_id: &str) -> (String, String, bool) {
     let books = lock_unpoisoned(&state.books);
     let found = books.iter().find(|b| b.id == book_id);
     (
@@ -2475,6 +2483,11 @@ pub async fn ai_ask_book(
         citations,
         used_memory_chapters,
         usage: out.usage,
+        mode: "normal".to_string(),
+        tool_trace: Vec::new(),
+        rounds: 1,
+        applied_change_ids: Vec::new(),
+        conflict_count: 0,
     })
 }
 
