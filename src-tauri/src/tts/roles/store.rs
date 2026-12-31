@@ -8,8 +8,8 @@ use crate::models::BookAiMemory;
 use crate::storage::{write_text_atomic, Storage};
 
 use super::templates::{
-    is_generic_role_name, normalize_emotion, select_template_id, template_defaults,
-    DEFAULT_NARRATOR_VOICE,
+    is_generic_role_name, normalize_emotion, select_template_id_excluding,
+    template_defaults_excluding, DEFAULT_NARRATOR_VOICE,
 };
 use super::types::{
     CharacterIndexEntry, ChapterAnalysisCache, RawAssignment, RoleCharacter,
@@ -231,8 +231,9 @@ pub fn commit_chapter_assignments(
     dir: &Path,
     chapter_index: usize,
     raw_assignments: &[RawAssignment],
+    narrator_voice: &str,
 ) -> Result<Vec<RoleCharacter>, String> {
-    commit_chapter_assignments_inner(dir, chapter_index, raw_assignments, None)
+    commit_chapter_assignments_inner(dir, chapter_index, raw_assignments, None, narrator_voice)
 }
 
 /// Same commit rules, but reconciles `total_lines` against a previous commit of the same
@@ -242,6 +243,7 @@ pub fn commit_chapter_assignments_reconciled(
     chapter_index: usize,
     raw_assignments: &[RawAssignment],
     previous_raw: &[RawAssignment],
+    narrator_voice: &str,
 ) -> Result<Vec<RoleCharacter>, String> {
     let mut prev_counts: HashMap<String, usize> = HashMap::new();
     for raw in previous_raw {
@@ -252,7 +254,13 @@ pub fn commit_chapter_assignments_reconciled(
         let (key, _, _) = speaker_index_key(raw.speaker.trim(), chapter_index, generic);
         *prev_counts.entry(key).or_insert(0) += 1;
     }
-    commit_chapter_assignments_inner(dir, chapter_index, raw_assignments, Some(&prev_counts))
+    commit_chapter_assignments_inner(
+        dir,
+        chapter_index,
+        raw_assignments,
+        Some(&prev_counts),
+        narrator_voice,
+    )
 }
 
 fn commit_chapter_assignments_inner(
@@ -260,9 +268,11 @@ fn commit_chapter_assignments_inner(
     chapter_index: usize,
     raw_assignments: &[RawAssignment],
     previous_counts: Option<&HashMap<String, usize>>,
+    narrator_voice: &str,
 ) -> Result<Vec<RoleCharacter>, String> {
     let mut characters = load_characters(dir);
     let mut index = load_index(dir);
+    let narrator = effective_narrator_voice(narrator_voice);
 
     // Count dialogue lines per speaker (deduplicated by speaker key within this chapter).
     let mut per_key: HashMap<String, Vec<(&RawAssignment, String, bool, usize)>> = HashMap::new();
@@ -329,6 +339,9 @@ fn commit_chapter_assignments_inner(
                 if c.archived && !c.locked && c.tier == "B" && reappears_in_newer_chapter {
                     c.archived = false;
                 }
+                if c.voice == narrator {
+                    rebind_character_voice_excluding(c, &narrator);
+                }
                 // Index carries any earlier pre-promotion chapters for statistics continuity.
                 let mut merged_history: Vec<usize> = c.dialogue_chapters.clone();
                 if let Some(idx_pos) = index.iter().position(|e| e.name == c.name || e.key == key) {
@@ -373,6 +386,9 @@ fn commit_chapter_assignments_inner(
                 for p in &sample.personality {
                     push_unique_string(&mut entry.personality, p, 8);
                 }
+                if entry.voice == narrator {
+                    rebind_index_voice_excluding(entry, &narrator);
+                }
                 // Promotion check from index (non-generic named characters).
                 if !entry.dialogue_chapters.is_empty() {
                     let count = entry.dialogue_chapters.len();
@@ -408,14 +424,15 @@ fn commit_chapter_assignments_inner(
                     _ => "",
                 };
                 if importance == "S" || importance == "A" {
-                    let tid = select_template_id(
+                    let tid = select_template_id_excluding(
                         &sample.gender,
                         &sample.age_group,
                         &sample.personality,
                         &name,
                         "",
+                        &narrator,
                     );
-                    let (tpl, voice, pitch, rate) = template_defaults(&tid);
+                    let (tpl, voice, pitch, rate) = template_defaults_excluding(&tid, &narrator);
                     let mut dialogue_chapters = vec![chapter_index];
                     dialogue_chapters.sort_unstable();
                     let mut aliases = Vec::new();
@@ -442,14 +459,15 @@ fn commit_chapter_assignments_inner(
                         dialogue_chapters,
                     });
                 } else {
-                    let tid = select_template_id(
+                    let tid = select_template_id_excluding(
                         &sample.gender,
                         &sample.age_group,
                         &sample.personality,
                         &name,
                         "",
+                        &narrator,
                     );
-                    let (tpl, voice, pitch, rate) = template_defaults(&tid);
+                    let (tpl, voice, pitch, rate) = template_defaults_excluding(&tid, &narrator);
                     index.push(CharacterIndexEntry {
                         key: key.clone(),
                         name: name.clone(),
@@ -491,13 +509,15 @@ fn commit_chapter_assignments_inner(
                 if lines == 0 && previous_counts.is_some() {
                     continue;
                 }
-                let (tpl, voice, pitch, rate) = template_defaults(&select_template_id(
+                let tid = select_template_id_excluding(
                     &sample.gender,
                     &sample.age_group,
                     &sample.personality,
                     &name,
                     "",
-                ));
+                    &narrator,
+                );
+                let (tpl, voice, pitch, rate) = template_defaults_excluding(&tid, &narrator);
                 index.push(CharacterIndexEntry {
                     key: key.clone(),
                     name: name.clone(),
@@ -572,9 +592,73 @@ fn commit_chapter_assignments_inner(
         }
     }
 
+    for c in characters.iter_mut() {
+        if c.voice == narrator {
+            rebind_character_voice_excluding(c, &narrator);
+        }
+    }
+    for entry in index.iter_mut() {
+        if entry.voice == narrator {
+            rebind_index_voice_excluding(entry, &narrator);
+        }
+    }
+
     save_characters(dir, &characters)?;
     save_index(dir, &index)?;
     Ok(characters)
+}
+
+fn rebind_voice_fields(
+    gender: &str,
+    age_group: &str,
+    personality: &[String],
+    name: &str,
+    locked: bool,
+    narrator: &str,
+    old_pitch: i32,
+    old_rate: i32,
+) -> (String, String, i32, i32) {
+    let tid = select_template_id_excluding(gender, age_group, personality, name, "", narrator);
+    let (tpl, voice, pitch, rate) = template_defaults_excluding(&tid, narrator);
+    if locked {
+        (tpl, voice, old_pitch, old_rate)
+    } else {
+        (tpl, voice, pitch, rate)
+    }
+}
+
+fn rebind_character_voice_excluding(c: &mut RoleCharacter, narrator: &str) {
+    let (tpl, voice, pitch, rate) = rebind_voice_fields(
+        &c.gender,
+        &c.age_group,
+        &c.personality,
+        &c.name,
+        c.locked,
+        narrator,
+        c.pitch,
+        c.rate,
+    );
+    c.voice_template = tpl;
+    c.voice = voice;
+    c.pitch = pitch;
+    c.rate = rate;
+}
+
+fn rebind_index_voice_excluding(entry: &mut CharacterIndexEntry, narrator: &str) {
+    let (tpl, voice, pitch, rate) = rebind_voice_fields(
+        &entry.gender,
+        &entry.age_group,
+        &entry.personality,
+        &entry.name,
+        false,
+        narrator,
+        entry.pitch,
+        entry.rate,
+    );
+    entry.voice_template = tpl;
+    entry.voice = voice;
+    entry.pitch = pitch;
+    entry.rate = rate;
 }
 
 fn evict_stale_index_entries(
@@ -691,52 +775,71 @@ pub fn build_annotations_for_assignments(
                 .map(|i| &characters[i])
             {
                 if c.first_chapter <= chapter_index {
-                    used_primary.insert(c.voice.clone());
+                    let (voice, template_id) = non_narrator_voice_for(
+                        &c.voice,
+                        &c.voice_template,
+                        &c.gender,
+                        &c.age_group,
+                        &c.personality,
+                        &c.name,
+                        &narrator,
+                    );
+                    used_primary.insert(voice.clone());
                     picks.insert(
                         key.clone(),
                         VoicePick {
-                            voice: c.voice.clone(),
+                            voice,
                             pitch: c.pitch,
                             rate: c.rate,
                             tier: c.tier.clone(),
                             display_name: c.name.clone(),
                             character_id: Some(c.id.clone()),
-                            template_id: c.voice_template.clone(),
+                            template_id,
                         },
                     );
                     continue;
                 }
             }
             if let Some(entry) = find_index_by_name_or_alias(index, name, chapter_index) {
+                let (voice, template_id) = non_narrator_voice_for(
+                    &entry.voice,
+                    &entry.voice_template,
+                    &entry.gender,
+                    &entry.age_group,
+                    &entry.personality,
+                    &entry.name,
+                    &narrator,
+                );
                 let mut pitch = entry.pitch;
-                if used_primary.contains(&entry.voice) {
+                if used_primary.contains(&voice) {
                     pitch += if pitch >= 0 { -4 } else { 4 };
                 }
-                used_primary.insert(entry.voice.clone());
+                used_primary.insert(voice.clone());
                 picks.insert(
                     key.clone(),
                     VoicePick {
-                        voice: entry.voice.clone(),
+                        voice,
                         pitch,
                         rate: entry.rate,
                         tier: "C".to_string(),
                         display_name: name.to_string(),
                         character_id: Some(stable_temp_id(&key)),
-                        template_id: entry.voice_template.clone(),
+                        template_id,
                     },
                 );
                 continue;
             }
         }
         // New or unmapped generic speaker -> pick template & avoid clashing with fixed voices in scene.
-        let tid = select_template_id(
+        let tid = select_template_id_excluding(
             &raw.gender,
             &raw.age_group,
             &raw.personality,
             name,
             "",
+            &narrator,
         );
-        let (tpl, base_voice, base_pitch, base_rate) = template_defaults(&tid);
+        let (tpl, base_voice, base_pitch, base_rate) = template_defaults_excluding(&tid, &narrator);
         let mut pitch = base_pitch;
         if used_primary.contains(&base_voice) {
             let shift = if raw.gender == "female" { 4 } else { -4 };
@@ -813,6 +916,23 @@ pub fn build_annotations_for_assignments(
     }
     out.sort_by_key(|a| a.id);
     out
+}
+
+fn non_narrator_voice_for(
+    voice: &str,
+    template_id: &str,
+    gender: &str,
+    age_group: &str,
+    personality: &[String],
+    name: &str,
+    narrator: &str,
+) -> (String, String) {
+    if voice != narrator {
+        return (voice.to_string(), template_id.to_string());
+    }
+    let tid = select_template_id_excluding(gender, age_group, personality, name, "", narrator);
+    let (tpl, replacement, _, _) = template_defaults_excluding(&tid, narrator);
+    (replacement, tpl)
 }
 
 /// Select at most 30 spoiler-safe candidate characters for an AI prompt.

@@ -38,6 +38,21 @@ pub fn find_template(id: &str) -> Option<VoiceTemplateInfo> {
     builtin_voice_templates().into_iter().find(|t| t.id == id)
 }
 
+pub fn filter_templates_excluding_voice(excluded_voice: &str) -> Vec<VoiceTemplateInfo> {
+    let excluded = excluded_voice.trim();
+    let all = builtin_voice_templates();
+    let filtered: Vec<VoiceTemplateInfo> = all
+        .iter()
+        .filter(|t| t.voice != excluded)
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        all
+    } else {
+        filtered
+    }
+}
+
 pub fn normalize_emotion(raw: &str) -> String {
     match raw.trim().to_lowercase().as_str() {
         "happy" | "joy" | "joyful" | "excited" | "开心" | "高兴" | "喜悦" => "happy".into(),
@@ -195,4 +210,64 @@ pub fn template_defaults(id: &str) -> (String, String, i32, i32) {
         let fallback = find_template("male_youth_calm").unwrap();
         (fallback.id, fallback.voice, fallback.pitch, fallback.rate)
     }
+}
+
+fn fallback_template_for_preference(preferred_id: &str, pool: &[VoiceTemplateInfo]) -> VoiceTemplateInfo {
+    let preferred = find_template(preferred_id);
+    let preferred_gender = preferred.as_ref().map(|t| t.gender.as_str()).unwrap_or("male").to_string();
+    let preferred_age_elder = preferred_id.contains("elder");
+    let preferred_age_teen = preferred_id.contains("teen") || preferred_id.contains("lively") || preferred_id.contains("innocent");
+    let mut best: Option<(i32, &VoiceTemplateInfo)> = None;
+    for t in pool {
+        let mut score = 0;
+        if t.gender == preferred_gender.as_str() {
+            score += 10;
+        }
+        if preferred_age_elder && (t.id.contains("elder") || t.id.contains("scholar")) {
+            score += 4;
+        }
+        if preferred_age_teen && (t.id.contains("teen") || t.id.contains("lively") || t.id.contains("innocent")) {
+            score += 4;
+        }
+        if preferred.as_ref().map(|p| p.voice != t.voice).unwrap_or(true) {
+            score += 1;
+        }
+        if best.map(|(b, _)| score > b).unwrap_or(true) {
+            best = Some((score, t));
+        }
+    }
+    best.map(|(_, t)| t.clone()).unwrap_or_else(|| pool[0].clone())
+}
+
+pub fn select_template_id_excluding(
+    gender: &str,
+    age_group: &str,
+    personality: &[String],
+    name: &str,
+    hint: &str,
+    excluded_voice: &str,
+) -> String {
+    let preferred = select_template_id(gender, age_group, personality, name, hint);
+    let excluded = excluded_voice.trim();
+    if find_template(&preferred).map(|t| t.voice != excluded).unwrap_or(false) {
+        return preferred;
+    }
+    let pool = filter_templates_excluding_voice(excluded);
+    if pool.is_empty() {
+        return preferred;
+    }
+    fallback_template_for_preference(&preferred, &pool).id
+}
+
+pub fn template_defaults_excluding(id: &str, excluded_voice: &str) -> (String, String, i32, i32) {
+    let excluded = excluded_voice.trim();
+    if find_template(id).map(|t| t.voice != excluded).unwrap_or(false) {
+        return template_defaults(id);
+    }
+    let pool = filter_templates_excluding_voice(excluded);
+    if pool.is_empty() {
+        return template_defaults(id);
+    }
+    let fallback = fallback_template_for_preference(id, &pool);
+    (fallback.id, fallback.voice, fallback.pitch, fallback.rate)
 }

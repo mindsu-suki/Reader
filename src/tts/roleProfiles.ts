@@ -138,22 +138,59 @@ export interface SegmentVoiceContext {
   narratorVoice: string;
   globalSettings: TtsParams;
   smartEmotion: boolean;
+  voiceTemplates?: VoiceTemplateInfo[];
+}
+
+/** Filter voice templates so templates using the selected narrator voice are excluded. */
+export function filterVoiceTemplatesExcludingVoice(
+  templates: VoiceTemplateInfo[],
+  narratorVoice: string,
+): VoiceTemplateInfo[] {
+  const source = templates.length > 0 ? templates : FALLBACK_VOICE_TEMPLATES;
+  const narrator = narratorVoice.trim();
+  if (!narrator) return source;
+  const filtered = source.filter((t) => t.voice !== narrator);
+  return filtered.length > 0 ? filtered : source;
+}
+
+function pickNonNarratorFallbackVoice(
+  narratorVoice: string,
+  seed: string,
+  templates?: VoiceTemplateInfo[],
+): string {
+  const pool = filterVoiceTemplatesExcludingVoice(templates ?? [], narratorVoice);
+  if (pool.length === 0) return narratorVoice;
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return pool[hash % pool.length].voice;
 }
 
 /** Merge global settings, per-character offsets and (optionally) emotion offsets. */
 export function resolveSegmentTtsParams(ctx: SegmentVoiceContext): TtsParams {
   const { annotation, narratorVoice, globalSettings, smartEmotion } = ctx;
+  const narrator = narratorVoice.trim() || globalSettings.voice;
   if (!annotation || annotation.isNarration) {
     return {
-      voice: narratorVoice.trim() || globalSettings.voice,
+      voice: narrator,
       rate: clamp(globalSettings.rate, -90, 200),
       pitch: clamp(globalSettings.pitch, -100, 100),
       volume: clamp(globalSettings.volume, -90, 100),
     };
   }
   const emo = smartEmotion ? EMOTION_PRESETS[normalizeRoleEmotion(annotation.emotion)] : EMOTION_PRESETS.neutral;
+  const rawVoice = annotation.voice.trim();
+  const voice =
+    rawVoice && rawVoice !== narrator
+      ? rawVoice
+      : pickNonNarratorFallbackVoice(
+          narrator,
+          `${annotation.characterId || annotation.speakerName}:${annotation.id}`,
+          ctx.voiceTemplates,
+        );
   return {
-    voice: annotation.voice || narratorVoice || globalSettings.voice,
+    voice,
     rate: clamp(globalSettings.rate + annotation.rate + emo.rate, -90, 200),
     pitch: clamp(globalSettings.pitch + annotation.pitch + emo.pitch, -100, 100),
     volume: clamp(globalSettings.volume + emo.volume, -90, 100),
@@ -216,8 +253,12 @@ export function findUnlistedSpeakerName(
 export function pickAutoVoiceTemplate(
   templates: VoiceTemplateInfo[],
   profile: { gender: string; ageGroup: string; personality: string[]; name: string },
+  excludedVoice?: string,
 ): VoiceTemplateInfo {
-  const pool = templates.length > 0 ? templates : FALLBACK_VOICE_TEMPLATES;
+  const excluded = (excludedVoice ?? '').trim();
+  const base = templates.length > 0 ? templates : FALLBACK_VOICE_TEMPLATES;
+  const nonNarrator = excluded ? base.filter((t) => t.voice !== excluded) : base;
+  const pool = nonNarrator.length > 0 ? nonNarrator : base;
   const name = profile.name || '';
   let gender =
     profile.gender === 'male' || profile.gender === 'female' ? profile.gender : '';

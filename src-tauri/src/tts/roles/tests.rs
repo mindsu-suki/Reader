@@ -8,12 +8,16 @@ use super::analyze::{
     AnalyzeContext,
 };
 use super::store::{
-    clear_analysis_cache_files, commit_chapter_assignments, find_character_by_name_or_alias,
-    load_chapter_cache, load_characters, load_index, save_characters, select_candidate_context,
+    build_annotations_for_assignments, clear_analysis_cache_files, commit_chapter_assignments,
+    commit_chapter_assignments_reconciled, find_character_by_name_or_alias, load_chapter_cache,
+    load_characters, load_index, save_characters, save_index, select_candidate_context,
     speaker_index_key,
 };
-use super::templates::{builtin_voice_templates, is_generic_role_name};
-use super::types::{RawAssignment, RoleCharacter, TtsAnalyzeInputPiece};
+use super::templates::{
+    builtin_voice_templates, is_generic_role_name, select_template_id_excluding,
+    template_defaults_excluding,
+};
+use super::types::{CharacterIndexEntry, RawAssignment, RoleCharacter, TtsAnalyzeInputPiece};
 use crate::models::{AppSettings, BookAiMemory, MemoryCharacter};
 use crate::storage::{write_text_atomic, Storage};
 
@@ -189,14 +193,14 @@ fn preview_then_commit_uses_cache_and_never_recalls_ai_or_double_counts() {
 fn promotion_archival_dedup_and_locking_rules_hold() {
     let dir = temp_dir("lifecycle");
     for ch in [1usize, 3, 5] {
-        commit_chapter_assignments(&dir, ch, &[speaker_ann(1, "陈风", "")]).unwrap();
+        commit_chapter_assignments(&dir, ch, &[speaker_ann(1, "陈风", "")], "").unwrap();
     }
     let chars = load_characters(&dir);
     let chen = chars.iter().find(|c| c.name == "陈风").unwrap();
     assert_eq!(chen.tier, "B");
     assert_eq!(chen.dialogue_chapter_count, 3);
     for ch in [10usize, 12, 14, 16, 18, 20, 22] {
-        commit_chapter_assignments(&dir, ch, &[speaker_ann(1, "陈风", "")]).unwrap();
+        commit_chapter_assignments(&dir, ch, &[speaker_ann(1, "陈风", "")], "").unwrap();
     }
     let chars = load_characters(&dir);
     let chen = chars.iter().find(|c| c.name == "陈风").unwrap();
@@ -221,14 +225,14 @@ fn promotion_archival_dedup_and_locking_rules_hold() {
         last_seen_chapter: 10, dialogue_chapters: vec![1, 2, 3, 4, 10],
     });
     save_characters(&dir, &chars).unwrap();
-    commit_chapter_assignments(&dir, 60, &[speaker_ann(1, "核心主角", "S")]).unwrap();
+    commit_chapter_assignments(&dir, 60, &[speaker_ann(1, "核心主角", "S")], "").unwrap();
     assert!(!load_characters(&dir).iter().find(|c| c.name == "阶段性配角").unwrap().archived);
-    commit_chapter_assignments(&dir, 61, &[speaker_ann(1, "核心主角", "S")]).unwrap();
+    commit_chapter_assignments(&dir, 61, &[speaker_ann(1, "核心主角", "S")], "").unwrap();
     let after61 = load_characters(&dir);
     let b_role = after61.iter().find(|c| c.name == "阶段性配角").unwrap();
     assert!(b_role.archived);
     assert_eq!(b_role.voice, "zh-CN-XiaoyiNeural");
-    commit_chapter_assignments(&dir, 70, &[speaker_ann(1, "阶段性配角", "")]).unwrap();
+    commit_chapter_assignments(&dir, 70, &[speaker_ann(1, "阶段性配角", "")], "").unwrap();
     let after70 = load_characters(&dir);
     let b_back = after70.iter().find(|c| c.name == "阶段性配角").unwrap();
     assert!(!b_back.archived);
@@ -239,7 +243,7 @@ fn promotion_archival_dedup_and_locking_rules_hold() {
     locked_chars[b_idx].voice = "zh-CN-YunyangNeural".to_string();
     locked_chars[b_idx].pitch = -15;
     save_characters(&dir, &locked_chars).unwrap();
-    commit_chapter_assignments(&dir, 71, &[speaker_ann(1, "阶段性配角", "B")]).unwrap();
+    commit_chapter_assignments(&dir, 71, &[speaker_ann(1, "阶段性配角", "B")], "").unwrap();
     let locked_after = load_characters(&dir);
     let locked_role = locked_after.iter().find(|c| c.name == "阶段性配角").unwrap();
     assert_eq!(locked_role.voice, "zh-CN-YunyangNeural");
@@ -391,7 +395,7 @@ fn partial_cache_completion_and_force_reanalysis_do_not_duplicate_ai_or_stats() 
             confidence: 0.5, gender: "unknown".into(), age_group: "unknown".into(),
             personality: vec![], importance: String::new(), is_narration: true,
         }
-    ]).unwrap();
+    ], "zh-CN-YunjianNeural").unwrap();
     let base_ctx = |preview: bool, force: bool| AnalyzeContext {
         storage: storage.clone(),
         settings: settings_with_ai(),
@@ -467,7 +471,7 @@ fn clearing_analysis_cache_preserves_archive_status_and_voice_memory() {
     assert_eq!(chars[0].voice, "zh-CN-XiaoxiaoNeural");
     assert!(chars[0].dialogue_chapters.is_empty());
     // Re-listening an old pre-archival chapter must NOT un-archive the character.
-    commit_chapter_assignments(&dir, 1, &[speaker_ann(1, "旧识", "")]).unwrap();
+    commit_chapter_assignments(&dir, 1, &[speaker_ann(1, "旧识", "")], "").unwrap();
     assert!(load_characters(&dir)[0].archived);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -568,14 +572,14 @@ fn one_off_named_passersby_are_bounded_and_promoted_roles_survive_eviction() {
     let dir = temp_dir("index_cap");
     // A named character appears in 3 chapters (promotes to B in voices.json).
     for ch in [0usize, 1, 2] {
-        commit_chapter_assignments(&dir, ch, &[speaker_ann(1, "常驻配角", "")]).unwrap();
+        commit_chapter_assignments(&dir, ch, &[speaker_ann(1, "常驻配角", "")], "").unwrap();
     }
     assert!(load_characters(&dir).iter().any(|c| c.name == "常驻配角" && c.tier == "B"));
 
     // Simulate 700 one-off named passersby across 700 chapters (never reappear).
     for ch in 3..703usize {
         let name = format!("路人{:04}", ch);
-        commit_chapter_assignments(&dir, ch, &[speaker_ann(1, &name, "")]).unwrap();
+        commit_chapter_assignments(&dir, ch, &[speaker_ann(1, &name, "")], "").unwrap();
     }
     let index = load_index(&dir);
     assert!(
@@ -590,3 +594,146 @@ fn one_off_named_passersby_are_bounded_and_promoted_roles_survive_eviction() {
     assert!(load_characters(&dir).iter().any(|c| c.name == "常驻配角" && c.tier == "B"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn template_selection_excluding_narrator_avoids_excluded_voice() {
+    for narrator in [
+        "zh-CN-YunxiNeural",
+        "zh-CN-XiaoxiaoNeural",
+        "zh-CN-YunjianNeural",
+        "  zh-CN-YunxiNeural  ",
+    ] {
+        let clean = narrator.trim();
+        let tid = select_template_id_excluding("male", "young_adult", &[], "林凡", "沉稳", narrator);
+        let (_, voice, _, _) = template_defaults_excluding(&tid, narrator);
+        assert_ne!(voice, clean);
+
+        let (tpl, voice, _, _) = template_defaults_excluding("male_youth_calm", narrator);
+        assert_ne!(voice, clean);
+        assert_ne!(tpl, "");
+
+        let female_tid = select_template_id_excluding("female", "young_adult", &["清冷".into()], "柳如烟", "", narrator);
+        let (_, female_voice, _, _) = template_defaults_excluding(&female_tid, narrator);
+        assert_ne!(female_voice, clean);
+    }
+}
+
+#[test]
+fn commit_and_annotations_never_assign_narrator_voice_to_roles() {
+    for narrator in [
+        "",
+        "zh-CN-YunxiNeural",
+        "zh-CN-XiaoxiaoNeural",
+        "zh-CN-YunjianNeural",
+    ] {
+        let effective_narrator = if narrator.trim().is_empty() {
+            "zh-CN-YunxiNeural"
+        } else {
+            narrator
+        };
+        let dir = temp_dir("exclude_narrator_commit");
+        let raw = vec![
+            RawAssignment { id: 1, speaker: "旁白".into(), is_narration: true, confidence: 1.0, ..Default::default() },
+            speaker_ann(2, "林凡", "S"),
+            speaker_ann(3, "柳如烟", "S"),
+            speaker_ann(4, "配角甲", ""),
+            speaker_ann(5, "店小二", ""),
+        ];
+        commit_chapter_assignments(&dir, 0, &raw, narrator).unwrap();
+        let chars = load_characters(&dir);
+        let index = load_index(&dir);
+        assert!(chars.iter().all(|c| c.voice != effective_narrator));
+        assert!(index.iter().all(|e| e.voice != effective_narrator));
+        let anns = build_annotations_for_assignments(&raw, &chars, &index, 0, narrator);
+        for ann in &anns {
+            if ann.is_narration {
+                assert_eq!(ann.voice, effective_narrator);
+            } else {
+                assert_ne!(ann.voice, effective_narrator, "role {} used narrator voice", ann.speaker_name);
+            }
+        }
+
+        let reconciled = commit_chapter_assignments_reconciled(&dir, 0, &raw, &raw, narrator).unwrap();
+        assert!(reconciled.iter().all(|c| c.voice != effective_narrator));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn preexisting_locked_and_index_narrator_conflicts_rebind_in_preview_and_commit() {
+    for narrator in ["zh-CN-YunxiNeural", "zh-CN-XiaoxiaoNeural", "zh-CN-YunjianNeural"] {
+        let root = temp_dir(&format!("locked_narrator_{}", narrator.len()));
+        let storage = Storage::new_for_test(root.clone());
+        let dir = storage.book_tts_roles_dir("book-locked-narrator").unwrap();
+        save_characters(&dir, &[RoleCharacter {
+            id: "locked-1".into(), name: "锁定角色".into(), aliases: vec![], tier: "S".into(),
+            gender: "female".into(), age_group: "young_adult".into(), personality: vec!["清冷".into()],
+            voice_template: "female_cold".into(), voice: narrator.into(),
+            pitch: -17, rate: 11, locked: true, archived: false,
+            first_chapter: 0, last_chapter: 0, dialogue_chapter_count: 1, total_lines: 1,
+            last_seen_chapter: 0, dialogue_chapters: vec![0],
+        }]).unwrap();
+        let (idx_key, _, window) = speaker_index_key("索引角色", 0, false);
+        save_index(&dir, &[CharacterIndexEntry {
+            key: idx_key, name: "索引角色".into(), aliases: vec![],
+            gender: "male".into(), age_group: "young_adult".into(), personality: vec![],
+            voice_template: "male_youth_calm".into(), voice: narrator.into(), pitch: 0, rate: 0,
+            first_chapter: 0, last_chapter: 0, dialogue_chapters: vec![], windows: vec![window], total_lines: 0,
+        }]).unwrap();
+
+        let runner: AiRunner = Arc::new(|_m, _model, _mt, _t, _lim, _count, _to| {
+            Box::pin(async move {
+                Ok("{\"assignments\":[{\"id\":2,\"speaker\":\"锁定角色\",\"isGeneric\":false,\"emotion\":\"neutral\",\"confidence\":0.98,\"gender\":\"female\",\"ageGroup\":\"young_adult\",\"personality\":[\"清冷\"],\"importance\":\"S\",\"isNarration\":false},{\"id\":3,\"speaker\":\"索引角色\",\"isGeneric\":false,\"emotion\":\"neutral\",\"confidence\":0.98,\"gender\":\"male\",\"ageGroup\":\"young_adult\",\"personality\":[],\"importance\":\"B\",\"isNarration\":false}]}".to_string())
+            })
+        });
+        let make_ctx = |preview: bool| AnalyzeContext {
+            storage: storage.clone(),
+            settings: settings_with_ai(),
+            book_id: "book-locked-narrator".into(),
+            chapter_index: 0,
+            title: "第一章".into(),
+            paragraphs: vec!["两人交谈。“第一句。”“第二句。”".into()],
+            pieces: vec![
+                piece(1, "narration", "两人交谈。"),
+                piece(2, "dialogue", "“第一句。”"),
+                piece(3, "dialogue", "“第二句。”"),
+            ],
+            narrator_voice: narrator.into(),
+            preview_only: preview,
+            force: false,
+            request_id: None,
+            memory: BookAiMemory::default(),
+        };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let preview = run_analysis_with_runner(make_ctx(true), runner.clone()).await.unwrap();
+            assert!(!preview.committed);
+            assert!(preview.segments.iter().any(|s| s.is_narration && s.voice == narrator));
+            let dialogue: Vec<_> = preview.segments.iter().filter(|s| !s.is_narration).collect();
+            assert_eq!(dialogue.len(), 2);
+            for seg in &dialogue {
+                assert_ne!(seg.voice, narrator, "preview role {} used narrator voice", seg.speaker_name);
+            }
+            assert_eq!(load_characters(&dir)[0].voice, narrator, "preview must not write voices.json");
+
+            let committed = run_analysis_with_runner(make_ctx(false), runner.clone()).await.unwrap();
+            assert!(committed.committed);
+            for seg in committed.segments.iter().filter(|s| !s.is_narration) {
+                assert_ne!(seg.voice, narrator);
+            }
+            for seg in committed.segments.iter().filter(|s| s.is_narration) {
+                assert_eq!(seg.voice, narrator);
+            }
+            let disk_chars = load_characters(&dir);
+            let locked = disk_chars.iter().find(|c| c.name == "锁定角色").unwrap();
+            assert!(locked.locked);
+            assert_ne!(locked.voice, narrator);
+            assert_eq!((locked.pitch, locked.rate), (-17, 11));
+            assert!(disk_chars.iter().all(|c| c.voice != narrator));
+            assert!(load_index(&dir).iter().all(|e| e.voice != narrator));
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+

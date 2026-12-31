@@ -1,6 +1,6 @@
 [package]
 name = "reader"
-version = "4.6.0"
+version = "4.6.1"
 description = "Reader v4 — Stealth IDE-themed Novel Reader (Rust + Tauri v2)"
 authors = ["binbyu", "mindsu-suki"]
 edition = "2021"

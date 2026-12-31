@@ -1038,6 +1038,25 @@ describe('ttsController multi-role playback', () => {
     expect(synthCalls.every((c) => c.params.voice === 'zh-CN-YunjianNeural')).toBe(true);
   }, 6000);
 
+  test('never speaks a resolved character with narrator voice even if annotation carries stale narrator voice', async () => {
+    // narratorVoice = Yunjian (default in this suite); stale backend annotation assigns Yunjian to 柳如烟.
+    const base = await defaultAnalyzeImpl({ previewOnly: true, chapterIndex: 0 });
+    const staleSegments = base.segments.map((s: any) =>
+      s.isNarration ? s : { ...s, voice: 'zh-CN-YunjianNeural', templateId: 'male_mature' },
+    );
+    analyzeRoleImpl = async () => ({ ...base, segments: staleSegments });
+    useTtsStore.getState().updateSettings({ sleepMinutes: -1 });
+    await ttsController.start({ bookId: 'book-x', chapterIndex: 0 });
+    await waitUntil(() => ttsController.playingBookId === null, 5000);
+
+    expect(synthCalls.some((c) => c.params.voice === 'zh-CN-YunjianNeural')).toBe(true);
+    // Every dialogue segment synthesized for 柳如烟 must use a non-narrator voice.
+    expect(synthCalls.filter((x) => (x.text as string).includes('你终于来了')).length).toBeGreaterThanOrEqual(1);
+    for (const c of synthCalls.filter((x) => (x.text as string).includes('你终于来了'))) {
+      expect(c.params.voice).not.toBe('zh-CN-YunjianNeural');
+    }
+  }, 10000);
+
   test('only times out the current line and switches later lines once AI resolves', async () => {
     useTtsStore.getState().updateSettings({ sleepMinutes: -1 });
     api.getChapterContent = async (bookId, idx) => ({

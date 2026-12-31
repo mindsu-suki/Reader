@@ -858,6 +858,7 @@ pub async fn run_analysis_with_runner(
                                 &dir,
                                 ctx.chapter_index,
                                 &cached.raw_assignments,
+                                &narrator,
                             )?;
                             let mut updated_cache = cached.clone();
                             updated_cache.committed = true;
@@ -1240,6 +1241,7 @@ pub async fn run_analysis_with_runner(
                             ctx.chapter_index,
                             &final_raw,
                             &prev.raw_assignments,
+                            &narrator,
                         )?;
                     }
                     _ => {
@@ -1247,11 +1249,17 @@ pub async fn run_analysis_with_runner(
                             &dir,
                             ctx.chapter_index,
                             &final_raw,
+                            &narrator,
                         )?;
                     }
                 }
             } else {
-                characters = commit_chapter_assignments(&dir, ctx.chapter_index, &final_raw)?;
+                characters = commit_chapter_assignments(
+                    &dir,
+                    ctx.chapter_index,
+                    &final_raw,
+                    &narrator,
+                )?;
             }
         }
         let already_committed_on_disk = load_chapter_cache(&dir, ctx.chapter_index)

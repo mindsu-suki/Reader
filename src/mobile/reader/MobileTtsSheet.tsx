@@ -157,6 +157,19 @@ export const MobileTtsSheet: React.FC<Props> = ({
     [aiConfigured, notify, onOpenAiSettings, settings.readMode],
   );
 
+  const handleVoiceSelectChange = useCallback(
+    (nextVoice: string) => {
+      if (multiMode) {
+        updateSettings({ narratorVoice: nextVoice });
+        // Rebind any future character lines that used this voice via cached role annotations.
+        void ttsController.refreshRoleVoices();
+      } else {
+        updateSettings({ voice: nextVoice });
+      }
+    },
+    [multiMode, updateSettings],
+  );
+
   const handleClearAnalysisCache = useCallback(async () => {
     const targetBook = activeBookId ?? ttsBookId;
     if (!targetBook || clearingRolesCache) return;
@@ -502,11 +515,7 @@ export const MobileTtsSheet: React.FC<Props> = ({
           </div>
           <select
             value={multiMode ? effectiveNarratorVoice : settings.voice}
-            onChange={(e) =>
-              multiMode
-                ? updateSettings({ narratorVoice: e.target.value })
-                : updateSettings({ voice: e.target.value })
-            }
+            onChange={(e) => handleVoiceSelectChange(e.target.value)}
             className="w-full h-11 rounded-xl px-3 text-[14px] outline-none"
             style={{
               colorScheme: theme.isDark ? 'dark' : 'light',
@@ -528,6 +537,11 @@ export const MobileTtsSheet: React.FC<Props> = ({
               </option>
             ))}
           </select>
+          {multiMode && (
+            <div className="text-[11px] mt-1.5" style={{ color: theme.secondary }}>
+              已设为旁白的音色不会分配给任何角色，切换旁白后原使用该音色的角色会自动改用其他音色
+            </div>
+          )}
         </div>
 
         {multiMode && (

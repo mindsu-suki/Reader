@@ -5,6 +5,7 @@ import {
   ROLE_PREVIEW_TIMEOUT_MS,
   buildRoleSaveTarget,
   createDraftRoleCharacter,
+  filterVoiceTemplatesExcludingVoice,
   findUnlistedSpeakerName,
   getRoleEmptyState,
   pickAutoVoiceTemplate,
@@ -89,6 +90,21 @@ describe('current speaker & draft role helpers', () => {
     expect(draft.archived).toBe(false);
     expect(draft.voice.endsWith('Neural')).toBe(true);
     expect(FALLBACK_VOICE_TEMPLATES.some((t) => t.id === draft.voiceTemplate)).toBe(true);
+  });
+
+  test('draft creation and pickAutoVoiceTemplate never assign narrator voice', () => {
+    for (const narrator of ['zh-CN-YunxiNeural', 'zh-CN-XiaoxiaoNeural', 'zh-CN-YunjianNeural']) {
+      const pool = filterVoiceTemplatesExcludingVoice(FALLBACK_VOICE_TEMPLATES, narrator);
+      const draft = createDraftRoleCharacter('测试角色', pool, { gender: 'male', tier: 'B' });
+      expect(draft.voice).not.toBe(narrator);
+      const tpl = pickAutoVoiceTemplate(FALLBACK_VOICE_TEMPLATES, {
+        gender: 'female',
+        ageGroup: 'youth',
+        personality: [],
+        name: '小红',
+      }, narrator);
+      expect(tpl.voice).not.toBe(narrator);
+    }
   });
 
   test('preview fallback timeout covers longer sample lines without hanging forever', () => {

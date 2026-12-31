@@ -4,6 +4,7 @@ import {
   EMOTION_PRESETS,
   FALLBACK_VOICE_TEMPLATES,
   defaultNarrationAnnotation,
+  filterVoiceTemplatesExcludingVoice,
   normalizeRoleEmotion,
   resolveSegmentTtsParams,
   type TtsSegmentAnnotation,
@@ -135,6 +136,59 @@ describe('roleProfiles emotion & params', () => {
       smartEmotion: true,
     });
     expect(p).toEqual({ voice: 'zh-CN-YunjianNeural', rate: 5, pitch: 3, volume: 10 });
+  });
+
+  test('filterVoiceTemplatesExcludingVoice removes every template using narrator voice', () => {
+    const filtered = filterVoiceTemplatesExcludingVoice(FALLBACK_VOICE_TEMPLATES, 'zh-CN-YunxiNeural');
+    expect(filtered.length).toBeGreaterThan(0);
+    expect(filtered.every((t) => t.voice !== 'zh-CN-YunxiNeural')).toBe(true);
+    expect(filtered.some((t) => t.id === 'male_youth_bright')).toBe(false);
+  });
+
+  test('character segments never use narrator base voice even when annotation or empty voice collides', () => {
+    const narratorCandidates = [
+      'zh-CN-YunxiNeural',
+      'zh-CN-YunjianNeural',
+      'zh-CN-YunyangNeural',
+      'zh-CN-YunxiaNeural',
+      'zh-CN-XiaoxiaoNeural',
+      'zh-CN-XiaoyiNeural',
+    ];
+    for (const narrator of narratorCandidates) {
+      const global = { voice: narrator, rate: 0, pitch: 0, volume: 0 };
+      for (const roleVoice of [narrator, '']) {
+        const annotation: TtsSegmentAnnotation = {
+          id: 7,
+          speakerName: '某角色',
+          characterId: 'c-test',
+          tier: 'B',
+          isNarration: false,
+          voice: roleVoice,
+          pitch: 0,
+          rate: 0,
+          emotion: 'neutral',
+          confidence: 0.9,
+          templateId: 'male_youth_bright',
+        };
+        const p = resolveSegmentTtsParams({
+          annotation,
+          narratorVoice: narrator,
+          globalSettings: global,
+          smartEmotion: false,
+          voiceTemplates: FALLBACK_VOICE_TEMPLATES,
+        });
+        expect(p.voice).not.toBe(narrator);
+        // Deterministic for the same speaker so repeated reads stay consistent.
+        const again = resolveSegmentTtsParams({
+          annotation,
+          narratorVoice: narrator,
+          globalSettings: global,
+          smartEmotion: false,
+          voiceTemplates: FALLBACK_VOICE_TEMPLATES,
+        });
+        expect(again.voice).toBe(p.voice);
+      }
+    }
   });
 
   test('normalizes unknown emotion strings to neutral', () => {

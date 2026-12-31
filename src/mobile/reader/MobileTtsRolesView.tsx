@@ -19,6 +19,7 @@ import {
   buildRoleSaveTarget,
   createDraftRoleCharacter,
   findUnlistedSpeakerName,
+  filterVoiceTemplatesExcludingVoice,
   getRoleEmptyState,
   pickAutoVoiceTemplate,
   resolveAutoLock,
@@ -94,6 +95,7 @@ export const MobileTtsRolesView: React.FC<Props> = ({
   const currentSpeakerTier = useTtsStore((s) => s.currentSpeakerTier);
   const readMode = useTtsStore((s) => s.settings.readMode);
   const ttsStatus = useTtsStore((s) => s.status);
+  const effectiveNarratorVoice = globalSettings.narratorVoice || globalSettings.voice;
 
   const [characters, setCharacters] = useState<RoleCharacter[]>([]);
   const [stats, setStats] = useState<TtsRoleStats>(EMPTY_STATS);
@@ -175,6 +177,7 @@ export const MobileTtsRolesView: React.FC<Props> = ({
           includeArchived: filter === 'archived',
           query: query.trim() || null,
           limit: filter === 'active' && !query.trim() ? 100 : 150,
+          narratorVoice: effectiveNarratorVoice,
         });
         if (seq !== listSeqRef.current) return;
         let list = res.characters;
@@ -182,7 +185,14 @@ export const MobileTtsRolesView: React.FC<Props> = ({
         if (filter === 'active') list = list.filter((c) => !c.archived);
         setCharacters(list);
         setStats(res.stats);
-        if (res.templates.length > 0) setTemplates(res.templates);
+        // Keep full template pool in state and derive non-narrator templates when rendering / picking.
+        setTemplates((prev) => {
+          const merged = [...FALLBACK_VOICE_TEMPLATES];
+          for (const t of [...res.templates, ...prev]) {
+            if (!merged.some((m) => m.id === t.id)) merged.push(t);
+          }
+          return merged;
+        });
         setListError(null);
         setHasLoadedList(true);
       } catch (err) {
@@ -192,7 +202,7 @@ export const MobileTtsRolesView: React.FC<Props> = ({
         if (seq === listSeqRef.current && !opts?.silent) setLoading(false);
       }
     },
-    [bookId, filter, query],
+    [bookId, effectiveNarratorVoice, filter, query],
   );
 
   useEffect(() => {
@@ -229,10 +239,22 @@ export const MobileTtsRolesView: React.FC<Props> = ({
     setIsDraft(nextIsDraft);
     setDraftTierHint(tierHint);
     setSelected(c);
-    setDraftVoice(c.voice);
-    setDraftTemplate(c.voiceTemplate || '');
-    setDraftPitch(c.pitch);
-    setDraftRate(c.rate);
+    if (c.voice === effectiveNarratorVoice) {
+      const tpl = pickAutoVoiceTemplate(
+        templatesRef.current,
+        { gender: c.gender, ageGroup: c.ageGroup, personality: c.personality, name: c.name },
+        effectiveNarratorVoice,
+      );
+      setDraftVoice(tpl.voice);
+      setDraftTemplate(tpl.id);
+      setDraftPitch(tpl.pitch);
+      setDraftRate(tpl.rate);
+    } else {
+      setDraftVoice(c.voice);
+      setDraftTemplate(c.voiceTemplate || '');
+      setDraftPitch(c.pitch);
+      setDraftRate(c.rate);
+    }
     setDraftLocked(c.locked);
     setNotice(null);
     setDetailError(null);
@@ -259,6 +281,33 @@ export const MobileTtsRolesView: React.FC<Props> = ({
       return short || id;
     };
   }, [voices]);
+
+  // Rebind draft voice when narrator voice changes and the current draft voice now collides.
+  const lastNarratorRef = useRef(effectiveNarratorVoice);
+  useEffect(() => {
+    const prevNarrator = lastNarratorRef.current;
+    lastNarratorRef.current = effectiveNarratorVoice;
+    if (prevNarrator === effectiveNarratorVoice) return;
+    setDraftVoice((curVoice) => {
+      if (curVoice !== effectiveNarratorVoice) return curVoice;
+      const tpl = pickAutoVoiceTemplate(
+        templatesRef.current,
+        {
+          gender: selected?.gender ?? '',
+          ageGroup: selected?.ageGroup ?? '',
+          personality: selected?.personality ?? [],
+          name: selected?.name ?? '',
+        },
+        effectiveNarratorVoice,
+      );
+      setDraftTemplate(tpl.id);
+      setDraftPitch(tpl.pitch);
+      setDraftRate(tpl.rate);
+      setNotice('原音色已用作旁白，已自动为该角色更换其他音色（保存后生效）');
+      return tpl.voice;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveNarratorVoice]);
 
   const autoLockIfUntouched = () => {
     setDraftLocked((cur) => resolveAutoLock(cur, lockTouchedRef.current));
@@ -322,6 +371,10 @@ export const MobileTtsRolesView: React.FC<Props> = ({
       return;
     }
     const voice = draftVoice || selected.voice || globalSettings.voice;
+    if (voice === effectiveNarratorVoice) {
+      setDetailError('该音色当前已设为旁白音色，不能分配给角色，请另选一个音色。');
+      return;
+    }
     stopPreview();
     setSaving(true);
     setDetailError(null);
@@ -336,6 +389,7 @@ export const MobileTtsRolesView: React.FC<Props> = ({
         voiceTemplate: draftTemplate || null,
         locked: draftLocked,
         tier: isDraft ? draftTierHint : null,
+        narratorVoice: effectiveNarratorVoice,
       });
       setIsDraft(false);
       setDraftTierHint(null);
@@ -365,7 +419,7 @@ export const MobileTtsRolesView: React.FC<Props> = ({
       ageGroup: selected.ageGroup,
       personality: selected.personality,
       name: selected.name,
-    });
+    }, effectiveNarratorVoice);
     if (isDraft) {
       setDraftTemplate(tpl.id);
       setDraftVoice(tpl.voice);
@@ -391,6 +445,7 @@ export const MobileTtsRolesView: React.FC<Props> = ({
           voiceTemplate: tpl.id,
           locked: false,
           tier: null,
+          narratorVoice: effectiveNarratorVoice,
         });
       } else {
         try {
@@ -398,6 +453,7 @@ export const MobileTtsRolesView: React.FC<Props> = ({
             bookId,
             characterId: target.characterId,
             characterName: target.characterName,
+            narratorVoice: effectiveNarratorVoice,
           });
         } catch (err) {
           // Index-only C-tier entries expose ch_* display ids that are absent from voices.json.
@@ -412,6 +468,7 @@ export const MobileTtsRolesView: React.FC<Props> = ({
             voiceTemplate: tpl.id,
             locked: false,
             tier: null,
+            narratorVoice: effectiveNarratorVoice,
           });
         }
       }
@@ -444,12 +501,20 @@ export const MobileTtsRolesView: React.FC<Props> = ({
   const openCurrentSpeakerDraft = () => {
     if (!unlistedSpeaker) return;
     const tier = resolveManualRoleTier(currentSpeakerTier);
-    const draft = createDraftRoleCharacter(unlistedSpeaker, templates, { tier, locked: true });
+    const draft = createDraftRoleCharacter(
+      unlistedSpeaker,
+      filterVoiceTemplatesExcludingVoice(templates, effectiveNarratorVoice),
+      { tier, locked: true },
+    );
     applyProfileToDraft(draft, true, tier);
   };
 
   const openManualAdd = () => {
-    const draft = createDraftRoleCharacter('', templates, { tier: 'B', locked: true });
+    const draft = createDraftRoleCharacter(
+      '',
+      filterVoiceTemplatesExcludingVoice(templates, effectiveNarratorVoice),
+      { tier: 'B', locked: true },
+    );
     applyProfileToDraft(draft, true, null);
   };
 
@@ -475,13 +540,14 @@ export const MobileTtsRolesView: React.FC<Props> = ({
         : templates
             .filter((t, i, arr) => arr.findIndex((x) => x.voice === t.voice) === i)
             .map((t) => ({ id: t.voice, name: voiceName(t.voice), gender: t.gender, locale: '' }));
-    const hasDraftVoice = allVoiceOptions.some((v) => v.id === draftVoice);
+    const nonNarratorVoiceOptions = allVoiceOptions.filter((v) => v.id !== effectiveNarratorVoice);
+    const hasDraftVoice =
+      draftVoice !== effectiveNarratorVoice && nonNarratorVoiceOptions.some((v) => v.id === draftVoice);
     const voiceOptions = hasDraftVoice
-      ? allVoiceOptions
-      : [
-          { id: draftVoice, name: voiceName(draftVoice), gender: '', locale: '' },
-          ...allVoiceOptions,
-        ];
+      ? nonNarratorVoiceOptions
+      : nonNarratorVoiceOptions.length > 0
+        ? nonNarratorVoiceOptions
+        : allVoiceOptions;
     const inputStyle: React.CSSProperties = {
       colorScheme: theme.isDark ? 'dark' : 'light',
       backgroundColor: theme.surface,
@@ -584,11 +650,13 @@ export const MobileTtsRolesView: React.FC<Props> = ({
               style={inputStyle}
             >
               <option value="">自定义音色</option>
-              {templates.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name}（{t.description}）
-                </option>
-              ))}
+              {templates
+                .filter((t) => t.voice !== effectiveNarratorVoice)
+                .map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}（{t.description}）
+                  </option>
+                ))}
             </select>
           </div>
           <div>

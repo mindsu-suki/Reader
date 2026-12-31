@@ -9,6 +9,7 @@ import { buildRoleSegments, buildSegments, type TtsSegment } from './splitter';
 import { ttsPrefetch, ttsSynthesize, type TtsParams } from './ttsApi';
 import { isTtsActive, useTtsStore } from './useTtsStore';
 import {
+  FALLBACK_VOICE_TEMPLATES,
   defaultNarrationAnnotation,
   resolveSegmentTtsParams,
   type TtsReadMode,
@@ -967,6 +968,7 @@ class TtsController {
         narratorVoice,
         globalSettings: settings,
         smartEmotion: settings.smartEmotion,
+        voiceTemplates: FALLBACK_VOICE_TEMPLATES,
       });
     }
     return this.params();

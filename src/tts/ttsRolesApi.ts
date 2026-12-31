@@ -40,6 +40,7 @@ export async function ttsGetCharacters(args: {
   includeArchived?: boolean;
   query?: string | null;
   limit?: number;
+  narratorVoice?: string | null;
 }): Promise<RoleCharacterListResponse> {
   if (!isTauriRuntime()) {
     return {
@@ -62,6 +63,7 @@ export async function ttsGetCharacters(args: {
     includeArchived: args.includeArchived ?? false,
     query: args.query ?? null,
     limit: args.limit ?? 50,
+    narratorVoice: args.narratorVoice ?? null,
   });
 }
 
@@ -75,6 +77,7 @@ export async function ttsUpdateCharacterVoice(args: {
   voiceTemplate?: string | null;
   locked?: boolean;
   tier?: string | null;
+  narratorVoice?: string | null;
 }): Promise<RoleCharacter> {
   if (!isTauriRuntime()) throw new Error('听书仅在 App 内可用');
   return invoke<RoleCharacter>('tts_update_character_voice', {
@@ -87,6 +90,7 @@ export async function ttsUpdateCharacterVoice(args: {
     voiceTemplate: args.voiceTemplate ?? null,
     locked: args.locked ?? true,
     tier: args.tier ?? null,
+    narratorVoice: args.narratorVoice ?? null,
   });
 }
 
@@ -94,12 +98,14 @@ export async function ttsResetCharacterVoice(args: {
   bookId: string;
   characterId?: string | null;
   characterName?: string | null;
+  narratorVoice?: string | null;
 }): Promise<RoleCharacter> {
   if (!isTauriRuntime()) throw new Error('听书仅在 App 内可用');
   return invoke<RoleCharacter>('tts_reset_character_voice', {
     bookId: args.bookId,
     characterId: args.characterId ?? null,
     characterName: args.characterName ?? null,
+    narratorVoice: args.narratorVoice ?? null,
   });
 }
 

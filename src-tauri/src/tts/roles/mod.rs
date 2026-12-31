@@ -15,11 +15,13 @@ use crate::storage::{validate_book_id, Storage};
 use analyze::{production_ai_runner, run_analysis_with_runner, AnalyzeContext};
 use store::{
     clear_analysis_cache_files, find_character_by_name_or_alias, load_characters, load_index,
-    role_from_index_entry, roles_dir, save_characters,
+    effective_narrator_voice, role_from_index_entry, roles_dir, save_characters,
     write_json_file,
 };
 use types::compute_role_stats;
-use templates::{builtin_voice_templates, select_template_id, template_defaults};
+use templates::{
+    filter_templates_excluding_voice, select_template_id_excluding, template_defaults_excluding,
+};
 use types::{
     CharacterIndexEntry, RoleCharacter, RoleCharacterListResponse, StoredCharacterIndex,
     TtsAnalyzeChapterResponse, TtsAnalyzeInputPiece,
@@ -169,10 +171,12 @@ pub fn tts_get_characters(
     include_archived: Option<bool>,
     query: Option<String>,
     limit: Option<usize>,
+    narrator_voice: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<RoleCharacterListResponse, String> {
     validate_book_id(&book_id)?;
     let dir = roles_dir(&state.storage, &book_id)?;
+    let narrator = effective_narrator_voice(narrator_voice.as_deref().unwrap_or(""));
     let mut characters = load_characters(&dir);
     let stats = compute_role_stats(&characters);
     let tier_filter = tier.as_deref().map(str::trim).unwrap_or("");
@@ -208,6 +212,22 @@ pub fn tts_get_characters(
         matches!(c.tier.as_str(), "S" | "A" | "B") || c.locked
     });
 
+    for c in characters.iter_mut() {
+        if c.voice == narrator {
+            let tid = select_template_id_excluding(
+                &c.gender,
+                &c.age_group,
+                &c.personality,
+                &c.name,
+                "",
+                &narrator,
+            );
+            let (tpl, voice, _, _) = template_defaults_excluding(&tid, &narrator);
+            c.voice_template = tpl;
+            c.voice = voice;
+        }
+    }
+
     characters.sort_by(|a, b| {
         let rank = |t: &str| match t {
             "S" => 0,
@@ -228,7 +248,7 @@ pub fn tts_get_characters(
     Ok(RoleCharacterListResponse {
         characters,
         stats,
-        templates: builtin_voice_templates(),
+        templates: filter_templates_excluding_voice(&narrator),
     })
 }
 
@@ -304,12 +324,17 @@ pub fn tts_update_character_voice(
     voice_template: Option<String>,
     locked: Option<bool>,
     tier: Option<String>,
+    narrator_voice: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<RoleCharacter, String> {
     validate_book_id(&book_id)?;
     let v = voice.trim().to_string();
     if v.is_empty() {
         return Err("音色不能为空".to_string());
+    }
+    let narrator = effective_narrator_voice(narrator_voice.as_deref().unwrap_or(""));
+    if v == narrator {
+        return Err("该音色已设为旁白音色，不能分配给角色".to_string());
     }
     let dir = roles_dir(&state.storage, &book_id)?;
     let mut chars = load_characters(&dir);
@@ -337,8 +362,15 @@ pub fn tts_update_character_voice(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "未找到该角色档案".to_string())?;
-                let tid = select_template_id("unknown", "unknown", &[], name, "");
-                let (tpl, _, _, _) = template_defaults(&tid);
+                let tid = select_template_id_excluding(
+                    "unknown",
+                    "unknown",
+                    &[],
+                    name,
+                    "",
+                    &narrator,
+                );
+                let (tpl, _, _, _) = template_defaults_excluding(&tid, &narrator);
                 let nc = RoleCharacter {
                     id: format!("manual_{}", chapter_like_hash(name)),
                     name: name.to_string(),
@@ -419,9 +451,11 @@ pub fn tts_reset_character_voice(
     book_id: String,
     character_id: Option<String>,
     character_name: Option<String>,
+    narrator_voice: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<RoleCharacter, String> {
     validate_book_id(&book_id)?;
+    let narrator = effective_narrator_voice(narrator_voice.as_deref().unwrap_or(""));
     let dir = roles_dir(&state.storage, &book_id)?;
     let mut chars = load_characters(&dir);
     let pos = locate_character_mut(
@@ -433,8 +467,15 @@ pub fn tts_reset_character_voice(
     {
         let c = &mut chars[pos];
         c.locked = false;
-        let tid = select_template_id(&c.gender, &c.age_group, &c.personality, &c.name, "");
-        let (tpl, voice, pitch, rate) = template_defaults(&tid);
+        let tid = select_template_id_excluding(
+            &c.gender,
+            &c.age_group,
+            &c.personality,
+            &c.name,
+            "",
+            &narrator,
+        );
+        let (tpl, voice, pitch, rate) = template_defaults_excluding(&tid, &narrator);
         c.voice_template = tpl;
         c.voice = voice;
         c.pitch = pitch;
