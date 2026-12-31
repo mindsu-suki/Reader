@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
   BookOpen,
@@ -26,9 +26,9 @@ type PanelTab = Exclude<ModalKind, null>;
 
 const TABS: { id: PanelTab; label: string; icon: React.ReactNode }[] = [
   { id: 'toc', label: '目录', icon: <List className="w-3.5 h-3.5" /> },
-  { id: 'shelf', label: '书架 & 书签', icon: <BookOpen className="w-3.5 h-3.5" /> },
+  { id: 'shelf', label: '书架/书签', icon: <BookOpen className="w-3.5 h-3.5" /> },
   { id: 'search', label: '全书搜索', icon: <Search className="w-3.5 h-3.5" /> },
-  { id: 'online', label: '笔趣阁 / URL直连', icon: <Globe className="w-3.5 h-3.5" /> },
+  { id: 'online', label: '搜书 / URL', icon: <Globe className="w-3.5 h-3.5" /> },
   { id: 'sources', label: '书源管理', icon: <Database className="w-3.5 h-3.5" /> },
   { id: 'settings', label: '外观与设置', icon: <Settings className="w-3.5 h-3.5" /> },
   { id: 'legado', label: 'Legado', icon: <Wifi className="w-3.5 h-3.5" /> },
@@ -99,14 +99,26 @@ export const PanelApp: React.FC<{ initialTab: string | null }> = ({ initialTab }
     applyTabChange(next);
   };
 
+  const requestTabChangeRef = useRef(requestTabChange);
+  requestTabChangeRef.current = requestTabChange;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented) return;
+      e.preventDefault();
+      void api.windowHide();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   useEffect(() => {
     void init(false);
   }, [init]);
 
   useEffect(() => {
     if (activeModal) {
-      setPendingTab(null);
-      setTab(activeModal);
+      requestTabChangeRef.current(activeModal);
       setActiveModal(null);
     }
   }, [activeModal, setActiveModal]);
@@ -126,23 +138,18 @@ export const PanelApp: React.FC<{ initialTab: string | null }> = ({ initialTab }
     void api.consumePendingPanelTab().then((pending) => {
       if (!cancelled && pending) {
         const next = normalizeTab(pending);
-        setPendingTab(null);
-        setTab(next);
-        if (next === 'toc') setFocusNonce((n) => n + 1);
+        requestTabChangeRef.current(next);
       }
     });
 
     sub<string>('panel:switch-tab', (e) => {
       const next = normalizeTab(e.payload);
-      setPendingTab(null);
-      setTab(next);
+      requestTabChangeRef.current(next);
       const st = useReaderStore.getState();
       if (!st.initialized) {
         void st.init(false).then(() => {
           if (!cancelled && next === 'toc') setFocusNonce((n) => n + 1);
         });
-      } else if (next === 'toc') {
-        setFocusNonce((n) => n + 1);
       }
     });
 
@@ -184,7 +191,7 @@ export const PanelApp: React.FC<{ initialTab: string | null }> = ({ initialTab }
       }}
     >
       <nav
-        className="px-2 pt-1.5 border-b flex items-center gap-0.5 overflow-x-auto shrink-0 select-none"
+        className="px-2 pt-1.5 border-b flex items-center gap-0.5 overflow-x-auto shrink-0 select-none no-scrollbar"
         style={{
           backgroundColor: 'var(--bg-sidebar)',
           borderColor: 'var(--border)',
@@ -196,7 +203,7 @@ export const PanelApp: React.FC<{ initialTab: string | null }> = ({ initialTab }
             <button
               key={t.id}
               onClick={() => requestTabChange(t.id)}
-              className="px-3 py-2 border-b-2 font-medium flex items-center gap-1.5 shrink-0 transition-colors hover:text-[var(--fg-primary)]"
+              className="px-2.5 py-2 border-b-2 font-medium flex items-center gap-1.5 shrink-0 transition-colors hover:text-[var(--fg-primary)]"
               style={{
                 borderColor: active ? 'var(--accent)' : 'transparent',
                 color: active ? 'var(--fg-primary)' : 'var(--fg-secondary)',

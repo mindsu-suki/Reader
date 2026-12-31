@@ -349,6 +349,22 @@ export const AiCitationViewer: React.FC<AiCitationViewerProps> = ({
             </div>
           ) : chapter && chapter.paragraphs.length > 0 ? (
             <div>
+              {firstMatchIdx < 0 && activeCitation.snippet && (
+                <div
+                  className="rounded-xl border p-3 mb-4 space-y-1"
+                  style={{ backgroundColor: highlightBg, borderColor: theme.border }}
+                >
+                  <div className="text-xs font-semibold" style={{ color: theme.text }}>
+                    未在正文中精确匹配，引用片段如下
+                  </div>
+                  <p
+                    className="m-0 text-xs leading-relaxed whitespace-pre-wrap break-words"
+                    style={{ color: theme.secondary }}
+                  >
+                    {activeCitation.snippet}
+                  </p>
+                </div>
+              )}
               {chapter.paragraphs.map((rawText, idx) => {
                 const text = stripLeadingParagraphSpaces(rawText);
                 const shouldIndent =

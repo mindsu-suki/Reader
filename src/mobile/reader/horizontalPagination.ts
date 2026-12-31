@@ -93,17 +93,18 @@ export function resolveSwipeCommit(params: {
   const safeW = Math.max(1, viewportWidth);
   const distThreshold = safeW * 0.18;
   const velThreshold = 0.35;
+  const chapterDistThreshold = Math.max(48, safeW * 0.1);
 
   const goNext = dragX < -distThreshold || (velocityX < -velThreshold && dragX < -18);
   const goPrev = dragX > distThreshold || (velocityX > velThreshold && dragX > 18);
 
   if (goNext) {
     if (pageIndex < totalPages - 1) return 'next-page';
-    return hasNextChapter ? 'next-chapter' : 'snap-back';
+    return hasNextChapter && -dragX >= chapterDistThreshold ? 'next-chapter' : 'snap-back';
   }
   if (goPrev) {
     if (pageIndex > 0) return 'prev-page';
-    return hasPrevChapter ? 'prev-chapter' : 'snap-back';
+    return hasPrevChapter && dragX >= chapterDistThreshold ? 'prev-chapter' : 'snap-back';
   }
   return 'snap-back';
 }

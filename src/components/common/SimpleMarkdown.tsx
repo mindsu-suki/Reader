@@ -110,7 +110,7 @@ function renderBlock(
       return (
         <div
           key={key}
-          className={`${sizeClass} font-semibold leading-snug break-words ${idx === 0 ? '' : 'mt-2.5'}`}
+          className={`${sizeClass} font-semibold leading-snug break-words`}
         >
           {renderInline(parseInlineMarkdown(block.text), theme, key)}
           {caret}
@@ -121,7 +121,7 @@ function renderBlock(
       return (
         <hr
           key={key}
-          className="my-2 border-0 border-t"
+          className="border-0 border-t"
           style={{ borderColor: theme.border }}
         />
       );
@@ -129,7 +129,7 @@ function renderBlock(
       return (
         <div
           key={key}
-          className="my-1.5 rounded-lg border overflow-hidden"
+          className="rounded-lg border overflow-hidden"
           style={{ backgroundColor: blockBg, borderColor: theme.border }}
         >
           {block.lang && (
@@ -152,7 +152,7 @@ function renderBlock(
       return (
         <blockquote
           key={key}
-          className="my-1.5 pl-2.5 pr-2 py-1 border-l-2 rounded-r text-[12.5px] leading-relaxed break-words"
+          className="pl-2.5 pr-2 py-1 border-l-2 rounded-r text-[12.5px] leading-relaxed break-words"
           style={{
             borderColor: theme.accent,
             backgroundColor: blockBg,
@@ -181,7 +181,7 @@ function renderBlock(
       return (
         <div
           key={key}
-          className="my-1.5 overflow-x-auto rounded-lg border"
+          className="overflow-x-auto rounded-lg border"
           style={{ borderColor: theme.border }}
         >
           <table className="w-full border-collapse text-[11.5px] leading-snug">
@@ -249,7 +249,7 @@ export const SimpleMarkdown: React.FC<SimpleMarkdownProps> = ({
   }
 
   return (
-    <div className={`space-y-1.5 ${className}`}>
+    <div className={`space-y-2 ${className}`}>
       {blocks.map((block, idx) =>
         renderBlock(block, idx, theme, idx === blocks.length - 1, streaming),
       )}

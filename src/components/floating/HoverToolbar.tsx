@@ -222,7 +222,7 @@ export const HoverToolbar: React.FC<{ onHideToolbar: () => void }> = ({ onHideTo
 
           <button
             onClick={onHideToolbar}
-            className="p-1 rounded hover:bg-[var(--bg-hover)] shrink-0"
+            className="p-1.5 rounded hover:bg-[var(--bg-hover)] shrink-0"
             title={`收起菜单栏 (${toggleKey})`}
           >
             <ChevronUp className="w-3.5 h-3.5" />
@@ -233,7 +233,7 @@ export const HoverToolbar: React.FC<{ onHideToolbar: () => void }> = ({ onHideTo
               setAutoScroll(false);
               void api.windowHide();
             }}
-            className="p-1 rounded hover:bg-[var(--bg-hover)] shrink-0"
+            className="p-1.5 rounded hover:bg-[var(--bg-hover)] shrink-0"
             title={`隐藏到托盘 (${bossKey})`}
           >
             <EyeOff className="w-3.5 h-3.5" />
@@ -244,8 +244,8 @@ export const HoverToolbar: React.FC<{ onHideToolbar: () => void }> = ({ onHideTo
               setAutoScroll(false);
               void api.windowClose();
             }}
-            className="p-1 rounded hover:bg-[#C42B1C] hover:text-white shrink-0"
-            title="退出"
+            className="ml-1 p-1.5 rounded hover:bg-[#C42B1C] hover:text-white shrink-0"
+            title="退出 Reader 程序（隐藏请用左侧图标）"
           >
             <X className="w-3.5 h-3.5" />
           </button>

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
@@ -196,6 +196,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
   const chapters = useReaderStore((s) => s.chapters);
   const activeChapterIndex = useReaderStore((s) => s.activeChapterIndex);
   const loadingChapter = useReaderStore((s) => s.loadingChapter);
+  const chapterError = useReaderStore((s) => s.chapterError);
   const autoScroll = useReaderStore((s) => s.autoScroll);
   const memorizedChaptersByBook = useReaderStore((s) => s.memorizedChaptersByBook);
   const memorizingChaptersByBook = useReaderStore((s) => s.memorizingChaptersByBook);
@@ -245,6 +246,8 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
   const [scrubberIdx, setScrubberIdx] = useState<number | null>(null);
   const scrubberRef = useRef<number | null>(null);
   const isPointerDraggingRef = useRef(false);
+  const [pendingScrubTarget, setPendingScrubTarget] = useState<number | null>(null);
+  const pendingScrubTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
 
   const maxChapterIdx = Math.max(0, chapters.length - 1);
   const displayIdx = Math.max(
@@ -253,28 +256,65 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
   );
   const scrubberChapter = chapters[displayIdx] ?? null;
 
+  const clearPendingScrub = useCallback(() => {
+    for (const id of pendingScrubTimersRef.current) clearTimeout(id);
+    pendingScrubTimersRef.current = [];
+    setPendingScrubTarget(null);
+    setScrubberIdx(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const id of pendingScrubTimersRef.current) clearTimeout(id);
+      pendingScrubTimersRef.current = [];
+    };
+  }, []);
+
   useEffect(() => {
     // Reset local scrubber when switching books or chapter count shrinks
-    setScrubberIdx(null);
     scrubberRef.current = null;
     isPointerDraggingRef.current = false;
-  }, [activeBookId]);
+    clearPendingScrub();
+  }, [activeBookId, clearPendingScrub]);
+
+  useEffect(() => {
+    if (pendingScrubTarget === null) return;
+    if (
+      (activeChapterIndex === pendingScrubTarget && !loadingChapter) ||
+      (!loadingChapter && chapterError)
+    ) {
+      clearPendingScrub();
+    }
+  }, [pendingScrubTarget, activeChapterIndex, loadingChapter, chapterError, clearPendingScrub]);
 
   const cancelScrubber = () => {
     scrubberRef.current = null;
     isPointerDraggingRef.current = false;
-    setScrubberIdx(null);
+    clearPendingScrub();
   };
 
   const commitScrubber = (idxOverride?: number) => {
     const target = idxOverride !== undefined ? idxOverride : scrubberRef.current;
     scrubberRef.current = null;
     isPointerDraggingRef.current = false;
-    setScrubberIdx(null);
-    if (target === null || chapters.length === 0) return;
+    if (target === null || chapters.length === 0) {
+      clearPendingScrub();
+      return;
+    }
     const clamped = Math.max(0, Math.min(maxChapterIdx, target));
     if (clamped !== activeChapterIndex) {
+      clearPendingScrub();
+      setScrubberIdx(clamped);
+      setPendingScrubTarget(clamped);
+      pendingScrubTimersRef.current.push(
+        setTimeout(() => {
+          if (!useReaderStore.getState().loadingChapter) clearPendingScrub();
+        }, 600),
+      );
+      pendingScrubTimersRef.current.push(setTimeout(clearPendingScrub, 5000));
       void loadChapter(clamped, false, 0);
+    } else {
+      clearPendingScrub();
     }
   };
 
@@ -672,7 +712,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
               max={maxChapterIdx}
               step={1}
               value={displayIdx}
-              disabled={chapters.length <= 1}
+              disabled={chapters.length <= 1 || loadingChapter}
               onPointerDown={() => {
                 isPointerDraggingRef.current = true;
               }}
@@ -1236,7 +1276,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
         open={activeOverlay === 'oled'}
         onClose={() => onSetOverlay('settings')}
         title="OLED 防烧屏保护"
-        maxHeightClass="max-h-[85vh]"
+        maxHeightClass="max-h-[85dvh]"
         surfaceBg={theme.surface}
         textColor={theme.text}
         borderColor={theme.border}
@@ -1320,7 +1360,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
               isDark={theme.isDark}
             />
             {settings.mobileBurnInPixelShift && (
-              <div className="px-3.5 py-3 space-y-3 border-t" style={{ borderColor: theme.border }}>
+              <div className="px-3.5 py-3 space-y-3" style={{ borderColor: theme.border }}>
                 <div className="flex items-center gap-3">
                   <span className="text-xs w-16 shrink-0" style={{ color: theme.secondary }}>
                     偏移幅度
@@ -1407,7 +1447,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
               secondaryColor={theme.secondary}
               isDark={theme.isDark}
             />
-            <div className="px-3.5 py-3 space-y-2 border-t" style={{ borderColor: theme.border }}>
+            <div className="px-3.5 py-3 space-y-2" style={{ borderColor: theme.border }}>
               <div className="text-xs" style={{ color: theme.secondary }}>
                 阅读页眉 / 页脚状态栏
               </div>
@@ -1471,7 +1511,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
               isDark={theme.isDark}
             />
             {settings.mobileBurnInIdleDimEnabled && (
-              <div className="px-3.5 py-3 space-y-3 border-t" style={{ borderColor: theme.border }}>
+              <div className="px-3.5 py-3 space-y-3" style={{ borderColor: theme.border }}>
                 <div className="flex items-center gap-3">
                   <span className="text-xs w-16 shrink-0" style={{ color: theme.secondary }}>
                     静止阈值
@@ -1535,7 +1575,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
                 </div>
               </div>
             )}
-            <div className="border-t" style={{ borderColor: theme.border }}>
+            <div className="border-t [&>button]:border-b-0" style={{ borderColor: theme.border }}>
               <ToggleRow
                 label="OLED 柔和峰值对比度"
                 description="轻度柔化高对比高光文字，减缓长期阅读子像素衰减"
@@ -1574,6 +1614,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
         open={activeOverlay === 'tts'}
         onClose={() => onSetOverlay(null)}
         onCloseAll={onCloseAll}
+        onOpenAiSettings={() => onSetOverlay('ai')}
         theme={theme}
       />
 
@@ -1582,7 +1623,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
         open={activeOverlay === 'fonts'}
         onClose={() => onSetOverlay('settings')}
         title="阅读字体与字重"
-        maxHeightClass="max-h-[85vh]"
+        maxHeightClass="max-h-[85dvh]"
         surfaceBg={theme.surface}
         textColor={theme.text}
         borderColor={theme.border}
@@ -1757,9 +1798,13 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
                         onClick={() => void updateSettings({ autoPageCharsPerMin: speed })}
                         className="min-h-[40px] rounded-xl text-xs font-medium tabular-nums border active:opacity-80"
                         style={{
-                          backgroundColor: active ? theme.accent : subtleBtnBg,
+                          backgroundColor: active
+                            ? theme.isDark
+                              ? 'rgba(255, 106, 61, 0.16)'
+                              : 'rgba(250, 84, 28, 0.10)'
+                            : subtleBtnBg,
                           borderColor: active ? theme.accent : 'transparent',
-                          color: active ? '#FFFFFF' : theme.text,
+                          color: active ? theme.accent : theme.text,
                         }}
                       >
                         {speed}
@@ -1974,7 +2019,7 @@ export const MobileReaderMenus: React.FC<MobileReaderMenusProps> = ({
         open={activeOverlay === 'search'}
         onClose={() => onSetOverlay(null)}
         title="全书搜索"
-        maxHeightClass="max-h-[85vh]"
+        maxHeightClass="max-h-[85dvh]"
         surfaceBg={theme.surface}
         textColor={theme.text}
         borderColor={theme.border}

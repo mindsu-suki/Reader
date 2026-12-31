@@ -196,6 +196,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
   const [askInput, setAskInput] = useState('');
   const [askLoading, setAskLoading] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
+  const [confirmClearChat, setConfirmClearChat] = useState(false);
   const [streamingAnswer, setStreamingAnswer] = useState('');
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [citationPreview, setCitationPreview] = useState<{
@@ -411,6 +412,12 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     () => allBookMessages.filter((m) => m.maxChapterIndex <= activeChapterIndex),
     [allBookMessages, activeChapterIndex],
   );
+  const lastUserMessage = useMemo(() => {
+    for (let i = currentMessages.length - 1; i >= 0; i -= 1) {
+      if (currentMessages[i].role === 'user') return currentMessages[i];
+    }
+    return null;
+  }, [currentMessages]);
   const hiddenSpoilerMessagesCount = allBookMessages.length - currentMessages.length;
 
   const toolKey = `${activeBookId ?? ''}:${activeChapterIndex}`;
@@ -570,6 +577,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     setBatchStats(null);
     setClearingMemory(false);
     setConfirmClear(false);
+    setConfirmClearChat(false);
     setMemorySubTab('chapters');
 
     setSummaryLoading(false);
@@ -596,6 +604,12 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
     setRefineLoading(false);
     setRefineError(null);
   }, [activeChapterIndex]);
+
+  useEffect(() => {
+    if (!confirmClearChat) return;
+    const timer = window.setTimeout(() => setConfirmClearChat(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, [confirmClearChat]);
 
   // Auto-scroll chat thread ONLY when the user is pinned at the bottom and not actively touching
   useEffect(() => {
@@ -867,6 +881,15 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
       ...prev,
       [activeBookId]: [],
     }));
+  };
+
+  const handleClearChatClick = () => {
+    if (!confirmClearChat) {
+      setConfirmClearChat(true);
+      return;
+    }
+    setConfirmClearChat(false);
+    handleClearChat();
   };
 
   // --- Memory handlers ---
@@ -1316,7 +1339,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
         onPointerDown={() => {
           backdropPointerDownRef.current = false;
         }}
-        className="relative w-full h-[80vh] max-h-[86vh] rounded-t-2xl border-t shadow-2xl flex flex-col overflow-hidden safe-pb"
+        className="relative w-full h-[80dvh] max-h-[86dvh] rounded-t-2xl border-t shadow-2xl flex flex-col overflow-hidden safe-pb"
         style={{
           backgroundColor: theme.surface,
           color: theme.text,
@@ -1690,11 +1713,22 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                 >
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                   <span className="flex-1 min-w-0 break-words">{askError}</span>
+                  {lastUserMessage && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSendQuestion(lastUserMessage.content)}
+                      disabled={askLoading}
+                      className="shrink-0 self-center min-h-[32px] px-2.5 rounded-lg text-xs font-semibold border active:opacity-80 disabled:opacity-40"
+                      style={{ borderColor: theme.border, backgroundColor: theme.surface, color: theme.text }}
+                    >
+                      重试
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setAskError(null)}
                     aria-label="关闭错误提示"
-                    className="shrink-0 opacity-75 active:opacity-100"
+                    className="shrink-0 -my-1.5 -mr-1.5 min-w-[32px] min-h-[32px] inline-flex items-center justify-center rounded-full opacity-75 active:opacity-100"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -1713,11 +1747,16 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
             >
               <button
                 type="button"
-                onClick={handleClearChat}
+                onClick={handleClearChatClick}
                 disabled={currentMessages.length === 0 || askLoading}
-                aria-label="清空对话"
+                aria-label={confirmClearChat ? '再次点击确认清空对话' : '清空对话'}
+                title={confirmClearChat ? '再次点击确认清空对话' : undefined}
                 className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center shrink-0 active:opacity-75 disabled:opacity-35 transition-opacity"
-                style={{ backgroundColor: subtleBtnBg, color: theme.secondary }}
+                style={
+                  confirmClearChat
+                    ? { backgroundColor: '#DC2626', color: '#FFFFFF' }
+                    : { backgroundColor: subtleBtnBg, color: theme.secondary }
+                }
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -2192,7 +2231,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                           </span>
                         </div>
                         <p
-                          className="text-xs leading-relaxed line-clamp-2 break-words"
+                          className="text-xs leading-relaxed break-words"
                           style={{ color: theme.secondary }}
                         >
                           {entry.summary}
@@ -2424,7 +2463,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                   ) : (
                     <Sparkles className="w-3.5 h-3.5 shrink-0" />
                   )}
-                  <span>总结本章</span>
+                  <span>{summaryLoading ? '正在总结…' : '总结本章'}</span>
                 </button>
 
                 {currentSummary && (
@@ -2499,7 +2538,8 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                       key={cnt}
                       type="button"
                       onClick={() => setRecapCount(cnt)}
-                      className="min-h-[40px] rounded-xl text-xs font-medium border transition-colors active:opacity-80"
+                      disabled={recapLoading || needsConfig}
+                      className="min-h-[40px] rounded-xl text-xs font-medium border transition-colors active:opacity-80 disabled:opacity-50"
                       style={{
                         backgroundColor: active ? theme.accent : theme.surface,
                         borderColor: active ? theme.accent : theme.border,
@@ -2524,7 +2564,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                 ) : (
                   <BookOpen className="w-3.5 h-3.5 shrink-0" />
                 )}
-                <span>生成前情提要</span>
+                <span>{recapLoading ? '正在生成…' : '生成前情提要'}</span>
               </button>
 
               {recapError && (
@@ -2569,7 +2609,7 @@ export const MobileAiSheet: React.FC<MobileAiSheetProps> = ({
                 ) : (
                   <Wand2 className="w-3.5 h-3.5 shrink-0" />
                 )}
-                <span>AI 精修本章</span>
+                <span>{refineLoading ? '正在精修…' : 'AI 精修本章'}</span>
               </button>
 
               {refineError && (

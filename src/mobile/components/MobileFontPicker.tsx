@@ -323,23 +323,25 @@ export const MobileFontPicker: React.FC<MobileFontPickerProps> = ({
                   <button
                     type="button"
                     onClick={() => void handleSelectFont(settingKey)}
-                    className="flex-1 min-w-0 min-h-[52px] px-3.5 py-2 text-left active:opacity-80"
+                    className="flex-1 min-w-0 min-h-[52px] px-3.5 py-2 text-left active:opacity-80 flex items-center justify-between gap-2"
                   >
-                    <div
-                      className="text-[14px] leading-snug truncate"
-                      style={{
-                        color: active ? accentColor : textColor,
-                        fontFamily: resolveMobileFontCss(settingKey),
-                        fontWeight: currentWeight,
-                      }}
-                    >
-                      {font.name}
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className="text-[14px] leading-snug truncate"
+                        style={{
+                          color: active ? accentColor : textColor,
+                          fontFamily: resolveMobileFontCss(settingKey),
+                          fontWeight: currentWeight,
+                        }}
+                      >
+                        {font.name}
+                      </div>
+                      <div className="text-[10px] mt-0.5 tabular-nums" style={{ color: secondaryColor }}>
+                        {formatFontSize(font.sizeBytes)}
+                      </div>
                     </div>
-                    <div className="text-[10px] mt-0.5 tabular-nums" style={{ color: secondaryColor }}>
-                      {formatFontSize(font.sizeBytes)}
-                    </div>
+                    {active && <Check className="w-4 h-4 shrink-0" style={{ color: accentColor }} />}
                   </button>
-                  {active && <Check className="w-4 h-4 shrink-0" style={{ color: accentColor }} />}
                   <button
                     type="button"
                     disabled={isDeleting}

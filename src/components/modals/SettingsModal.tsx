@@ -414,7 +414,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
       className={
         embedded
           ? 'w-full h-full flex flex-col overflow-hidden text-xs'
-          : 'w-full max-w-2xl h-full sm:h-[88vh] sm:max-h-[560px] flex flex-col sm:rounded-lg border shadow-2xl overflow-hidden text-xs'
+          : 'w-full max-w-2xl h-full sm:h-[84vh] sm:max-h-[800px] flex flex-col sm:rounded-lg border shadow-2xl overflow-hidden text-xs'
       }
       style={{
         backgroundColor: 'var(--bg-elevated)',
@@ -714,6 +714,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                     <input
                       type="checkbox"
                       checked={syncDesktopPadding}
+                      className="accent-[var(--accent)]"
                       onChange={(e) => {
                         const next = e.target.checked;
                         setSyncDesktopPadding(next);
@@ -793,7 +794,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                 onChange={(v) => void updateSettings({ paddingY: v }, { debounce: true })}
               />
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <ToggleRow
                   label="显示章节标题"
                   checked={settings.showChapterTitle}
@@ -1235,13 +1236,14 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                   />
                 </div>
                 {newRuleErr && (
-                  <div className="text-[11px] text-red-400">{newRuleErr}</div>
+                  <div className="text-[11px] text-[var(--fg-primary)]">{newRuleErr}</div>
                 )}
                 <div className="flex items-center justify-between">
                   <label className="flex items-center gap-1.5 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={newRuleRegex}
+                      className="accent-[var(--accent)]"
                       onChange={(e) => {
                         setNewRuleRegex(e.target.checked);
                         if (newRuleErr) setNewRuleErr(null);
@@ -1410,7 +1412,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                     color: 'var(--fg-primary)',
                   }}
                 />
-                {proxyErr && <div className="text-[11px] text-red-400">{proxyErr}</div>}
+                {proxyErr && <div className="text-[11px] text-[var(--fg-primary)]">{proxyErr}</div>}
               </label>
 
               <label className="block space-y-1">
@@ -1434,7 +1436,7 @@ export const SettingsModal: React.FC<{ embedded?: boolean }> = ({ embedded = fal
                   }}
                 />
                 {chapterRegexErr && (
-                  <div className="text-[11px] text-red-400">{chapterRegexErr}</div>
+                  <div className="text-[11px] text-[var(--fg-primary)]">{chapterRegexErr}</div>
                 )}
               </label>
 
@@ -1675,7 +1677,7 @@ const ColorField: React.FC<{
           style={{ color: 'var(--fg-primary)' }}
         />
       </div>
-      {invalid && <div className="text-[10px] text-red-400">仅支持 # 开头 3 或 6 位 HEX 色值</div>}
+      {invalid && <div className="text-[10px] text-[var(--fg-primary)]">仅支持 # 开头 3 或 6 位 HEX 色值</div>}
     </label>
   );
 };
@@ -1694,7 +1696,7 @@ const ToggleRow: React.FC<{
       type="checkbox"
       checked={checked}
       onChange={(e) => onChange(e.target.checked)}
-      className="accent-[var(--accent)]"
+      className="accent-[var(--accent)] shrink-0"
     />
   </label>
 );

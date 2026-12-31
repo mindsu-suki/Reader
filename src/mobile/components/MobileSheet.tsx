@@ -26,7 +26,7 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
   open,
   onClose,
   title,
-  maxHeightClass = 'max-h-[82vh]',
+  maxHeightClass = 'max-h-[82dvh]',
   surfaceBg,
   textColor,
   borderColor,
@@ -104,7 +104,7 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex flex-col justify-end">
       <div
-        className="absolute inset-0 bg-black/45 transition-opacity"
+        className="absolute inset-0 bg-black/45 transition-opacity touch-none"
         onPointerDown={() => {
           backdropPointerDownRef.current = true;
         }}
@@ -158,7 +158,7 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
           </div>
         )}
 
-        <div className="flex-1 overflow-y-auto overscroll-contain no-scrollbar">{children}</div>
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain no-scrollbar">{children}</div>
       </div>
     </div>
   );

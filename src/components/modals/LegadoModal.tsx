@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { BookPlus, Loader2, RefreshCw, Wifi, X } from 'lucide-react';
+import { AlertCircle, BookPlus, Loader2, RefreshCw, Wifi, X } from 'lucide-react';
 import { useDialogFocusTrap } from '../../hooks/useDialogFocusTrap';
 import { api } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
@@ -66,8 +66,6 @@ export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false
     const seq = ++fetchSeqRef.current;
     setLoading(true);
     setErr(null);
-    setItems([]);
-    setFetchedServerUrl(null);
     try {
       const shelf = await api.legadoListShelf(url);
       if (seq !== fetchSeqRef.current) return;
@@ -78,7 +76,6 @@ export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false
       if (url !== settings.legadoServerUrl) {
         void updateSettings({ legadoServerUrl: url });
       }
-      if (shelf.length === 0) setErr('已连接成功，但手机书架为空。');
     } catch (fetchErr) {
       if (seq !== fetchSeqRef.current) return;
       setErr(String(fetchErr));
@@ -176,12 +173,52 @@ export const LegadoModal: React.FC<{ embedded?: boolean }> = ({ embedded = false
         </form>
 
         {err && (
-          <div className="p-3 rounded border border-red-500/40 bg-red-500/10 text-red-300 text-[11px]">
-            {err}
+          <div
+            className="p-3 rounded border border-red-500/40 bg-red-500/10 text-[11px] flex items-start gap-2"
+            style={{ color: 'var(--fg-primary)' }}
+          >
+            <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-red-500" />
+            <span className="min-w-0 flex-1 break-words">{err}</span>
           </div>
         )}
 
         <div className="space-y-1.5">
+          {loading && items.length === 0 && (
+            <div
+              className="flex items-center justify-center gap-2 py-6 text-[11px]"
+              style={{ color: 'var(--fg-secondary)' }}
+            >
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>正在拉取书架...</span>
+            </div>
+          )}
+
+          {fetchedServerUrl && !loading && items.length === 0 && !err && (
+            <div
+              className="p-4 rounded border text-[11px] text-center"
+              style={{
+                backgroundColor: 'var(--bg-input)',
+                borderColor: 'var(--border)',
+                color: 'var(--fg-secondary)',
+              }}
+            >
+              已连接成功，但手机书架为空
+            </div>
+          )}
+
+          {!fetchedServerUrl && !loading && !err && items.length === 0 && (
+            <div
+              className="p-4 rounded border text-[11px] text-center"
+              style={{
+                backgroundColor: 'var(--bg-input)',
+                borderColor: 'var(--border)',
+                color: 'var(--fg-secondary)',
+              }}
+            >
+              输入服务地址后回车或点击「拉取书架」同步阅读书架
+            </div>
+          )}
+
           {items.map((item, i) => {
             const isAdding = addingUrls.has(item.bookUrl);
             return (

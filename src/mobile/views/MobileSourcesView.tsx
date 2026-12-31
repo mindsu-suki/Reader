@@ -203,7 +203,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
   const [testPreview, setTestPreview] = useState<RuleTestPreview | null>(null);
 
   // AI rule generator
-  const [aiPanelOpen, setAiPanelOpen] = useState(true);
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
   const [aiRuleMode, setAiRuleMode] = useState<'content' | 'toc' | 'search'>('content');
   const [aiRuleUrl, setAiRuleUrl] = useState('');
   const [aiRuleUrlDirty, setAiRuleUrlDirty] = useState(false);
@@ -222,6 +222,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<BookSource | null>(null);
   const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
+  const [mutating, setMutating] = useState(false);
 
   const mountedRef = useRef(true);
   const testSeqRef = useRef(0);
@@ -337,7 +338,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
     setTesting(false);
     setTestPreview(null);
     setTestUrl('');
-    setAiPanelOpen(true);
+    setAiPanelOpen(false);
     setAiRuleMode('content');
     setAiRuleUrl('');
     setAiRuleUrlDirty(false);
@@ -359,7 +360,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
     setTesting(false);
     setTestPreview(null);
     setTestUrl('');
-    setAiPanelOpen(true);
+    setAiPanelOpen(false);
     setAiRuleMode('content');
     setAiRuleUrl('');
     setAiRuleUrlDirty(false);
@@ -402,14 +403,17 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
         return true;
       }
       if (deleteTarget !== null) {
+        if (mutating) return true;
         setDeleteTarget(null);
         return true;
       }
       if (showResetConfirm) {
+        if (mutating) return true;
         setShowResetConfirm(false);
         return true;
       }
       if (showImportSheet) {
+        if (importing) return true;
         setShowImportSheet(false);
         setExportFallbackJson('');
         return true;
@@ -435,6 +439,8 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
     showResetConfirm,
     deleteTarget,
     showDiscardConfirm,
+    importing,
+    mutating,
   ]);
 
   const handleToggleSourceEnabled = async (sourceId: string) => {
@@ -466,19 +472,28 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
   };
 
   const handleConfirmReset = async () => {
-    setShowResetConfirm(false);
-    healthSeqRef.current += 1;
-    setCheckingHealth(false);
-    await resetSources();
-    if (!mountedRef.current) return;
-    setHealthMap({});
-    setFilter('all');
-    if (editorOpen) {
-      closeEditorImmediately();
+    if (mutating) return;
+    setMutating(true);
+    try {
+      const prevSources = useReaderStore.getState().sources;
+      await resetSources();
+      if (!mountedRef.current) return;
+      if (useReaderStore.getState().sources === prevSources) return;
+      setShowResetConfirm(false);
+      healthSeqRef.current += 1;
+      setCheckingHealth(false);
+      setHealthMap({});
+      setFilter('all');
+      if (editorOpen) {
+        closeEditorImmediately();
+      }
+    } finally {
+      if (mountedRef.current) setMutating(false);
     }
   };
 
   const handleImportSubmit = async () => {
+    if (importing) return;
     const raw = importJson.trim();
     if (!raw) {
       setImportErr('请先粘贴书源 JSON 内容');
@@ -516,6 +531,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
       if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
       setImportErr(`导入失败：${msg}`);
+      notify(`导入书源失败：${msg}`, 'error');
     } finally {
       if (mountedRef.current) setImporting(false);
     }
@@ -624,22 +640,28 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget) return;
-    const targetId = deleteTarget.id;
-    const targetName = deleteTarget.name || '该书源';
-    setDeleteTarget(null);
+    if (!deleteTarget || mutating) return;
+    setMutating(true);
+    try {
+      const targetId = deleteTarget.id;
+      const targetName = deleteTarget.name || '该书源';
 
-    const latest = useReaderStore.getState().sources;
-    const exists = latest.some((s) => s.id === targetId);
-    if (!exists) {
-      closeEditorImmediately();
-      return;
-    }
-    const ok = await setSources(latest.filter((s) => s.id !== targetId));
-    if (!mountedRef.current) return;
-    if (ok) {
-      notify(`已删除书源：${targetName}`, 'info');
-      closeEditorImmediately();
+      const latest = useReaderStore.getState().sources;
+      const exists = latest.some((s) => s.id === targetId);
+      if (!exists) {
+        setDeleteTarget(null);
+        closeEditorImmediately();
+        return;
+      }
+      const ok = await setSources(latest.filter((s) => s.id !== targetId));
+      if (!mountedRef.current) return;
+      if (ok) {
+        setDeleteTarget(null);
+        notify(`已删除书源：${targetName}`, 'info');
+        closeEditorImmediately();
+      }
+    } finally {
+      if (mountedRef.current) setMutating(false);
     }
   };
 
@@ -1154,7 +1176,11 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
                   <div className="font-semibold">
                     有 {validationList.length} 项校验未通过，修正后即可保存
                   </div>
-                  <div className="opacity-90">{validationList[0]}</div>
+                  <ul className="opacity-90 space-y-0.5 list-disc pl-4">
+                    {validationList.map((msg, idx) => (
+                      <li key={idx}>{msg}</li>
+                    ))}
+                  </ul>
                 </div>
               </div>
             )}
@@ -1774,6 +1800,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
       <MobileSheet
         open={showImportSheet}
         onClose={() => {
+          if (importing) return;
           setShowImportSheet(false);
           setExportFallbackJson('');
         }}
@@ -1804,7 +1831,7 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
           />
 
           {importErr && (
-            <p className="text-[12px] text-red-500 leading-snug">{importErr}</p>
+            <p className="text-[12px] text-red-500 leading-snug break-words">{importErr}</p>
           )}
 
           <button
@@ -1857,7 +1884,10 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
       {/* Reset Confirm Sheet */}
       <MobileSheet
         open={showResetConfirm}
-        onClose={() => setShowResetConfirm(false)}
+        onClose={() => {
+          if (mutating) return;
+          setShowResetConfirm(false);
+        }}
         title="重置为默认书源"
         surfaceBg={c.card}
         textColor={c.text}
@@ -1871,7 +1901,8 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
             <button
               type="button"
               onClick={() => setShowResetConfirm(false)}
-              className="min-h-[44px] rounded-xl border text-[14px] font-medium"
+              disabled={mutating}
+              className="min-h-[44px] rounded-xl border text-[14px] font-medium disabled:opacity-50"
               style={{ borderColor: c.border, color: c.text }}
             >
               取消
@@ -1879,10 +1910,12 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
             <button
               type="button"
               onClick={() => void handleConfirmReset()}
-              className="min-h-[44px] rounded-xl text-[14px] font-semibold"
+              disabled={mutating}
+              className="min-h-[44px] rounded-xl text-[14px] font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
               style={{ backgroundColor: '#EF4444', color: '#FFFFFF' }}
             >
-              确认重置
+              {mutating && <Loader2 className="w-4 h-4 animate-spin" />}
+              {mutating ? '重置中…' : '确认重置'}
             </button>
           </div>
         </div>
@@ -1891,7 +1924,10 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
       {/* Delete Confirm Sheet */}
       <MobileSheet
         open={deleteTarget !== null}
-        onClose={() => setDeleteTarget(null)}
+        onClose={() => {
+          if (mutating) return;
+          setDeleteTarget(null);
+        }}
         title="删除书源"
         surfaceBg={c.card}
         textColor={c.text}
@@ -1905,7 +1941,8 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
             <button
               type="button"
               onClick={() => setDeleteTarget(null)}
-              className="min-h-[44px] rounded-xl border text-[14px] font-medium"
+              disabled={mutating}
+              className="min-h-[44px] rounded-xl border text-[14px] font-medium disabled:opacity-50"
               style={{ borderColor: c.border, color: c.text }}
             >
               取消
@@ -1913,10 +1950,12 @@ export const MobileSourcesView: React.FC<MobileSourcesViewProps> = ({
             <button
               type="button"
               onClick={() => void handleConfirmDelete()}
-              className="min-h-[44px] rounded-xl text-[14px] font-semibold"
+              disabled={mutating}
+              className="min-h-[44px] rounded-xl text-[14px] font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
               style={{ backgroundColor: '#EF4444', color: '#FFFFFF' }}
             >
-              确认删除
+              {mutating && <Loader2 className="w-4 h-4 animate-spin" />}
+              {mutating ? '删除中…' : '确认删除'}
             </button>
           </div>
         </div>

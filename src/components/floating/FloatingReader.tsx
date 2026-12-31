@@ -3,6 +3,7 @@ import { Loader2, RefreshCw } from 'lucide-react';
 import { api, isMobileRuntime } from '../../services/api';
 import { useReaderStore } from '../../store/useReaderStore';
 import { computeAutoPageSchedule } from '../../utils/autoRead';
+import { formatHotkeyLabel } from '../../utils/hotkeys';
 import { resolveDesktopPadding } from '../../mobile/mobileFonts';
 import {
   computeContainerBottomClip,
@@ -65,6 +66,7 @@ export const FloatingReader: React.FC<{
     reportVisibleProgress,
     flushPendingProgress,
     setActiveModal,
+    importLocalFile,
   } = useReaderStore();
 
   const wrapperRef = useRef<HTMLDivElement>(null);
@@ -285,6 +287,7 @@ export const FloatingReader: React.FC<{
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.altKey || e.metaKey) return;
       if (e.deltaY === 0) return;
+      if ((e.target as HTMLElement | null)?.closest('[data-reader-error-overlay]')) return;
 
       e.preventDefault();
 
@@ -789,7 +792,7 @@ export const FloatingReader: React.FC<{
     >
       {loadingPrev && (
         <div
-          className="absolute top-1 left-2 z-20 flex items-center gap-1.5 text-[11px] px-1.5 py-0.5 rounded opacity-80 pointer-events-none select-none"
+          className="absolute top-2 left-2 z-20 flex items-center gap-1.5 text-[11px] px-1.5 py-0.5 rounded pointer-events-none select-none"
           style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--canvas-title)' }}
         >
           <Loader2 className="w-3 h-3 animate-spin" />
@@ -833,13 +836,35 @@ export const FloatingReader: React.FC<{
           >
             <div>右键此处打开本地 TXT/EPUB 或搜索笔趣阁小说</div>
             <div className="text-[0.88em] opacity-75">
-              拖动窗口内文字即可移动位置 · 滚轮 / W / S 按行翻页 · Space 自动翻页 · F11 菜单栏
+              拖动窗口内文字即可移动位置 · 滚轮 / {formatHotkeyLabel(settings.pageUpHotkey)} / {formatHotkeyLabel(settings.pageDownHotkey)} 按行翻页 · {formatHotkeyLabel(settings.autoScrollHotkey)} 自动翻页 · {formatHotkeyLabel(settings.toggleToolbarHotkey)} 菜单栏
+            </div>
+            <div className="flex items-center justify-center gap-2 flex-wrap opacity-100">
+              <button
+                onClick={() => void importLocalFile()}
+                className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: 'var(--border-strong)', color: 'var(--fg-primary)' }}
+              >
+                导入本地书籍
+              </button>
+              <button
+                onClick={() => setActiveModal('online')}
+                className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: 'var(--border-strong)', color: 'var(--fg-primary)' }}
+              >
+                在线搜书
+              </button>
             </div>
           </div>
         ) : chapterError && loadedChapters.length === 0 && !loadingChapter ? (
-          <div className="space-y-2 text-xs">
-            <div className="text-red-400">章节抓取失败：{chapterError}</div>
-            <div className="flex gap-2">
+          <div
+            data-reader-error-overlay
+            className="h-full max-h-full overflow-y-auto px-4 text-xs"
+          >
+            <div className="min-h-full flex flex-col items-center justify-center gap-3 py-2 text-center">
+              <div className="max-w-full max-h-[50vh] overflow-y-auto break-words text-red-400">
+                章节抓取失败：{chapterError}
+              </div>
+              <div className="flex flex-wrap justify-center gap-2 shrink-0">
               <button
                 onClick={() => void loadChapter(activeChapterIndex, true)}
                 className="px-2.5 py-1 rounded border flex items-center gap-1 hover:bg-[var(--bg-hover)]"
@@ -855,6 +880,7 @@ export const FloatingReader: React.FC<{
               >
                 检查书源
               </button>
+              </div>
             </div>
           </div>
         ) : (
@@ -950,7 +976,7 @@ export const FloatingReader: React.FC<{
 
       {autoScroll && settings.autoPageShowCountdown && autoCountdownSec !== null && (
         <div
-          className="absolute bottom-1 left-2 text-[10px] font-mono px-1.5 py-0.5 rounded border pointer-events-none select-none opacity-75"
+          className="absolute bottom-2 left-2 text-[10px] font-mono px-1.5 py-0.5 rounded border pointer-events-none select-none"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border)',

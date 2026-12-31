@@ -1948,6 +1948,32 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
         </button>
         <button
           type="button"
+          onClick={() => void loadChapter(activeChapterIndex - 1, false, 0)}
+          disabled={!hasPrevChapter || loadingChapter}
+          className="min-h-[40px] px-5 rounded-full text-[13px] font-medium flex items-center gap-1.5 active:scale-95 transition-transform disabled:opacity-40"
+          style={{
+            backgroundColor: theme.surface,
+            color: theme.text,
+            border: `1px solid ${theme.border}`,
+          }}
+        >
+          上一章
+        </button>
+        <button
+          type="button"
+          onClick={() => void loadChapter(activeChapterIndex + 1, false, 0)}
+          disabled={!hasNextChapter || loadingChapter}
+          className="min-h-[40px] px-5 rounded-full text-[13px] font-medium flex items-center gap-1.5 active:scale-95 transition-transform disabled:opacity-40"
+          style={{
+            backgroundColor: theme.surface,
+            color: theme.text,
+            border: `1px solid ${theme.border}`,
+          }}
+        >
+          下一章
+        </button>
+        <button
+          type="button"
           onClick={onBackToShelf}
           className="min-h-[40px] px-5 rounded-full text-[13px] font-medium flex items-center gap-1.5 active:scale-95 transition-transform"
           style={{
@@ -2232,6 +2258,23 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
             )}
           </div>
           {chapterError && !loadingChapter && renderErrorOverlay()}
+
+          {/* Non-empty chapter switch floating loading badge (scroll mode) */}
+          {loadedChapters.length > 0 && loadingChapter && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-20">
+              <div
+                className="flex items-center gap-2 px-4 py-2 rounded-full text-[12px] shadow-lg"
+                style={{
+                  backgroundColor: theme.surface,
+                  border: `1px solid ${theme.border}`,
+                  color: theme.text,
+                }}
+              >
+                <Loader2 size={14} className="animate-spin" style={{ color: theme.accent }} />
+                正在切换章节...
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <div
@@ -2364,7 +2407,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
           className="fixed right-3 bottom-[34px] z-30 safe-pb"
         >
           <div
-            className="h-10 pl-2.5 pr-1.5 rounded-full border shadow-lg flex items-center gap-1"
+            className="min-h-[44px] pl-2.5 pr-1.5 rounded-full border shadow-lg flex items-center gap-1"
             style={{
               backgroundColor: theme.surface,
               borderColor: theme.border,
@@ -2375,7 +2418,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
               type="button"
               onClick={() => setActiveOverlay('tts')}
               aria-label="打开听书控制面板"
-              className="h-8 px-1.5 rounded-full inline-flex items-center gap-1.5 text-[11px] font-medium active:opacity-70"
+              className="h-10 px-1.5 rounded-full inline-flex items-center gap-1.5 text-[11px] font-medium active:opacity-70"
             >
               {ttsStatus === 'loading' ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: theme.accent }} />
@@ -2383,7 +2426,13 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
                 <Headphones className="w-3.5 h-3.5 shrink-0" style={{ color: theme.accent }} />
               )}
               <span className="tabular-nums">
-                {ttsSegmentCount > 0 ? `${ttsSegmentIndex + 1}/${ttsSegmentCount}` : '听书'}
+                {ttsStatus === 'paused'
+                  ? '已暂停'
+                  : ttsStatus === 'loading'
+                    ? '准备中…'
+                    : ttsSegmentCount > 0
+                      ? `${ttsSegmentIndex + 1}/${ttsSegmentCount}`
+                      : '听书'}
               </span>
             </button>
 
@@ -2391,7 +2440,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
               type="button"
               onClick={() => ttsController.toggle()}
               aria-label={ttsStatus === 'paused' ? '继续朗读' : '暂停朗读'}
-              className="w-8 h-8 rounded-full flex items-center justify-center active:opacity-75"
+              className="w-10 h-10 rounded-full flex items-center justify-center active:opacity-75"
               style={{ backgroundColor: theme.accent, color: '#FFFFFF' }}
             >
               {ttsStatus === 'paused' ? (
@@ -2406,7 +2455,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
               disabled={ttsSegmentCount > 0 && ttsSegmentIndex + 1 >= ttsSegmentCount}
               onClick={() => ttsController.skipSegments(1)}
               aria-label="下一段"
-              className="w-8 h-8 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-35"
+              className="w-10 h-10 rounded-full flex items-center justify-center active:opacity-70 disabled:opacity-35"
               style={{ color: theme.text }}
             >
               <ChevronsRight className="w-4 h-4" />
@@ -2416,7 +2465,7 @@ export const MobileReaderView: React.FC<MobileReaderViewProps> = ({
               type="button"
               onClick={() => ttsController.stop()}
               aria-label="停止听书"
-              className="w-8 h-8 rounded-full flex items-center justify-center active:opacity-70"
+              className="w-10 h-10 rounded-full flex items-center justify-center active:opacity-70"
               style={{ color: theme.secondary }}
             >
               <Square className="w-3 h-3 fill-current" />

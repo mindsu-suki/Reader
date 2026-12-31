@@ -177,6 +177,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
     label: string;
     action: () => void;
   } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
 
   const [saving, setSaving] = useState(false);
   const [regexError, setRegexError] = useState<string | null>(null);
@@ -307,6 +308,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
       return;
     }
     setConfirmResetPresets(false);
+    setPendingDelete(null);
     setPendingDiscard({ label, action });
   };
 
@@ -372,6 +374,18 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
       resetRuleTestState();
     }
     notify('已删除书源', 'info');
+  };
+
+  const handleRequestDelete = (s: BookSource) => {
+    if (dirtyRef.current && s.id === selectedId) {
+      requestDiscardIfDirty('删除书源', () => {
+        void handleDelete(s.id);
+      });
+      return;
+    }
+    setConfirmResetPresets(false);
+    setPendingDiscard(null);
+    setPendingDelete({ id: s.id, name: s.name });
   };
 
   const handleNewSource = () => {
@@ -653,7 +667,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                 discardDraftEdits();
                 action();
               }}
-              className="px-2.5 py-1 rounded bg-red-500/25 text-red-200 hover:bg-red-500/40"
+              className="px-2.5 py-1 rounded bg-red-500/20 text-[var(--fg-primary)] hover:bg-red-500/40"
             >
               放弃修改并继续
             </button>
@@ -664,6 +678,33 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
               style={{ borderColor: 'var(--border-strong)' }}
             >
               继续编辑
+            </button>
+          </div>
+        </div>
+      )}
+
+      {pendingDelete && (
+        <div className="px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2 shrink-0 bg-amber-500/15 border-amber-500/40">
+          <span>确定删除书源「{pendingDelete.name}」吗？此操作不可撤销。</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const target = pendingDelete;
+                setPendingDelete(null);
+                void handleDelete(target.id);
+              }}
+              className="px-2.5 py-1 rounded bg-red-500/20 text-[var(--fg-primary)] hover:bg-red-500/40"
+            >
+              确认删除
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingDelete(null)}
+              className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: 'var(--border-strong)' }}
+            >
+              取消
             </button>
           </div>
         </div>
@@ -680,7 +721,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
               type="button"
               disabled={resettingPresets}
               onClick={() => void performResetPresets()}
-              className="px-2.5 py-1 rounded bg-red-500/25 text-red-200 hover:bg-red-500/40 disabled:opacity-50"
+              className="px-2.5 py-1 rounded bg-red-500/20 text-[var(--fg-primary)] hover:bg-red-500/40 disabled:opacity-50"
             >
               {resettingPresets ? '重置中...' : '确认重置预设'}
             </button>
@@ -727,7 +768,10 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
             }}
           />
           {importError && (
-            <div className="p-2 rounded border border-red-500/40 bg-red-500/10 text-red-300 text-[11px] whitespace-pre-wrap break-all">
+            <div
+              className="p-2 rounded border border-red-500/40 bg-red-500/10 text-[11px] whitespace-pre-wrap break-all"
+              style={{ color: 'var(--fg-primary)' }}
+            >
               {importError}
             </div>
           )}
@@ -741,7 +785,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
               {importing ? '导入中...' : '解析并合并书源'}
             </button>
             {dirty && (
-              <span className="text-[11px] text-amber-300">
+              <span className="text-[11px]" style={{ color: 'var(--fg-primary)' }}>
                 当前有未保存修改，导入覆盖前会请求确认。
               </span>
             )}
@@ -819,9 +863,9 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
-                      void handleDelete(s.id);
+                      handleRequestDelete(s);
                     }}
-                    className="opacity-0 group-hover:opacity-100 p-1 hover:text-red-400"
+                    className="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 p-1.5 hover:text-red-400 shrink-0"
                     title="删除"
                     aria-label={`删除书源 ${s.name}`}
                   >
@@ -841,13 +885,17 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                 <div className="flex items-center gap-3 min-w-0">
                   <h3 className="font-semibold text-sm truncate">{draft.name}</h3>
                   {dirty && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 shrink-0">
+                    <span
+                      className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 shrink-0"
+                      style={{ color: 'var(--fg-primary)' }}
+                    >
                       未保存
                     </span>
                   )}
                   <label className="flex items-center gap-1.5 cursor-pointer shrink-0">
                     <input
                       type="checkbox"
+                      className="accent-[var(--accent)]"
                       checked={draft.enabled}
                       onChange={(e) => updateDraftField('enabled', e.target.checked)}
                     />
@@ -1015,10 +1063,20 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                   <FlaskConical className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
                   <span>在线规则实时调试</span>
                 </div>
-                <div className="flex flex-wrap sm:flex-nowrap gap-2">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleRunTest();
+                  }}
+                  className="flex flex-wrap sm:flex-nowrap gap-2"
+                >
                   <select
                     value={testMode}
-                    onChange={(e) => setTestMode(e.target.value as 'toc' | 'content')}
+                    onChange={(e) => {
+                      setTestMode(e.target.value as 'toc' | 'content');
+                      setTestPreview(null);
+                      setTestError(null);
+                    }}
                     className="px-2 py-1.5 rounded border outline-none"
                     style={{
                       backgroundColor: 'var(--bg-editor)',
@@ -1041,7 +1099,7 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                     }}
                   />
                   <button
-                    onClick={() => void handleRunTest()}
+                    type="submit"
                     disabled={testing}
                     className="px-3 py-1.5 rounded font-medium flex items-center gap-1 shrink-0 disabled:opacity-50"
                     style={{ backgroundColor: 'var(--accent)', color: '#fff' }}
@@ -1049,10 +1107,13 @@ export const BookSourceModal: React.FC<{ embedded?: boolean }> = ({ embedded = f
                     {testing && <Loader2 className="w-3 h-3 animate-spin" />}
                     <span>立即测试</span>
                   </button>
-                </div>
+                </form>
 
                 {testError && (
-                  <div className="p-2.5 rounded border border-red-500/40 bg-red-500/10 text-red-300 font-mono text-[11px] whitespace-pre-wrap break-all">
+                  <div
+                    className="p-2.5 rounded border border-red-500/40 bg-red-500/10 font-mono text-[11px] whitespace-pre-wrap break-all"
+                    style={{ color: 'var(--fg-primary)' }}
+                  >
                     {testError}
                   </div>
                 )}

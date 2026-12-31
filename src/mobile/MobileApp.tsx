@@ -35,6 +35,7 @@ export const MobileApp: React.FC = () => {
   const lastBackExitAtRef = useRef<number>(0);
   const screenRef = useRef<'home' | 'reader'>(screen);
   const homeTabRef = useRef<HomeTab>(homeTab);
+  const returnTabAfterSourcesRef = useRef<HomeTab>('shelf');
   screenRef.current = screen;
   homeTabRef.current = homeTab;
 
@@ -150,7 +151,9 @@ export const MobileApp: React.FC = () => {
     }
     if (homeTabRef.current !== 'shelf') {
       lastBackExitAtRef.current = 0;
-      setHomeTab('shelf');
+      const targetTab = returnTabAfterSourcesRef.current;
+      returnTabAfterSourcesRef.current = 'shelf';
+      setHomeTab(targetTab);
       return true;
     }
 
@@ -334,7 +337,10 @@ export const MobileApp: React.FC = () => {
                 initialSubTab={discoverSubTab}
                 onSubTabChange={setDiscoverSubTab}
                 onOpenBook={enterReader}
-                onGoSources={() => setHomeTab('sources')}
+                onGoSources={() => {
+                  returnTabAfterSourcesRef.current = 'discover';
+                  setHomeTab('sources');
+                }}
               />
             )}
             {homeTab === 'sources' && (
@@ -355,7 +361,7 @@ export const MobileApp: React.FC = () => {
               style={{ bottom: 'calc(4.1rem + env(safe-area-inset-bottom, 0px))' }}
             >
               <div
-                className="h-11 pl-3 pr-1.5 rounded-full border shadow-lg flex items-center gap-2"
+                className="min-h-[48px] pl-3 pr-1.5 py-0.5 rounded-full border shadow-lg flex items-center gap-2"
                 style={{
                   backgroundColor: chrome.card,
                   borderColor: chrome.border,
@@ -382,6 +388,7 @@ export const MobileApp: React.FC = () => {
                   </span>
                   {ttsSegmentCount > 0 && (
                     <span className="text-[11px] tabular-nums shrink-0" style={{ color: chrome.secondary }}>
+                      {ttsStatus === 'paused' ? '已暂停 · ' : ''}
                       {ttsSegmentIndex + 1}/{ttsSegmentCount}
                     </span>
                   )}
@@ -389,8 +396,14 @@ export const MobileApp: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => ttsController.toggle()}
-                  aria-label={ttsStatus === 'paused' ? '继续朗读' : '暂停朗读'}
-                  className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 active:opacity-75"
+                  aria-label={
+                    ttsStatus === 'loading'
+                      ? '准备中，点击暂停'
+                      : ttsStatus === 'paused'
+                        ? '继续朗读'
+                        : '暂停朗读'
+                  }
+                  className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 active:opacity-75"
                   style={{ backgroundColor: chrome.accent, color: '#FFFFFF' }}
                 >
                   {ttsStatus === 'paused' ? (
@@ -403,7 +416,7 @@ export const MobileApp: React.FC = () => {
                   type="button"
                   onClick={() => ttsController.stop()}
                   aria-label="停止听书"
-                  className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 active:opacity-70"
+                  className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 active:opacity-70"
                   style={{ color: chrome.secondary }}
                 >
                   <Square className="w-3 h-3 fill-current" />
@@ -425,7 +438,10 @@ export const MobileApp: React.FC = () => {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setHomeTab(item.id)}
+                  onClick={() => {
+                    returnTabAfterSourcesRef.current = 'shelf';
+                    setHomeTab(item.id);
+                  }}
                   className="h-14 flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-transform"
                   style={{ color: active ? chrome.accent : chrome.secondary }}
                 >
@@ -446,7 +462,7 @@ export const MobileApp: React.FC = () => {
           style={{
             ...(screen === 'reader'
               ? { top: 'calc(env(safe-area-inset-top, 0px) + 56px)' }
-              : { bottom: 'calc(4.5rem + env(safe-area-inset-bottom, 0px))' }),
+              : { top: 'calc(env(safe-area-inset-top, 0px) + 76px)' }),
             backgroundColor: toast.kind === 'error' ? '#DC2626' : theme.isDark ? '#2B2E35' : '#1F2329',
             borderColor: toast.kind === 'error' ? '#EF4444' : 'rgba(255,255,255,0.12)',
             color: '#FFFFFF',

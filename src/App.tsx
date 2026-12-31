@@ -211,7 +211,7 @@ export const App: React.FC = () => {
       const curIdx = state.activeChapterIndex;
 
       // Toggle persistent top menu bar (default F11, only while focused on this window)
-      if (!state.activeModal && matchesHotkey(e, s.toggleToolbarHotkey)) {
+      if (!state.activeModal && !e.repeat && matchesHotkey(e, s.toggleToolbarHotkey)) {
         e.preventDefault();
         if (ctxPos) setCtxPos(null);
         setToolbarVisible((v) => !v);
@@ -230,26 +230,26 @@ export const App: React.FC = () => {
           readerActionsRef.current?.pageDown();
           return;
         }
-        if (matchesHotkey(e, s.prevChapterHotkey)) {
+        if (!e.repeat && matchesHotkey(e, s.prevChapterHotkey)) {
           e.preventDefault();
           if (state.chapters.length > 0 && curIdx > 0) {
             void loadChapter(curIdx - 1);
           }
           return;
         }
-        if (matchesHotkey(e, s.nextChapterHotkey)) {
+        if (!e.repeat && matchesHotkey(e, s.nextChapterHotkey)) {
           e.preventDefault();
           void loadChapter(curIdx + 1);
           return;
         }
-        if (matchesHotkey(e, s.autoScrollHotkey)) {
+        if (!e.repeat && matchesHotkey(e, s.autoScrollHotkey)) {
           e.preventDefault();
           toggleAutoScroll();
           return;
         }
       }
 
-      if (matchesHotkey(e, s.toggleTopHotkey)) {
+      if (!e.repeat && matchesHotkey(e, s.toggleTopHotkey)) {
         e.preventDefault();
         void updateSettings({ alwaysOnTop: !s.alwaysOnTop });
         return;

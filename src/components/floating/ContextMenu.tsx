@@ -11,6 +11,7 @@ import {
   List,
   Palette,
   PanelTop,
+  Pause,
   Pin,
   Play,
   RefreshCw,
@@ -281,7 +282,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           onClick={() => run(() => void exportActiveBook())}
         />
         <MenuItem
-          icon={<Play className="w-3.5 h-3.5" />}
+          icon={autoScroll ? <Pause className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} /> : <Play className="w-3.5 h-3.5" />}
           label={autoScroll ? '暂停自动翻页' : '开启自动翻页'}
           shortcut={formatHotkeyLabel(settings.autoScrollHotkey)}
           onClick={() => run(toggleAutoScroll)}

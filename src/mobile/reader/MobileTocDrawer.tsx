@@ -34,6 +34,8 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
   const chapters = useReaderStore((s) => s.chapters);
   const activeChapterIndex = useReaderStore((s) => s.activeChapterIndex);
   const refreshingChapters = useReaderStore((s) => s.refreshingChapters);
+  const loadingChapter = useReaderStore((s) => s.loadingChapter);
+  const chapterError = useReaderStore((s) => s.chapterError);
   const memorizedChaptersByBook = useReaderStore((s) => s.memorizedChaptersByBook);
   const memorizingChaptersByBook = useReaderStore((s) => s.memorizingChaptersByBook);
   const loadChapter = useReaderStore((s) => s.loadChapter);
@@ -43,12 +45,23 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
   const [tab, setTab] = useState<DrawerTab>('toc');
   const [filterQuery, setFilterQuery] = useState('');
   const [reversed, setReversed] = useState(false);
+  const [pendingDeleteBookmarkId, setPendingDeleteBookmarkId] = useState<string | null>(null);
 
   const activeRowRef = useRef<HTMLButtonElement | null>(null);
   const pendingScrollRef = useRef(false);
   const prevOpenRef = useRef(false);
   const filterQueryRef = useRef(filterQuery);
   filterQueryRef.current = filterQuery;
+
+  useEffect(() => {
+    if (!open || !pendingDeleteBookmarkId) return;
+    const timer = window.setTimeout(() => setPendingDeleteBookmarkId(null), 3000);
+    return () => window.clearTimeout(timer);
+  }, [open, pendingDeleteBookmarkId]);
+
+  useEffect(() => {
+    if (!open) setPendingDeleteBookmarkId(null);
+  }, [open]);
 
   const activeBook = useMemo(
     () => books.find((b) => b.id === activeBookId) ?? null,
@@ -127,6 +140,7 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
           backgroundColor: theme.surface,
           color: theme.text,
           borderColor: theme.border,
+          paddingLeft: 'env(safe-area-inset-left, 0px)',
           animation: 'slideInLeft 220ms cubic-bezier(0.22, 1, 0.36, 1)',
         }}
       >
@@ -272,19 +286,40 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
                   <RefreshCw
                     className={`w-3.5 h-3.5 shrink-0 ${refreshingChapters ? 'animate-spin' : ''}`}
                   />
-                  <span>刷新目录</span>
+                  <span>{refreshingChapters ? '刷新中…' : '刷新目录'}</span>
                 </button>
               </div>
             </div>
 
             {/* Chapter List */}
-            <div className="flex-1 overflow-y-auto no-scrollbar">
+            <div className="flex-1 overflow-y-auto overscroll-contain no-scrollbar">
               {filteredChapters.length === 0 ? (
-                <div
-                  className="py-16 px-4 text-center text-xs"
-                  style={{ color: theme.secondary }}
-                >
-                  {chapters.length === 0 ? '暂无章节目录' : '没有匹配的章节'}
+                <div className="py-16 px-4 flex flex-col items-center justify-center text-center">
+                  <div className="text-xs" style={{ color: theme.secondary }}>
+                    {chapters.length === 0
+                      ? refreshingChapters || loadingChapter
+                        ? '正在加载目录…'
+                        : chapterError
+                          ? '目录加载失败，请检查网络或书源'
+                          : '暂无章节目录'
+                      : '没有匹配的章节'}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={chapters.length === 0 && refreshingChapters}
+                    onClick={() => {
+                      if (chapters.length === 0) void refreshChapters();
+                      else setFilterQuery('');
+                    }}
+                    className="mt-3 min-h-[36px] px-4 rounded-lg border text-xs active:opacity-70 disabled:opacity-40"
+                    style={{
+                      borderColor: theme.border,
+                      color: theme.accent,
+                      backgroundColor: subtleBg,
+                    }}
+                  >
+                    {chapters.length === 0 ? '刷新目录' : '清空筛选'}
+                  </button>
                 </div>
               ) : (
                 filteredChapters.map((ch) => {
@@ -308,8 +343,9 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
                       }}
                     >
                       <span
-                        className={`text-[13px] truncate min-w-0 flex-1 ${
-                          isActive ? 'font-semibold' : ''
+                        title={ch.title}
+                        className={`text-[13px] min-w-0 flex-1 ${
+                          isActive ? 'font-semibold line-clamp-2 leading-snug' : 'truncate'
                         }`}
                       >
                         {ch.title}
@@ -349,7 +385,7 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
                               已记忆
                             </span>
                           ) : null}
-                          {ch.cached && (
+                          {ch.cached && !isMemorizing && !isMemorized && (
                             <span
                               className="inline-flex items-center gap-1 text-[10px] leading-none px-1.5 py-0.5 rounded-full whitespace-nowrap"
                               style={{
@@ -376,7 +412,7 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
           </>
         ) : (
           /* Bookmarks Tab */
-          <div className="flex-1 overflow-y-auto no-scrollbar p-3 space-y-2.5">
+          <div className="flex-1 overflow-y-auto overscroll-contain no-scrollbar p-3 space-y-2.5">
             {bookmarks.length === 0 ? (
               <div
                 className="py-16 px-4 flex flex-col items-center justify-center gap-2 text-center"
@@ -437,13 +473,25 @@ export const MobileTocDrawer: React.FC<MobileTocDrawerProps> = ({ open, onClose,
                   </div>
                   <button
                     type="button"
-                    aria-label="删除书签"
+                    aria-label={pendingDeleteBookmarkId === bm.id ? '再次点击确认删除书签' : '删除书签'}
+                    title={pendingDeleteBookmarkId === bm.id ? '再次点击确认删除' : '删除书签'}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (pendingDeleteBookmarkId !== bm.id) {
+                        setPendingDeleteBookmarkId(bm.id);
+                        return;
+                      }
+                      setPendingDeleteBookmarkId(null);
                       void deleteBookmark(bm.id);
                     }}
-                    className="w-10 h-10 -mr-1.5 -mt-1 shrink-0 rounded-full flex items-center justify-center opacity-65 active:opacity-100"
-                    style={{ color: theme.secondary }}
+                    className={`w-10 h-10 -mr-1.5 -mt-1 shrink-0 rounded-full flex items-center justify-center active:opacity-100 ${
+                      pendingDeleteBookmarkId === bm.id ? '' : 'opacity-65'
+                    }`}
+                    style={
+                      pendingDeleteBookmarkId === bm.id
+                        ? { backgroundColor: 'rgba(239, 68, 68, 0.15)', color: '#EF4444' }
+                        : { color: theme.secondary }
+                    }
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>

@@ -150,7 +150,7 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
     } catch (err) {
       if (!mountedRef.current || seq !== searchSeqRef.current) return;
       setResults([]);
-      setSearchError(String(err));
+      setSearchError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current && seq === searchSeqRef.current) {
         setSearching(false);
@@ -205,21 +205,13 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     void runSearch(keyword, effectiveSourceId);
   };
 
   const handleHotSearch = (term: string) => {
     setKeyword(term);
     void runSearch(term, effectiveSourceId);
-  };
-
-  const handleClearSearch = () => {
-    searchSeqRef.current += 1;
-    setKeyword('');
-    setResults([]);
-    setHasSearched(false);
-    setSearchError(null);
-    setSearching(false);
   };
 
   const handleAddOnlineBook = async (item: SearchResultItem) => {
@@ -273,7 +265,7 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
       }
     } catch (err) {
       if (mountedRef.current) {
-        setSmartError(String(err));
+        setSmartError(err instanceof Error ? err.message : String(err));
       }
     } finally {
       if (mountedRef.current) {
@@ -325,7 +317,7 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
       if (!mountedRef.current || seq !== legadoSeqRef.current) return;
       setLegadoFetched(false);
       setLegadoItems([]);
-      setLegadoError(String(err));
+      setLegadoError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current && seq === legadoSeqRef.current) {
         setLegadoLoading(false);
@@ -345,7 +337,7 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
       }
     } catch (err) {
       if (mountedRef.current) {
-        notify(`同步失败: ${String(err)}`, 'error');
+        notify(`同步失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
       }
     } finally {
       if (mountedRef.current) {
@@ -430,13 +422,19 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
                   value={keyword}
                   onChange={(e) => setKeyword(e.target.value)}
                   placeholder="搜索书名或作者..."
-                  className="flex-1 min-w-0 bg-transparent text-[14px] outline-none py-1.5"
+                  className="flex-1 min-w-0 bg-transparent text-[14px] outline-none py-1.5 [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-decoration]:hidden"
                   style={{ color: c.text }}
                 />
                 {keyword.length > 0 && (
                   <button
                     type="button"
-                    onClick={handleClearSearch}
+                    onClick={() => {
+                      setKeyword('');
+                      if (searching) {
+                        searchSeqRef.current += 1;
+                        setSearching(false);
+                      }
+                    }}
                     className="min-w-[36px] min-h-[36px] rounded-full flex items-center justify-center shrink-0 active:opacity-70"
                     style={{ color: c.muted }}
                     aria-label="清空搜索"
@@ -458,7 +456,11 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
               <div className="flex items-center gap-2 min-w-0">
                 <select
                   value={effectiveSourceId}
-                  onChange={(e) => setSelectedSourceId(e.target.value)}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setSelectedSourceId(nextId);
+                    if (hasSearched && keyword.trim()) void runSearch(keyword, nextId);
+                  }}
                   className="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl border text-[12.5px] font-medium outline-none truncate"
                   style={{
                     backgroundColor: c.card,
@@ -726,6 +728,15 @@ export const MobileDiscoverView: React.FC<MobileDiscoverViewProps> = ({
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={searching}
+                    onClick={() => void runSearch(keyword, effectiveSourceId)}
+                    className="min-h-[40px] px-4 rounded-full text-[12.5px] font-semibold text-white disabled:opacity-60"
+                    style={{ backgroundColor: c.accent }}
+                  >
+                    重试
+                  </button>
                   <button
                     type="button"
                     onClick={onGoSources}

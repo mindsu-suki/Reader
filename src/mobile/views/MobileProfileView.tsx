@@ -1909,8 +1909,8 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
                               {theme.shortName}
                             </span>
                             <span
-                              className="text-[10px] opacity-75"
-                              style={{ color: theme.secondary }}
+                              className="text-[10px]"
+                              style={{ color: theme.isDark ? 'rgba(255,255,255,0.68)' : theme.secondary }}
                             >
                               {theme.isDark ? '夜间' : '日间'}
                             </span>
@@ -3107,7 +3107,7 @@ export const MobileProfileView: React.FC<MobileProfileViewProps> = ({
         open={modelPickerTarget !== null}
         onClose={() => setModelPickerTarget(null)}
         title={modelPickerTarget === 'memory' ? '选择记忆小模型' : '选择主模型'}
-        maxHeightClass="max-h-[85vh]"
+        maxHeightClass="max-h-[85dvh]"
         surfaceBg={c.card}
         textColor={c.text}
         borderColor={c.border}
@@ -3445,7 +3445,7 @@ const MobileRangeRow: React.FC<MobileRangeRowProps> = ({
 }) => (
   <label className="block space-y-1.5">
     <div className="flex items-center justify-between gap-3">
-      <span className="text-[13px] min-w-0 truncate" style={{ color: labelColor }}>
+      <span className="text-[13px] min-w-0 flex-1 leading-snug" style={{ color: labelColor }}>
         {label}
       </span>
       <span
@@ -3456,7 +3456,7 @@ const MobileRangeRow: React.FC<MobileRangeRowProps> = ({
         {suffix}
       </span>
     </div>
-    <div className="min-h-[32px] flex items-center">
+    <div className="min-h-[40px] flex items-center">
       <input
         type="range"
         min={min}
@@ -3464,7 +3464,7 @@ const MobileRangeRow: React.FC<MobileRangeRowProps> = ({
         step={step}
         value={value}
         onChange={(e) => onChange(Number(e.target.value))}
-        className="w-full h-2 cursor-pointer"
+        className="w-full h-6 cursor-pointer"
         style={{ accentColor: accent }}
       />
     </div>

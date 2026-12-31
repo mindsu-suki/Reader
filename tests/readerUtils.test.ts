@@ -565,7 +565,43 @@ describe('mobile horizontalPagination & themes', () => {
         hasPrevChapter: true,
         hasNextChapter: true,
       }),
+    ).toBe('snap-back');
+
+    expect(
+      resolveSwipeCommit({
+        dragX: -60,
+        velocityX: -0.5,
+        viewportWidth: 390,
+        pageIndex: 2,
+        totalPages: 3,
+        hasPrevChapter: true,
+        hasNextChapter: true,
+      }),
     ).toBe('next-chapter');
+
+    expect(
+      resolveSwipeCommit({
+        dragX: 20,
+        velocityX: 0.5,
+        viewportWidth: 390,
+        pageIndex: 0,
+        totalPages: 3,
+        hasPrevChapter: true,
+        hasNextChapter: true,
+      }),
+    ).toBe('snap-back');
+
+    expect(
+      resolveSwipeCommit({
+        dragX: -25,
+        velocityX: -0.5,
+        viewportWidth: 390,
+        pageIndex: 1,
+        totalPages: 3,
+        hasPrevChapter: true,
+        hasNextChapter: true,
+      }),
+    ).toBe('next-page');
 
     expect(
       resolveSwipeCommit({

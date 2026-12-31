@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowUpDown,
   Bookmark as BookmarkIcon,
   BookOpen,
@@ -174,7 +175,7 @@ export const ShelfAndTocModal: React.FC<Props> = ({
       className={
         embedded
           ? 'w-full h-full flex flex-col overflow-hidden text-xs'
-          : 'w-full max-w-xl h-full sm:h-[86vh] sm:max-h-[540px] flex flex-col sm:rounded-lg border shadow-2xl overflow-hidden text-xs'
+          : 'w-full max-w-xl h-full sm:h-[84vh] sm:max-h-[720px] flex flex-col sm:rounded-lg border shadow-2xl overflow-hidden text-xs'
       }
       role={embedded ? undefined : 'dialog'}
       aria-modal={embedded ? undefined : true}
@@ -327,7 +328,7 @@ export const ShelfAndTocModal: React.FC<Props> = ({
                       onClick={(e) => e.stopPropagation()}
                       className="p-2 rounded border border-red-500/40 bg-red-500/10 flex flex-wrap items-center justify-between gap-2 text-[11px]"
                     >
-                      <span className="text-red-200">确认移除？会清除书签与缓存</span>
+                      <span className="text-[var(--fg-primary)]">确认移除？会清除书签与缓存</span>
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
@@ -342,7 +343,7 @@ export const ShelfAndTocModal: React.FC<Props> = ({
                                 setConfirmDeleteBookId((cur) => (cur === book.id ? null : cur));
                               });
                           }}
-                          className="px-2 py-1 rounded bg-red-500/25 text-red-200 hover:bg-red-500/40 disabled:opacity-50"
+                          className="px-2 py-1 rounded bg-red-500/25 text-[var(--fg-primary)] hover:bg-red-500/40 disabled:opacity-50"
                         >
                           {deletingBookId === book.id ? '移除中...' : '确认'}
                         </button>
@@ -396,7 +397,7 @@ export const ShelfAndTocModal: React.FC<Props> = ({
                     }}
                     aria-label={`删除书签 ${bm.chapterTitle}`}
                     title="删除书签"
-                    className="opacity-0 group-hover:opacity-100 p-1 hover:text-red-400"
+                    className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1.5 hover:text-red-400 shrink-0"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -551,8 +552,9 @@ export const ShelfAndTocModal: React.FC<Props> = ({
           </form>
           <div className="flex-1 overflow-y-auto modal-scroll py-1">
             {searchErr && (
-              <div className="m-3 p-2.5 rounded border border-red-500/40 bg-red-500/10 text-red-300 text-[11px]">
-                搜索失败：{searchErr}
+              <div className="m-3 p-2.5 rounded border border-red-500/40 bg-red-500/10 text-[var(--fg-primary)] text-[11px] flex items-start gap-2">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>搜索失败：{searchErr}</span>
               </div>
             )}
             {hits.map((h, i) => (
