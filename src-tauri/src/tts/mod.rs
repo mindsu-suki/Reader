@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod edge;
+pub mod roles;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

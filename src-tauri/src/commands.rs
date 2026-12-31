@@ -587,7 +587,8 @@ fn import_local_book_impl(
     let total_chapters = parsed.chapters.len();
 
     // Clear stale chapter files after parsing succeeds so re-imports never leave orphaned chapters.
-    let _ = state.storage.clear_book_cache(&book_id);
+    // Keep user's manual TTS voice assignments.
+    let _ = state.storage.clear_book_cache_preserving_tts_roles(&book_id);
 
     let mut chapter_metas = Vec::with_capacity(total_chapters);
     for ch in parsed.chapters {

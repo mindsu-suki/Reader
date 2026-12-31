@@ -5,9 +5,18 @@ import {
   stopAndroidTtsService,
   updateAndroidTtsService,
 } from '../utils/androidBridge';
-import { buildSegments, type TtsSegment } from './splitter';
+import { buildRoleSegments, buildSegments, type TtsSegment } from './splitter';
 import { ttsPrefetch, ttsSynthesize, type TtsParams } from './ttsApi';
 import { isTtsActive, useTtsStore } from './useTtsStore';
+import {
+  defaultNarrationAnnotation,
+  resolveSegmentTtsParams,
+  type TtsReadMode,
+  type TtsAnalyzeChapterResponse,
+  type TtsAnalyzeInputPiece,
+  type TtsSegmentAnnotation,
+} from './roleProfiles';
+import { ttsAnalyzeChapter, ttsCancelAnalysis } from './ttsRolesApi';
 
 export type TtsCommand = 'play' | 'pause' | 'toggle' | 'next' | 'prev' | 'stop' | 'forward' | 'backward';
 type PlayResult = { type: 'ended' } | { type: 'cancelled' } | { type: 'error'; message: string };
@@ -22,16 +31,38 @@ declare global {
 interface ChapterPlan {
   chapterIndex: number;
   title: string;
-  segments: TtsSegment[];
+  fromParagraph?: number;
+  paragraphs?: string[];
+  /** Full-chapter role pieces (from paragraph 0) sent to analysis for complete context and cache keys. */
+  analysisPieces?: TtsAnalyzeInputPiece[];
+  segments: Array<TtsSegment & { annotation?: TtsSegmentAnnotation }>;
+  roleRuntime?: RolePlanRuntime;
+}
+
+interface RolePlanRuntime {
+  fromParagraph: number;
+  requestId: string;
+  previewPromise: Promise<TtsAnalyzeChapterResponse | null> | null;
+  commitPromise: Promise<TtsAnalyzeChapterResponse | null> | null;
+  commitChainPromise: Promise<TtsAnalyzeChapterResponse | null> | null;
+  /** Segment indices already spoken or skipped (never rewritten by late AI results). */
+  lockedIndices: Set<number>;
+  /** Remaining per-chapter extra wait budget for AI dialogue analysis (ms). */
+  waitBudgetMs: number;
+  active: boolean;
+  forceRequested: boolean;
 }
 
 interface PreloadedPlan {
   bookId: string;
   chapterIndex: number;
+  mode: TtsReadMode;
   promise: Promise<ChapterPlan | null>;
 }
 
 const MAX_CONSECUTIVE_FAILURES = 3;
+const MULTI_AI_WAIT_BUDGET_MS = 3000;
+const MULTI_DEFAULT_PREFETCH = 4;
 const MEDIA_ACTIONS: MediaSessionAction[] = [
   'play',
   'pause',
@@ -44,6 +75,10 @@ const MEDIA_ACTIONS: MediaSessionAction[] = [
 
 function sig(p: TtsParams): string {
   return `${p.voice}|${p.rate}|${p.pitch}|${p.volume}`;
+}
+
+function modeFromStore(): TtsReadMode {
+  return useTtsStore.getState().settings.readMode;
 }
 
 /**
@@ -72,6 +107,14 @@ class TtsController {
   private totalChapters = 0;
   private navigating = false;
   private sleepTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeSegIndex = 0;
+  private activeMode: TtsReadMode = 'normal';
+  private forceNextAnalysis = false;
+  private previewAudio: HTMLAudioElement | null = null;
+  private previewObjectUrl: string | null = null;
+  private previewSeq = 0;
+  private previewResumeMain = false;
+  private previewRunId = 0;
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -132,7 +175,12 @@ class TtsController {
 
   /** Start (or restart) reading a book chapter. */
   async start(
-    opts: { bookId?: string; chapterIndex?: number; fromParagraph?: number } = {},
+    opts: {
+      bookId?: string;
+      chapterIndex?: number;
+      fromParagraph?: number;
+      forceAnalysis?: boolean;
+    } = {},
   ): Promise<void> {
     const reader = useReaderStore.getState();
     const bookId = opts.bookId ?? reader.activeBookId;
@@ -145,6 +193,7 @@ class TtsController {
     }
 
     this.halt();
+    this.cancelAllRoleAnalysis();
     this.plan = null;
     this.preloaded = null;
     const run = ++this.runId;
@@ -173,6 +222,8 @@ class TtsController {
       segmentCount: 0,
       error: null,
     });
+    this.activeMode = ts.settings.readMode;
+    this.forceNextAnalysis = Boolean(opts.forceAnalysis);
     this.setupMediaSession();
     startAndroidTtsService(this.notificationTitle(''));
     this.syncNotification(); // immediately mark native lastPlaying=false while still loading
@@ -219,7 +270,9 @@ class TtsController {
   }
 
   stop(opts: { clearSleepMinutes?: boolean } = {}): void {
+    this.stopPreviewVoice();
     this.halt();
+    this.cancelAllRoleAnalysis();
     this.clearSleepTimer();
     this.runId++;
     this.userPaused = false;
@@ -239,6 +292,9 @@ class TtsController {
       segmentIndex: 0,
       segmentCount: 0,
       sleepAt: null,
+      currentSpeaker: '',
+      currentSpeakerTier: '',
+      analysisStatus: 'idle',
     });
     stopAndroidTtsService();
     this.clearMediaSession();
@@ -277,8 +333,167 @@ class TtsController {
   applySettingsChange(): void {
     const st = useTtsStore.getState();
     if (st.status === 'idle' || st.status === 'error' || !this.plan) return;
+    if (st.settings.readMode !== this.activeMode) {
+      const bookId = this.playingBookId ?? st.bookId;
+      if (bookId) {
+        const seg = this.plan.segments[st.segmentIndex];
+        void this.start({
+          bookId,
+          chapterIndex: this.plan.chapterIndex,
+          fromParagraph: seg?.paraIndex ?? st.paragraphIndex ?? 0,
+        });
+      }
+      return;
+    }
     this.jumpTo = st.segmentIndex;
     this.cancelPlay?.();
+  }
+
+  setReadMode(readMode: TtsReadMode): void {
+    const st = useTtsStore.getState();
+    if (st.settings.readMode === readMode) return;
+    st.updateSettings({ readMode });
+    if (st.status === 'idle' || st.status === 'error') {
+      this.activeMode = readMode;
+      if (readMode !== 'multi') {
+        st.set({ currentSpeaker: '', currentSpeakerTier: '', analysisStatus: 'idle' });
+      }
+      return;
+    }
+    const bookId = this.playingBookId ?? st.bookId;
+    const seg = this.plan?.segments[st.segmentIndex];
+    this.stopPreviewVoice();
+    if (bookId) {
+      void this.start({
+        bookId,
+        chapterIndex: this.plan?.chapterIndex ?? st.chapterIndex,
+        fromParagraph: seg?.paraIndex ?? Math.max(0, st.paragraphIndex),
+      });
+    }
+  }
+
+  setSmartEmotion(smartEmotion: boolean): void {
+    useTtsStore.getState().updateSettings({ smartEmotion });
+    if (this.activeMode === 'multi') this.applySettingsChange();
+  }
+
+  /**
+   * Re-resolve segment voices from persisted role profiles using the cached chapter
+   * annotation (previewOnly=false, force=false -> backend cache hit, 0 AI calls).
+   * Only future/unspoken segments are updated so the current line plays undisturbed.
+   */
+  async refreshRoleVoices(): Promise<void> {
+    const st = useTtsStore.getState();
+    if (st.settings.readMode !== 'multi' || !this.plan) return;
+    const plan = this.plan;
+    const rt = plan.roleRuntime;
+    if (!rt) return;
+    const bookId = this.playingBookId ?? st.bookId;
+    if (!bookId) return;
+    for (let k = 0; k <= this.activeSegIndex; k++) {
+      rt.lockedIndices.add(k);
+    }
+    try {
+      const res = await ttsAnalyzeChapter({
+        bookId,
+        chapterIndex: plan.chapterIndex,
+        title: plan.title,
+        paragraphs: plan.paragraphs ?? [],
+        pieces: plan.analysisPieces ?? [],
+        narratorVoice: st.settings.narratorVoice || st.settings.voice,
+        previewOnly: false,
+        force: false,
+        requestId: `${rt.requestId}-voices-${Date.now().toString(36)}`,
+      });
+      if (rt.active && this.plan === plan) {
+        this.mergeAnnotationsIntoPlan(plan, res.segments, true);
+        this.refreshPrefetchForPlan(plan, this.activeSegIndex);
+      }
+    } catch {
+      // Non-fatal: next chapter or natural cache refresh will pick up new voices.
+    }
+  }
+
+  /** Re-run AI role analysis for the current chapter and restart playback from here. */
+  async reanalyzeCurrentChapter(): Promise<void> {
+    const st = useTtsStore.getState();
+    const bookId = this.playingBookId ?? st.bookId;
+    if (!bookId || st.settings.readMode !== 'multi') return;
+    const plan = this.plan;
+    const chapterIndex = plan?.chapterIndex ?? st.chapterIndex;
+    const fromParagraph =
+      plan?.segments[st.segmentIndex]?.paraIndex ?? Math.max(0, st.paragraphIndex);
+    void ttsCancelAnalysis({ bookId });
+    if (plan?.roleRuntime) plan.roleRuntime.active = false;
+    await this.start({ bookId, chapterIndex, fromParagraph, forceAnalysis: true });
+  }
+
+  /**
+   * Audition a voice (e.g. in character detail) without disturbing the main audio element.
+   * Pauses main playback while auditioning and resumes it afterwards if it was playing.
+   */
+  async previewVoice(params: TtsParams, text?: string): Promise<void> {
+    const seq = ++this.previewSeq;
+    this.stopPreviewAudio();
+    this.previewResumeMain = false;
+    const wasPlaying = useTtsStore.getState().status === 'playing';
+    if (wasPlaying) this.pause();
+
+    const previewRun = this.runId;
+    this.previewRunId = previewRun;
+    this.previewResumeMain = wasPlaying;
+    const finishPreview = () => {
+      if (seq !== this.previewSeq) return;
+      const resumeMain =
+        this.previewResumeMain &&
+        this.runId === previewRun &&
+        this.plan !== null &&
+        useTtsStore.getState().status === 'paused';
+      this.previewResumeMain = false;
+      this.stopPreviewAudio();
+      if (resumeMain) this.resume();
+    };
+    try {
+      const buf = await ttsSynthesize(text ?? '你终于来了，我一直在这里等你。', params);
+      if (seq !== this.previewSeq) return;
+      const audio = new Audio();
+      const url = URL.createObjectURL(new Blob([buf], { type: 'audio/mpeg' }));
+      this.previewAudio = audio;
+      this.previewObjectUrl = url;
+      audio.src = url;
+      audio.onended = finishPreview;
+      audio.onerror = finishPreview;
+      await audio.play();
+    } catch (err) {
+      finishPreview();
+      throw err;
+    }
+  }
+
+  stopPreviewVoice(): void {
+    this.previewSeq++;
+    this.stopPreviewAudio();
+    const shouldResume =
+      this.previewResumeMain &&
+      this.runId === this.previewRunId &&
+      this.plan !== null &&
+      useTtsStore.getState().status === 'paused';
+    this.previewResumeMain = false;
+    if (shouldResume) this.resume();
+  }
+
+  private stopPreviewAudio(): void {
+    if (this.previewAudio) {
+      this.previewAudio.pause();
+      this.previewAudio.onended = null;
+      this.previewAudio.onerror = null;
+      this.previewAudio.removeAttribute('src');
+      this.previewAudio = null;
+    }
+    if (this.previewObjectUrl) {
+      URL.revokeObjectURL(this.previewObjectUrl);
+      this.previewObjectUrl = null;
+    }
   }
 
   setSleepMinutes(minutes: number): void {
@@ -300,6 +515,9 @@ class TtsController {
     let chIdx = firstChapter;
     let fromPara = firstParagraph;
     let failures = 0;
+    this.activeMode = useTtsStore.getState().settings.readMode;
+    const forceChapterAnalysis = this.forceNextAnalysis;
+    this.forceNextAnalysis = false;
 
     while (alive()) {
       this.plan = null;
@@ -310,9 +528,14 @@ class TtsController {
         return;
       }
       this.plan = plan;
+      if (modeFromStore() === 'multi' && plan.roleRuntime) {
+        plan.roleRuntime.active = true;
+      }
       this.jumpTo = null;
       const totalChapters = this.resolveTotalChapters(bookId);
       this.totalChapters = totalChapters;
+      const mode = modeFromStore();
+      this.activeMode = mode;
       const ts = useTtsStore.getState();
       ts.set({
         chapterIndex: chIdx,
@@ -320,28 +543,47 @@ class TtsController {
         segmentCount: plan.segments.length,
         segmentIndex: 0,
         paragraphIndex: plan.segments[0].paraIndex,
+        currentSpeaker: mode === 'multi' ? '旁白' : '',
+        currentSpeakerTier: mode === 'multi' ? 'N' : '',
+        analysisStatus: mode === 'multi' ? 'analyzing' : 'idle',
       });
       await this.followReaderTo(bookId, chIdx);
       if (!alive()) return;
       this.syncMediaSessionMetadata(plan.title);
       this.syncNotification();
+      if (mode === 'multi') {
+        this.kickMultiAnalysisChain(bookId, plan, run, forceChapterAnalysis);
+      }
 
       let i = 0;
       while (i < plan.segments.length && alive()) {
         if (this.jumpTo !== null) {
-          i = this.clampSegmentIndex(this.jumpTo, plan.segments.length);
+          const nextIdx = this.clampSegmentIndex(this.jumpTo, plan.segments.length);
+          // Skipping past segments: mark skipped ones as locked so late annotations never
+          // trigger stale audio work for them.
+          if (nextIdx > i) {
+            for (let s = i; s < nextIdx; s++) {
+              plan.roleRuntime?.lockedIndices.add(s);
+            }
+          }
+          i = nextIdx;
           this.jumpTo = null;
         }
         const seg = plan.segments[i];
-        const params = this.params();
-        this.prefetchAhead(plan, i, params);
-        this.maybePreloadNext(bookId, plan, i, params);
+        this.activeSegIndex = i;
+        const settings = useTtsStore.getState().settings;
 
         const paused = this.userPaused || this.externalPaused;
         useTtsStore.getState().set({
           segmentIndex: i,
           paragraphIndex: seg.paraIndex,
           status: paused ? 'paused' : 'loading',
+          ...(mode === 'multi'
+            ? {
+                currentSpeaker: seg.annotation?.speakerName || '旁白',
+                currentSpeakerTier: seg.annotation?.tier || 'N',
+              }
+            : {}),
         });
         this.syncNotification();
         this.syncMediaSessionState();
@@ -349,11 +591,57 @@ class TtsController {
         if (!(await this.waitWhilePaused(run))) return;
         if (this.jumpTo !== null) continue;
 
+        let playParams = this.paramsForSegment(plan.segments[i], settings);
+        if (mode === 'multi' && plan.roleRuntime && seg.kind === 'dialogue') {
+          const outcome = await this.ensureSegmentReadyForMulti(plan, i, bookId, run);
+          if (!alive()) return;
+          if (this.jumpTo !== null) continue;
+          const currentSeg = plan.segments[i];
+          void outcome;
+          const resolvedRoleAnn =
+            currentSeg.annotation && !currentSeg.annotation.isNarration
+              ? currentSeg.annotation
+              : null;
+          if (resolvedRoleAnn && !resolvedRoleAnn.isNarration) {
+            currentSeg.annotation = { ...resolvedRoleAnn };
+            playParams = this.paramsForSegment(currentSeg, useTtsStore.getState().settings);
+            useTtsStore.getState().set({
+              currentSpeaker: resolvedRoleAnn.speakerName || '旁白',
+              currentSpeakerTier: resolvedRoleAnn.tier || 'B',
+            });
+          } else {
+            currentSeg.annotation = defaultNarrationAnnotation(
+              currentSeg.id ?? 0,
+              useTtsStore.getState().settings.narratorVoice || settings.voice,
+            );
+            playParams = this.paramsForSegment(currentSeg, useTtsStore.getState().settings);
+            useTtsStore.getState().set({
+              currentSpeaker: '旁白',
+              currentSpeakerTier: 'N',
+            });
+          }
+        }
+        // Lock once we commit to synthesis for this index; late previews never rewrite this line.
+        plan.roleRuntime?.lockedIndices.add(i);
+
+        // Prefetch only after current segment's voice is decided so we don't waste requests
+        // on unannotated dialogue that will soon switch to a character voice.
+        this.prefetchAhead(plan, i, useTtsStore.getState().settings, mode === 'multi');
+        if (mode === 'normal' || useTtsStore.getState().settings.sleepMinutes !== -1) {
+          this.maybePreloadNext(
+            bookId,
+            plan,
+            i,
+            playParams,
+            mode === 'multi',
+          );
+        }
+
         let audio: ArrayBuffer;
         try {
           // Do NOT await this.inflight here: background prefetch promises must not
           // serialize foreground playback (Rust dedups by key with separate FG/BG pools).
-          audio = await ttsSynthesize(seg.text, params);
+          audio = await ttsSynthesize(seg.text, playParams);
         } catch (e) {
           if (!alive()) return;
           failures++;
@@ -409,6 +697,7 @@ class TtsController {
         this.stop();
         return;
       }
+      if (plan.roleRuntime) plan.roleRuntime.active = false;
       const total = this.resolveTotalChapters(bookId);
       if (chIdx + 1 >= total) {
         this.stop();
@@ -436,17 +725,53 @@ class TtsController {
     chapterIndex: number,
     fromParagraph: number,
   ): Promise<ChapterPlan | null> {
+    const mode = useTtsStore.getState().settings.readMode;
     if (
       this.preloaded &&
       this.preloaded.bookId === bookId &&
       this.preloaded.chapterIndex === chapterIndex &&
-      fromParagraph === 0
+      fromParagraph === 0 &&
+      Boolean(this.preloaded.promise) &&
+      this.preloaded.mode === mode
     ) {
       const pending = this.preloaded;
       this.preloaded = null;
-      return pending.promise;
+      return this.reusePreloadedPlan(pending.promise);
     }
     return this.fetchPlan(bookId, chapterIndex, fromParagraph);
+  }
+
+  private async reusePreloadedPlan(
+    promise: Promise<ChapterPlan | null>,
+  ): Promise<ChapterPlan | null> {
+    const plan = await promise;
+    if (!plan) return null;
+    return this.adoptPlanForPlayback(plan);
+  }
+
+  /** Attach live playback runtime and a chapter preview pass to a multi-role plan. */
+  private adoptPlanForPlayback(plan: ChapterPlan): ChapterPlan {
+    const mode = useTtsStore.getState().settings.readMode;
+    if (mode !== 'multi') return { ...plan, roleRuntime: undefined };
+    if (!plan.roleRuntime) {
+      plan.roleRuntime = this.createRoleRuntime(plan.fromParagraph ?? 0);
+    }
+    plan.roleRuntime.active = true;
+    return plan;
+  }
+
+  private createRoleRuntime(fromParagraph: number): RolePlanRuntime {
+    return {
+      fromParagraph,
+      requestId: `tts-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`,
+      previewPromise: null,
+      commitPromise: null,
+      commitChainPromise: null,
+      lockedIndices: new Set<number>(),
+      waitBudgetMs: MULTI_AI_WAIT_BUDGET_MS,
+      active: true,
+      forceRequested: false,
+    };
   }
 
   private async fetchPlan(
@@ -460,14 +785,287 @@ class TtsController {
       // Only consult reader.chapters when it belongs to the same book!
       const meta = reader.activeBookId === bookId ? reader.chapters[chapterIndex] : undefined;
       const title = content.title || meta?.title || '';
+      const mode = useTtsStore.getState().settings.readMode;
+      const isMulti = mode === 'multi';
+      const fullRoleSegments = isMulti
+        ? buildRoleSegments(content.paragraphs, { title, fromParagraph: 0 })
+        : [];
+      const segments: ChapterPlan['segments'] = isMulti
+        ? buildRoleSegments(content.paragraphs, { title, fromParagraph }).map((seg) => ({
+            ...seg,
+            annotation: defaultNarrationAnnotation(
+              seg.id ?? 0,
+              useTtsStore.getState().settings.narratorVoice ||
+                useTtsStore.getState().settings.voice,
+            ),
+          }))
+        : buildSegments(content.paragraphs, { title, fromParagraph });
+      const analysisPieces: TtsAnalyzeInputPiece[] = fullRoleSegments
+        .filter((s) => (s.id ?? 0) !== 0)
+        .map((s) => ({
+          id: s.id ?? 0,
+          text: s.text,
+          paraIndex: s.paraIndex,
+          kind: (s.kind === 'dialogue' ? 'dialogue' : 'narration') as 'dialogue' | 'narration',
+        }));
       return {
         chapterIndex,
         title,
-        segments: buildSegments(content.paragraphs, { title, fromParagraph }),
+        fromParagraph,
+        paragraphs: content.paragraphs,
+        analysisPieces,
+        segments,
+        roleRuntime: isMulti ? this.createRoleRuntime(fromParagraph) : undefined,
       };
     } catch {
       return null;
     }
+  }
+
+  // ---------- multi-role analysis orchestration ----------
+
+  private startPreviewAnalysis(
+    bookId: string,
+    plan: ChapterPlan,
+    run: number,
+    force = false,
+  ): Promise<TtsAnalyzeChapterResponse | null> {
+    const rt = plan.roleRuntime;
+    if (!rt) return Promise.resolve(null);
+    if (rt.previewPromise) return rt.previewPromise;
+    const reqId = `${rt.requestId}-preview`;
+    if (this.plan === plan) useTtsStore.getState().set({ analysisStatus: 'analyzing' });
+    rt.previewPromise = ttsAnalyzeChapter({
+      bookId,
+      chapterIndex: plan.chapterIndex,
+      title: plan.title,
+      paragraphs: plan.paragraphs ?? [],
+      pieces: plan.analysisPieces ?? [],
+      narratorVoice:
+        useTtsStore.getState().settings.narratorVoice || useTtsStore.getState().settings.voice,
+      previewOnly: true,
+      force,
+      requestId: reqId,
+    })
+      .then((res) => {
+        if (rt.active) {
+          this.mergeAnnotationsIntoPlan(plan, res.segments, true);
+          if (this.plan === plan) {
+            this.refreshPrefetchForPlan(plan, this.activeSegIndex);
+          }
+        }
+        return res;
+      })
+      .catch(() => {
+        void run;
+        return null;
+      });
+    return rt.previewPromise;
+  }
+
+  private kickMultiAnalysisChain(
+    bookId: string,
+    plan: ChapterPlan,
+    run: number,
+    force = false,
+  ): void {
+    const rt = plan.roleRuntime;
+    if (!rt || !rt.active) return;
+    if (rt.commitChainPromise && !force) return;
+    if (force) {
+      rt.commitPromise = null;
+      rt.previewPromise = null;
+      rt.forceRequested = true;
+      if (this.plan === plan) {
+        for (const seg of plan.segments) {
+          if (seg.id !== 0 && seg.kind === 'dialogue') {
+            seg.annotation = defaultNarrationAnnotation(
+              seg.id ?? 0,
+              useTtsStore.getState().settings.narratorVoice ||
+                useTtsStore.getState().settings.voice,
+            );
+          }
+        }
+      }
+    }
+    rt.forceRequested = rt.forceRequested || force;
+    const useForce = rt.forceRequested;
+    if (useForce) rt.forceRequested = false;
+    const chain = this.startPreviewAnalysis(bookId, plan, run, useForce)
+      .then((previewRes) =>
+        this.runChapterAnalysis(bookId, plan, useForce).then((commitRes) => ({
+          ok: Boolean(previewRes || commitRes),
+          commitRes,
+        })),
+      )
+      .then(({ ok, commitRes }) => {
+        if (rt.commitChainPromise === chain) rt.commitChainPromise = null;
+        if (rt.active && this.plan === plan) {
+          useTtsStore.getState().set({
+            analysisStatus: ok ? (commitRes ? 'ready' : 'fallback') : 'fallback',
+          });
+        }
+        if (commitRes) useTtsStore.getState().bumpRoleVersion();
+        return commitRes;
+      })
+      .catch(() => {
+        if (rt.commitChainPromise === chain) rt.commitChainPromise = null;
+        if (rt.active && this.plan === plan) {
+          useTtsStore.getState().set({ analysisStatus: 'fallback' });
+        }
+        return null;
+      });
+    rt.commitChainPromise = chain;
+  }
+
+  private runChapterAnalysis(
+    bookId: string,
+    plan: ChapterPlan,
+    force: boolean,
+  ): Promise<TtsAnalyzeChapterResponse | null> {
+    const rt = plan.roleRuntime;
+    if (!rt) return Promise.resolve(null);
+    if (!force && rt.commitPromise) return rt.commitPromise;
+    const reqId = `${rt.requestId}-commit-${Date.now().toString(36)}`;
+    if (this.plan === plan) useTtsStore.getState().set({ analysisStatus: 'analyzing' });
+    rt.commitPromise = ttsAnalyzeChapter({
+      bookId,
+      chapterIndex: plan.chapterIndex,
+      title: plan.title,
+      paragraphs: plan.paragraphs ?? [],
+      pieces: plan.analysisPieces ?? [],
+      narratorVoice:
+        useTtsStore.getState().settings.narratorVoice || useTtsStore.getState().settings.voice,
+      previewOnly: false,
+      force,
+      requestId: reqId,
+    })
+      .then((res) => {
+        if (rt.active) {
+          this.mergeAnnotationsIntoPlan(plan, res.segments, true);
+        }
+        return res;
+      })
+      .catch(() => {
+        return null;
+      });
+    return rt.commitPromise;
+  }
+
+  private paramsForSegment(
+    seg: TtsSegment & { annotation?: TtsSegmentAnnotation },
+    settings: ReturnType<typeof useTtsStore.getState>['settings'],
+  ): TtsParams {
+    if (settings.readMode === 'multi') {
+      const narratorVoice = settings.narratorVoice || settings.voice;
+      const ann =
+        seg.kind === 'dialogue' && seg.annotation && !seg.annotation.isNarration
+          ? seg.annotation
+          : defaultNarrationAnnotation(seg.id ?? 0, narratorVoice);
+      return resolveSegmentTtsParams({
+        annotation: ann,
+        narratorVoice,
+        globalSettings: settings,
+        smartEmotion: settings.smartEmotion,
+      });
+    }
+    return this.params();
+  }
+
+  private mergeAnnotationsIntoPlan(
+    plan: ChapterPlan,
+    annotations: TtsSegmentAnnotation[],
+    onlyUnlocked: boolean,
+  ): void {
+    const rt = plan.roleRuntime;
+    if (!rt || annotations.length === 0) return;
+    const byId = new Map(annotations.map((a) => [a.id, a]));
+    plan.segments.forEach((seg, idx) => {
+      const segId = seg.id ?? 0;
+      if (segId === 0 || (onlyUnlocked && rt.lockedIndices.has(idx))) return;
+      const ann = byId.get(segId);
+      if (!ann) return;
+      if (seg.kind === 'dialogue' && ann.isNarration) {
+        // Analysis explicitly marked this quoted text as non-dialogue or unknown narrator fallback;
+        // keep narrator voice but do not treat it as a resolved character line.
+        seg.annotation = defaultNarrationAnnotation(segId, ann.voice);
+        return;
+      }
+      seg.annotation = { ...ann };
+    });
+  }
+
+  private refreshPrefetchForPlan(plan: ChapterPlan, fromIdx: number): void {
+    if (useTtsStore.getState().settings.readMode !== 'multi') return;
+    this.prefetchAhead(plan, fromIdx, useTtsStore.getState().settings, true);
+  }
+
+  /**
+   * Before speaking segment `index` in multi mode:
+   * - Already annotated dialogue: return immediately.
+   * - Unannotated dialogue: race the chapter analysis against the remaining per-chapter
+   *   budget (3s max total per chapter). On timeout, only THIS segment speaks with the
+   *   narrator voice; later segments can still switch when AI finishes.
+   */
+  private async ensureSegmentReadyForMulti(
+    plan: ChapterPlan,
+    index: number,
+    bookId: string,
+    run: number,
+  ): Promise<'ready' | 'fallback'> {
+    const rt = plan.roleRuntime;
+    const seg = plan.segments[index];
+    if (!rt || !seg || seg.id === 0 || seg.kind !== 'dialogue') return 'ready';
+
+    this.kickMultiAnalysisChain(bookId, plan, run, rt.forceRequested);
+
+    const hasRole = () =>
+      Boolean(
+        seg.annotation &&
+          !seg.annotation.isNarration &&
+          seg.annotation.speakerName !== '旁白',
+      );
+    if (hasRole()) return 'ready';
+
+    if (rt.waitBudgetMs <= 0) {
+      if (this.plan === plan) useTtsStore.getState().set({ analysisStatus: 'fallback' });
+      return 'fallback';
+    }
+
+    const waitMs = Math.min(rt.waitBudgetMs, 3000);
+    let remaining = waitMs;
+    let waited = 0;
+    while (remaining > 0) {
+      if (run !== this.runId || !rt.active || this.jumpTo !== null) return 'fallback';
+      if (hasRole()) break;
+      // Stop burning the AI budget once preview itself has failed (e.g. no AI configured).
+      const step = Math.min(100, remaining);
+      await new Promise<void>((resolve) => setTimeout(resolve, step));
+      if (!this.userPaused && !this.externalPaused) {
+        remaining -= step;
+        waited += step;
+      }
+    }
+    rt.waitBudgetMs = Math.max(0, rt.waitBudgetMs - waited);
+
+    if (hasRole()) {
+      return 'ready';
+    }
+    if (rt.waitBudgetMs <= 0 && this.plan === plan) {
+      useTtsStore.getState().set({ analysisStatus: 'fallback' });
+    }
+    return 'fallback';
+  }
+
+  private cancelAllRoleAnalysis(): void {
+    const rt = this.plan?.roleRuntime;
+    if (rt) rt.active = false;
+    if (this.preloaded) {
+      // Best-effort cancellation for preloaded chapter requests on the same book.
+      void ttsCancelAnalysis({ bookId: this.preloaded.bookId });
+    }
+    const bookId = this.playingBookId ?? useTtsStore.getState().bookId;
+    if (bookId) void ttsCancelAnalysis({ bookId });
   }
 
   private clampSegmentIndex(index: number, count: number): number {
@@ -521,15 +1119,37 @@ class TtsController {
     return { voice, rate, pitch, volume };
   }
 
-  private prefetchAhead(plan: ChapterPlan, current: number, params: TtsParams): void {
-    const ahead = useTtsStore.getState().settings.prefetchAhead;
+  private prefetchAhead(
+    plan: ChapterPlan,
+    current: number,
+    settings: ReturnType<typeof useTtsStore.getState>['settings'],
+    multi: boolean,
+  ): void {
+    const ahead = multi
+      ? settings.multiPrefetchAhead ?? MULTI_DEFAULT_PREFETCH
+      : settings.prefetchAhead;
+    let queued = 0;
     for (let k = 1; k <= ahead; k++) {
       const idx = current + k;
       const seg = plan.segments[idx];
       if (!seg) break;
-      const key = this.key(plan.chapterIndex, idx, params);
+      // In multi mode, only prefetch segments whose voice is already resolved.
+      if (multi && !plan.roleRuntime?.lockedIndices.has(idx)) {
+        if (
+          seg.kind === 'dialogue' &&
+          (!seg.annotation || seg.annotation.isNarration || seg.annotation.speakerName === '旁白')
+        ) {
+          continue;
+        }
+      }
+      if (multi && queued >= ahead) break;
+      const segParams = multi
+        ? this.paramsForSegment(seg, settings)
+        : { voice: settings.voice, rate: settings.rate, pitch: settings.pitch, volume: settings.volume };
+      const key = this.key(plan.chapterIndex, idx, segParams);
       if (this.inflight.has(key)) continue;
-      const p = ttsPrefetch(seg.text, params)
+      queued++;
+      const p = ttsPrefetch(seg.text, segParams)
         .catch(() => undefined)
         .finally(() => {
           this.inflight.delete(key);
@@ -539,35 +1159,71 @@ class TtsController {
   }
 
   /** When near the end of a chapter, start loading the next one and warm its first segments. */
-  private maybePreloadNext(bookId: string, plan: ChapterPlan, current: number, params: TtsParams) {
+  private maybePreloadNext(bookId: string, plan: ChapterPlan, current: number, params: TtsParams, multi: boolean) {
     const remaining = plan.segments.length - 1 - current;
     if (remaining > 3) return;
+    void params;
+    if (useTtsStore.getState().settings.sleepMinutes === -1) return;
     const nextIdx = plan.chapterIndex + 1;
     if (nextIdx >= this.resolveTotalChapters(bookId)) return;
     if (
       this.preloaded &&
       this.preloaded.bookId === bookId &&
-      this.preloaded.chapterIndex === nextIdx
+      this.preloaded.chapterIndex === nextIdx &&
+      this.preloaded.mode === modeFromStore()
     ) {
       return;
     }
+    const mode = modeFromStore();
     const run = this.runId;
     const promise = this.fetchPlan(bookId, nextIdx, 0).then((next) => {
       if (run !== this.runId) return null;
       if (next) {
-        const ahead = useTtsStore.getState().settings.prefetchAhead;
-        for (let k = 0; k < ahead && k < next.segments.length; k++) {
-          const key = this.key(next.chapterIndex, k, params);
-          if (this.inflight.has(key)) continue;
-          const p = ttsPrefetch(next.segments[k].text, params)
-            .catch(() => undefined)
-            .finally(() => this.inflight.delete(key));
-          this.inflight.set(key, p);
+        const settings = useTtsStore.getState().settings;
+        if (mode === 'multi' && next.roleRuntime) {
+          // Resolve next chapter's roles via preview before warming audio so character
+          // dialogue is prefetched with its actual voice, never the narrator voice.
+          return this.startPreviewAnalysis(bookId, next, run, false).then(() => {
+            if (run !== this.runId) return next;
+            this.prefetchNextChapterHead(next, settings);
+            return next;
+          });
         }
+        this.prefetchNextChapterHead(next, settings);
       }
       return next;
     });
-    this.preloaded = { bookId, chapterIndex: nextIdx, promise };
+    this.preloaded = { bookId, chapterIndex: nextIdx, mode, promise };
+  }
+
+  private prefetchNextChapterHead(
+    next: ChapterPlan,
+    settings: ReturnType<typeof useTtsStore.getState>['settings'],
+  ): void {
+    const mode = settings.readMode;
+    const ahead = mode === 'multi' ? settings.multiPrefetchAhead : settings.prefetchAhead;
+    let warmed = 0;
+    for (let k = 0; k < next.segments.length && warmed < ahead; k++) {
+      const seg = next.segments[k];
+      if (
+        mode === 'multi' &&
+        seg.kind === 'dialogue' &&
+        (!seg.annotation || seg.annotation.isNarration || seg.annotation.speakerName === '旁白')
+      ) {
+        continue;
+      }
+      const segParams =
+        mode === 'multi'
+          ? this.paramsForSegment(seg, settings)
+          : { voice: settings.voice, rate: settings.rate, pitch: settings.pitch, volume: settings.volume };
+      const key = this.key(next.chapterIndex, k, segParams);
+      if (this.inflight.has(key)) continue;
+      warmed++;
+      const p = ttsPrefetch(seg.text, segParams)
+        .catch(() => undefined)
+        .finally(() => this.inflight.delete(key));
+      this.inflight.set(key, p);
+    }
   }
 
   // ---------- sleep timer ----------
@@ -760,6 +1416,7 @@ class TtsController {
 
   /** Stop current audio and unblock any pending playBuffer / pause wait. */
   private halt(): void {
+    this.stopPreviewVoice();
     this.cancelPlay?.();
     this.cancelPlay = null;
     this.resumePlayback = null;
@@ -780,6 +1437,7 @@ class TtsController {
 
   private fail(run: number, message: string): void {
     if (run !== this.runId) return;
+    this.cancelAllRoleAnalysis();
     this.halt();
     this.clearSleepTimer();
     this.preloaded = null;

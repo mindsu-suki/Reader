@@ -202,6 +202,12 @@ pub fn run() {
             tts::tts_list_voices,
             tts::tts_cache_size,
             tts::tts_clear_cache,
+            tts::roles::tts_analyze_chapter,
+            tts::roles::tts_get_characters,
+            tts::roles::tts_update_character_voice,
+            tts::roles::tts_reset_character_voice,
+            tts::roles::tts_cancel_analysis,
+            tts::roles::tts_clear_analysis_cache,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Reader v4");

@@ -350,6 +350,10 @@ impl Storage {
         Ok(self.book_ai_dir(book_id)?.join("memory.json"))
     }
 
+    pub fn book_tts_roles_dir(&self, book_id: &str) -> Result<PathBuf, String> {
+        Ok(self.book_cache_dir(book_id)?.join("tts"))
+    }
+
     fn chapter_cache_path(&self, book_id: &str, chapter_index: usize) -> Result<PathBuf, String> {
         Ok(self
             .book_cache_dir(book_id)?
@@ -508,6 +512,26 @@ impl Storage {
         let dir = self.book_cache_dir(book_id)?;
         if dir.exists() {
             fs::remove_dir_all(&dir).map_err(|e| format!("Failed to clear cache: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Re-importing a local book replaces chapter files; keep the user's saved voice
+    /// assignments (`tts/voices.json`) so manual voice settings survive re-imports.
+    pub fn clear_book_cache_preserving_tts_roles(&self, book_id: &str) -> Result<(), String> {
+        let dir = self.book_cache_dir(book_id)?;
+        if !dir.exists() {
+            return Ok(());
+        }
+        let voices_path = dir.join("tts").join("voices.json");
+        let saved_voices = fs::read(&voices_path).ok();
+        fs::remove_dir_all(&dir).map_err(|e| format!("Failed to clear cache: {e}"))?;
+        if let Some(bytes) = saved_voices {
+            let restore = voices_path.parent().map(|p| p.to_path_buf());
+            if let Some(parent) = restore {
+                let _ = fs::create_dir_all(&parent);
+                let _ = fs::write(parent.join("voices.json"), bytes);
+            }
         }
         Ok(())
     }
@@ -863,6 +887,25 @@ mod tests {
         assert_eq!(probe.today_calls, 1);
         assert_eq!(probe.total_calls, 102);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reimport_cache_clear_preserves_voices_but_remove_book_clears_all() {
+        let (root, storage) = temp_storage("tts-preserve");
+        let roles_dir = storage.book_tts_roles_dir("local-tts-keep").unwrap();
+        fs::create_dir_all(roles_dir.join("chapters")).unwrap();
+        fs::write(roles_dir.join("voices.json"), b"{\"characters\":[{\"name\":\"liuruyan\"}]}").unwrap();
+        fs::write(roles_dir.join("chapters").join("0.json"), b"{\"committed\":true}").unwrap();
+        fs::write(storage.book_cache_dir("local-tts-keep").unwrap().join("ch_00000.json"), b"{}").unwrap();
+
+        storage.clear_book_cache_preserving_tts_roles("local-tts-keep").unwrap();
+        assert!(roles_dir.join("voices.json").exists());
+        assert!(!roles_dir.join("chapters").join("0.json").exists());
+        assert!(!storage.book_cache_dir("local-tts-keep").unwrap().join("ch_00000.json").exists());
+
+        storage.clear_book_cache("local-tts-keep").unwrap();
+        assert!(!roles_dir.exists());
         let _ = fs::remove_dir_all(&root);
     }
 

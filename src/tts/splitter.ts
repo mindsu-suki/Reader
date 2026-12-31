@@ -3,6 +3,12 @@ export interface TtsSegment {
   text: string;
   /** Index of the (first) paragraph this segment starts in — used for highlight/follow */
   paraIndex: number;
+  /** Stable per-plan segment id for role annotations (multi-role plans only). */
+  id?: number;
+  /** Multi-role segments classify themselves as narration or quoted dialogue. */
+  kind?: 'narration' | 'dialogue';
+  /** Last paragraph this segment covers when adjacent narration is merged. */
+  endParaIndex?: number;
 }
 
 const SENTENCE_END = /[。！？!?；;…]+["”’』」）)]*/g;
@@ -95,4 +101,175 @@ export function buildSegments(
   }
 
   return bodySegments;
+}
+
+const QUOTE_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['“', '”'],
+  ['「', '」'],
+  ['『', '』'],
+  ['"', '"'],
+];
+const OPEN_TO_CLOSE = new Map<string, string>(QUOTE_PAIRS.map(([open, close]) => [open, close]));
+const CLOSE_TO_OPEN = new Map<string, string>(QUOTE_PAIRS.map(([open, close]) => [close, open]));
+
+interface RawRolePiece {
+  text: string;
+  paraIndex: number;
+  kind: 'narration' | 'dialogue';
+}
+
+/**
+ * Turn a chapter into role-ready segments without ever merging different speakers.
+ *
+ * - Dialogue inside “…” / 「…」 / 『…』 / "…" stays in its own segment(s).
+ * - Multi-paragraph quotes keep the open-quote state across paragraph boundaries.
+ * - Adjacent non-quoted narration runs are merged up to `maxChars` to limit requests.
+ */
+export function buildRoleSegments(
+  paragraphs: string[],
+  opts: { title?: string; fromParagraph?: number; maxChars?: number } = {},
+): TtsSegment[] {
+  const maxChars = opts.maxChars ?? 180;
+  const from = Math.max(0, opts.fromParagraph ?? 0);
+  const rawPieces: RawRolePiece[] = [];
+  let openQuoteClose: string | null = null;
+
+  const pushRaw = (text: string, paraIndex: number, kind: 'narration' | 'dialogue') => {
+    const cleaned = clean(text);
+    if (!cleaned || !/[\p{L}\p{N}]/u.test(cleaned)) return;
+    for (const part of splitLong(cleaned, maxChars)) {
+      if (part) rawPieces.push({ text: part, paraIndex, kind });
+    }
+  };
+
+  // Always scan from paragraph 0 so segment ids are stable for the whole chapter
+  // regardless of `fromParagraph` (lets per-chapter annotation caches key by id).
+  for (let i = 0; i < paragraphs.length; i++) {
+    const raw = paragraphs[i] ?? '';
+    if (!raw.trim()) continue;
+
+    let buf = '';
+    let curKind: 'narration' | 'dialogue' = openQuoteClose ? 'dialogue' : 'narration';
+    let curStart = i;
+    const flushBuf = () => {
+      if (buf.trim()) pushRaw(buf, curStart, curKind);
+      buf = '';
+    };
+
+    let k = 0;
+    while (k < raw.length) {
+      const ch = raw[k];
+      if (openQuoteClose) {
+        if (ch === openQuoteClose) {
+          buf += ch;
+          k++;
+          flushBuf();
+          openQuoteClose = null;
+          curKind = 'narration';
+          curStart = i;
+          continue;
+        }
+        buf += ch;
+        k++;
+        continue;
+      }
+
+      const close = OPEN_TO_CLOSE.get(ch);
+      if (close) {
+        flushBuf();
+        curKind = 'dialogue';
+        curStart = i;
+        buf = ch;
+        openQuoteClose = close;
+        k++;
+        continue;
+      }
+
+      if (CLOSE_TO_OPEN.has(ch)) {
+        flushBuf();
+        curKind = 'narration';
+        curStart = i;
+        buf = ch;
+        k++;
+        continue;
+      }
+
+      if (!buf) curStart = i;
+      buf += ch;
+      k++;
+    }
+    flushBuf();
+  }
+
+  const bodySegments: TtsSegment[] = [];
+  let nextId = 1;
+  const flushMerged = (buf: string, paraIndex: number, endParaIndex: number) => {
+    if (!buf.trim()) return;
+    bodySegments.push({
+      id: nextId++,
+      text: buf.trim(),
+      paraIndex,
+      endParaIndex,
+      kind: 'narration',
+    });
+  };
+
+  let narrationBuf = '';
+  let narrationStart = from;
+  let narrationEnd = from;
+  for (const piece of rawPieces) {
+    if (piece.kind === 'narration') {
+      if (!narrationBuf) narrationStart = piece.paraIndex;
+      if (
+        narrationBuf &&
+        narrationBuf.length + 1 + piece.text.length > maxChars
+      ) {
+        flushMerged(narrationBuf, narrationStart, narrationEnd);
+        narrationBuf = '';
+        narrationStart = piece.paraIndex;
+      }
+      narrationEnd = piece.paraIndex;
+      narrationBuf += (narrationBuf ? ' ' : '') + piece.text;
+      if (narrationBuf.length >= maxChars) {
+        flushMerged(narrationBuf, narrationStart, narrationEnd);
+        narrationBuf = '';
+      }
+      continue;
+    }
+
+    if (narrationBuf) {
+      flushMerged(narrationBuf, narrationStart, narrationEnd);
+      narrationBuf = '';
+    }
+    bodySegments.push({
+      id: nextId++,
+      text: piece.text,
+      paraIndex: piece.paraIndex,
+      endParaIndex: piece.paraIndex,
+      kind: 'dialogue',
+    });
+  }
+  if (narrationBuf) flushMerged(narrationBuf, narrationStart, narrationEnd);
+
+  const visibleBody =
+    from === 0
+      ? bodySegments
+      : bodySegments
+          .filter((s) => (s.endParaIndex ?? s.paraIndex) >= from)
+          .map((s) => ({
+            ...s,
+            paraIndex: Math.max(s.paraIndex, from),
+          }));
+  if (visibleBody.length === 0) return [];
+
+  const title = opts.title ? clean(opts.title) : '';
+  if (title && from === 0) {
+    const titleText = TRAILING_PUNCT.test(title) ? title : `${title}。`;
+    return [
+      { id: 0, text: titleText, paraIndex: 0, endParaIndex: 0, kind: 'narration' },
+      ...visibleBody,
+    ];
+  }
+
+  return visibleBody;
 }
