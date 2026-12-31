@@ -85,12 +85,6 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifacts/android
 
-      - name: Checkout repository for default release notes (if needed)
-        if: ${{ inputs.notes_markdown == '' }}
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ steps.verify.outputs.sha }}
-
       - name: Package release files and SHA256SUMS
         run: |
           set -euo pipefail
@@ -121,10 +115,13 @@ jobs:
           SHA="${{ steps.verify.outputs.sha }}"
           if [ -n "$NOTES_INPUT" ]; then
             printf '%s\n' "$NOTES_INPUT" > release-notes-body.md
-          elif [ -f "misc/release-notes-v${VER}.md" ]; then
-            cp "misc/release-notes-v${VER}.md" release-notes-body.md
           else
-            printf '## Reader v%s\n' "$VER" > release-notes-body.md
+            if gh api -H "Accept: application/vnd.github.raw+json" \
+              "repos/$GH_REPO/contents/misc/release-notes-v${VER}.md?ref=$SHA" > release-notes-body.md 2>/dev/null && [ -s release-notes-body.md ]; then
+              echo "Using misc/release-notes-v${VER}.md from commit $SHA"
+            else
+              printf '## Reader v%s\n' "$VER" > release-notes-body.md
+            fi
           fi
 
           TITLE="${TITLE_INPUT:-Reader v${VER}}"
